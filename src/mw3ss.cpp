@@ -769,7 +769,7 @@ void pad_poll() {
     return;
   }
 
-  if ((pressed & X_B) && ready_shown(1)) {  // ready for the next wave, without crouching
+  if ((pressed & X_B) && ready_shown(1) && !g_p2Remote) {  // ready for the next wave, without crouching
     p2_script_key(80);
     g_p2.heldMask |= X_B;
     return;
@@ -3142,7 +3142,8 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
   static bool stanceWas = false, readying = false;
   static int readyStance = 0, lastStance = 0;
   const bool stanceKey = at<uint8_t>(0x1406e26f8) != 0;
-  if (stanceKey && !stanceWas && !menu && stance < 0 && g_local && ready_shown(0) && p1_on_pad()) {
+  if (stanceKey && !stanceWas && !menu && stance < 0 && g_local && ready_shown(0) && p1_on_pad() &&
+      !(at<uint32_t>(0x14052a084 + 0x10) & 2) && !(at<uint32_t>(0x14052a084 + 0x14) & 4)) {  // in a drone or missile B only cancels
     readying = true;
     readyStance = lastStance;
     g_p1Ready = true;
