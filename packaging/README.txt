@@ -14,8 +14,9 @@ INSTALL
    Starting iw5sp.exe directly runs the game without the mod.
 
 PLAY
-1. Connect two controllers. Player 1 uses the first one (IW-Pad), or mouse and keyboard if only one controller
-   is connected; player 2 uses the other one.
+1. Connect two controllers. Player 1 uses the first Xbox-style one (IW-Pad), or mouse and keyboard if only one
+   controller is connected; player 2 uses the other one. A PS5 or PS4 controller works for player 2 directly
+   (USB or Bluetooth), even when Steam does not present it as an Xbox controller.
 2. At the menus, player 2 presses START. "PLAYER 2 JOINED" shows at the bottom of the screen
    (START again leaves).
 3. Pick any Special Ops mission or Survival map the normal way: Special Ops > Solo Play.

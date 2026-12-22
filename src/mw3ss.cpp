@@ -2,6 +2,9 @@
 // Milestone 0: logging, call-site hooks, and a command mailbox (mw3ss_cmd.txt next to the exe is executed as
 // console commands once per frame, then deleted) for driving tests from outside the game.
 #include <windows.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
@@ -220,7 +223,132 @@ struct P2Pad {
   DWORD fakeUntil = 0;  // fake input released at this tick (0 = held until the next command)
 } g_p2;
 
+// PlayStation controllers read directly over HID (DualSense / DualSense Edge / DualShock 4, USB or Bluetooth), for
+// player 2 when Windows offers no second XInput pad (Steam Input does not always present them as XInput).
+// A background thread keeps the latest state as an XInput-style XPad.
+struct HidPad {
+  CRITICAL_SECTION lock;
+  XPad state{};
+  bool open = false;
+  DWORD lastReport = 0;
+  char name[48] = "";
+} g_hid;
+
+bool hid_parse(const uint8_t* r, DWORD n, bool dualsense, XPad& out) {
+  // Returns false for reports we do not understand. o = offset of the left stick X byte.
+  int o;
+  if (r[0] == 0x01 && n >= 10) o = 1;                       // USB (both), or Bluetooth simple mode
+  else if (dualsense && r[0] == 0x31 && n >= 12) o = 2;     // DualSense Bluetooth full report
+  else if (!dualsense && r[0] == 0x11 && n >= 12) o = 3;    // DualShock 4 Bluetooth full report
+  else return false;
+  const bool btSimple = r[0] == 0x01 && n < 30;              // short report: triggers come after the buttons
+  const uint8_t lx = r[o], ly = r[o + 1], rx = r[o + 2], ry = r[o + 3];
+  uint8_t lt, rt, b0, b1;
+  if (dualsense && !btSimple) {
+    lt = r[o + 4]; rt = r[o + 5]; b0 = r[o + 7]; b1 = r[o + 8];
+  } else {
+    b0 = r[o + 4]; b1 = r[o + 5]; lt = r[o + 7]; rt = r[o + 8];
+  }
+  XPad p{};
+  p.lx = SHORT((int(lx) - 128) * 256);
+  p.ly = SHORT(-(int(ly) - 128) * 256 - (ly < 128 ? 1 : 0));
+  p.rx = SHORT((int(rx) - 128) * 256);
+  p.ry = SHORT(-(int(ry) - 128) * 256 - (ry < 128 ? 1 : 0));
+  p.lt = lt;
+  p.rt = rt;
+  WORD b = 0;
+  static const WORD hat[8] = {X_UP, X_UP | X_RIGHT, X_RIGHT, X_RIGHT | X_DOWN, X_DOWN, X_DOWN | X_LEFT, X_LEFT, X_LEFT | X_UP};
+  if ((b0 & 0xf) < 8) b |= hat[b0 & 0xf];
+  if (b0 & 0x10) b |= X_X;  // square
+  if (b0 & 0x20) b |= X_A;  // cross
+  if (b0 & 0x40) b |= X_B;  // circle
+  if (b0 & 0x80) b |= X_Y;  // triangle
+  if (b1 & 0x01) b |= X_LB;
+  if (b1 & 0x02) b |= X_RB;
+  if (b1 & 0x10) b |= X_BACK;   // create / share
+  if (b1 & 0x20) b |= X_START;  // options
+  if (b1 & 0x40) b |= X_L3;
+  if (b1 & 0x80) b |= X_R3;
+  p.buttons = b;
+  out = p;
+  return true;
+}
+
+DWORD WINAPI hid_thread(void*) {
+  for (;;) {
+    // Find a PlayStation pad.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    bool dualsense = false;
+    GUID guid;
+    HidD_GetHidGuid(&guid);
+    HDEVINFO set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    SP_DEVICE_INTERFACE_DATA ifd{sizeof ifd};
+    for (DWORD i = 0; set != INVALID_HANDLE_VALUE && h == INVALID_HANDLE_VALUE && SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &ifd); i++) {
+      DWORD need = 0;
+      SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
+      auto* det = static_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(calloc(1, need));
+      if (!det) continue;
+      det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+      if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, need, nullptr, nullptr)) {
+        HANDLE d = CreateFileW(det->DevicePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (d != INVALID_HANDLE_VALUE) {
+          HIDD_ATTRIBUTES a{sizeof a};
+          PHIDP_PREPARSED_DATA pp = nullptr;
+          HIDP_CAPS caps{};
+          bool ok = HidD_GetAttributes(d, &a) && a.VendorID == 0x054c &&
+                    (a.ProductID == 0x0ce6 || a.ProductID == 0x0df2 || a.ProductID == 0x05c4 || a.ProductID == 0x09cc) &&
+                    HidD_GetPreparsedData(d, &pp) && HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS &&
+                    caps.UsagePage == 1 && (caps.Usage == 5 || caps.Usage == 4);  // the gamepad collection
+          if (pp) HidD_FreePreparsedData(pp);
+          if (ok) {
+            h = d;
+            dualsense = a.ProductID == 0x0ce6 || a.ProductID == 0x0df2;
+            snprintf(g_hid.name, sizeof g_hid.name, "%s", dualsense ? "DualSense" : "DualShock 4");
+          } else {
+            CloseHandle(d);
+          }
+        }
+      }
+      free(det);
+    }
+    if (set != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(set);
+    if (h == INVALID_HANDLE_VALUE) {
+      Sleep(2000);
+      continue;
+    }
+    logf("playstation pad found (%s)", g_hid.name);
+    uint8_t buf[128];
+    DWORD n = 0;
+    while (ReadFile(h, buf, sizeof buf, &n, nullptr)) {
+      XPad p;
+      if (!hid_parse(buf, n, dualsense, p)) continue;
+      EnterCriticalSection(&g_hid.lock);
+      g_hid.state = p;
+      g_hid.open = true;
+      g_hid.lastReport = GetTickCount();
+      LeaveCriticalSection(&g_hid.lock);
+    }
+    EnterCriticalSection(&g_hid.lock);
+    g_hid.open = false;
+    g_hid.state = XPad{};
+    LeaveCriticalSection(&g_hid.lock);
+    CloseHandle(h);
+    logf("playstation pad disconnected");
+    Sleep(1000);
+  }
+}
+
+bool hid_get(XPad& out) {
+  EnterCriticalSection(&g_hid.lock);
+  const bool ok = g_hid.open && GetTickCount() - g_hid.lastReport < 1000;
+  if (ok) out = g_hid.state;
+  LeaveCriticalSection(&g_hid.lock);
+  return ok;
+}
+
 bool pad_init() {
+  InitializeCriticalSection(&g_hid.lock);
+  CloseHandle(CreateThread(nullptr, 0, hid_thread, nullptr, 0, nullptr));
   for (const char* dll : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"}) {
     if (HMODULE m = LoadLibraryA(dll)) {
       g_xget = reinterpret_cast<XInputGetState_t>(GetProcAddress(m, "XInputGetState"));
@@ -234,6 +362,17 @@ bool pad_init() {
 // keyboard and mouse and player 2 takes the first pad.
 int pad_pick() {
   if (g_p2.forcedIndex >= 0) return g_p2.forcedIndex;
+  static int lastMask = -1;
+  int mask = 0;
+  for (DWORD i = 0; i < 4; i++) {
+    XPad p;
+    if (g_xget(i, &p) == ERROR_SUCCESS) mask |= 1 << i;
+  }
+  if (mask != lastMask) {
+    lastMask = mask;
+    logf("xinput slots connected: %d%d%d%d (iw-pad %s)", mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, (mask >> 3) & 1,
+         GetModuleHandleA("iw-pad.dll") ? "loaded" : "not loaded");
+  }
   int skip = GetModuleHandleA("iw-pad.dll") ? 1 : 0;
   for (DWORD i = 0; i < 4; i++) {
     XPad p;
@@ -270,9 +409,11 @@ void pad_poll() {
   if (g_p2.fake) {
     if (g_p2.fakeUntil && GetTickCount() >= g_p2.fakeUntil) g_p2.fakePad = XPad{};
     g_p2.pad = g_p2.fakePad;
-  } else if (g_p2.index < 0) {
-    return;
-  } else if (g_xget(DWORD(g_p2.index), &g_p2.pad) != ERROR_SUCCESS) {
+  } else if (g_p2.index >= 0 && g_xget(DWORD(g_p2.index), &g_p2.pad) == ERROR_SUCCESS) {
+    // second XInput pad
+  } else if (hid_get(g_p2.pad)) {
+    if (!g_p2.connected) logf("player 2 pad: %s", g_hid.name);
+  } else {
     if (g_p2.connected) logf("player 2 pad disconnected");
     g_p2.connected = false;
     g_p2.pad = XPad{};

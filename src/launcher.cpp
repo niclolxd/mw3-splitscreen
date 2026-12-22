@@ -41,6 +41,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   const bool quoted = *args == L'"';
   for (args += quoted; *args && (quoted ? *args != L'"' : *args != L' '); args++) {}
   if (*args == L'"') args++;
+  // As a Steam launch option ("<path>\mw3ss.exe" %command%) Steam passes the game's own command first: drop that
+  // iw5sp.exe path and keep only its arguments.
+  {
+    const wchar_t* p = args;
+    while (*p == L' ') p++;
+    const bool q = *p == L'"';
+    const wchar_t* start = p + q;
+    const wchar_t* end = start;
+    while (*end && (q ? *end != L'"' : *end != L' ')) end++;
+    const std::wstring first(start, end);
+    if (first.size() >= 9 && _wcsicmp(first.c_str() + first.size() - 9, L"iw5sp.exe") == 0) args = end + (q && *end == L'"');
+  }
   std::wstring cmd = L"\"" + exe + L"\"" + args;
 
   // Started outside Steam on Windows, the game asks Steam to relaunch it (without our DLL) unless the Steam app id
