@@ -2976,7 +2976,16 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
 // Player 2's crosshair, by the game's own code (CG_DrawCrosshair 0x14003dc80): four thin arms whose gap follows the
 // weapon's current spread, plus the scope picture of scoped weapons. The functions read player 1's state, so player
 // 2's is put in its place for the call, with a 2D area covering the bottom half.
+// Blinded by a flashbang (0x14005f940): crosshair, name tags, map and markers are gone until it is over.
+bool player_flashed(uintptr_t ps) {
+  const int start = at<int>(ps + 0x51c), left = start + at<int>(ps + 0x520) - at<int>(0x14052a074);
+  if (!start || left <= 0) return false;
+  const int* def = reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518)));
+  return def && def[4] == 1;
+}
+
 void draw_p2_crosshair(uintptr_t ps) {
+  if (player_flashed(ps)) return;
   const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
   if (!(w & 0xff) || !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) || (at<uint32_t>(ps + 0xac) & 0x201800)) return;
   const int state = at<int>(ps + 0x20c);  // hidden while changing weapons and in some special states
@@ -3548,7 +3557,18 @@ void draw_p2_script_hud(uintptr_t ps) {
   at<uintptr_t>(0x140534dd8) = va(0x14054ea00 + 0x1a8);
   static uint32_t lightSeen[4] = {};
   hud_light(g_ear2.pos, g_rawAng, lightSeen);
+  // markers in the world are hidden while flashed: ask that about player 2
+  const uintptr_t stunKind = at<uintptr_t>(0x1405469a0);
+  const int stunStart = at<int>(0x1405469a8), stunLength = at<int>(0x1405469ac);
+  if (const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518))) {
+    at<uintptr_t>(0x1405469a0) = def;
+    at<int>(0x1405469a8) = at<int>(ps + 0x51c);
+    at<int>(0x1405469ac) = at<int>(ps + 0x51c) ? at<int>(ps + 0x520) : 0;
+  }
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
+  at<uintptr_t>(0x1405469a0) = stunKind;
+  at<int>(0x1405469a8) = stunStart;
+  at<int>(0x1405469ac) = stunLength;
   paint_p2_hud_menus();
   if (at<uint32_t>(ps + 0x10) & 2) reinterpret_cast<IntFn_t>(va(0x1400707e0))(0);  // the missile's readouts
   memcpy(cgPs + 0x10c, g_rawAng, 12);
@@ -3684,17 +3704,18 @@ void draw_partner_tag(const char* text, const float* rgb, const float head[3], c
   hud_text(text, x - hud_width(text, scale) / 2, y, scale, c);
 }
 
+bool player_flashed(uintptr_t ps);
 void draw_partner_tags(uintptr_t ps2, float top) {
   static const float blue[3] = {0.5f, 0.8f, 1.f}, orange[3] = {1.f, 0.72f, 0.3f};
   const uintptr_t ps1 = at<uintptr_t>(0x141140c30);  // the server's state of player 1
   float head[3];
-  if (!game_menu_up() && at<int>(ps2 + 0x160) > 0 && (at<uint8_t>(0x14054ea00 + 0x1a8 + 0x18c) & 1)) {
+  if (!game_menu_up() && !player_flashed(ps1) && at<int>(ps2 + 0x160) > 0 && (at<uint8_t>(0x14054ea00 + 0x1a8 + 0x18c) & 1)) {
     for (int i = 0; i < 3; i++) head[i] = at<float>(0x14054ea00 + 0x1a8 + 0x18 + i * 4);  // as drawn in player 1's view
     head[2] += at<float>(ps2 + 0x11c) + 16.f;
     draw_partner_tag("P2", orange, head, reinterpret_cast<float*>(va(0x140534e60)), reinterpret_cast<float*>(va(0x140534e6c)),
                      at<float>(0x140534e58), at<float>(0x140534e5c), 0);
   }
-  if (g_ear2Valid && !shop_on_top() && at<int>(ps1 + 0x160) > 0) {
+  if (g_ear2Valid && !shop_on_top() && !player_flashed(ps2) && at<int>(ps1 + 0x160) > 0) {
     for (int i = 0; i < 3; i++) head[i] = at<float>(0x14052a084 + 0x1c + i * 4);
     head[2] += at<float>(0x14052a084 + 0x11c) + 16.f;
     draw_partner_tag("P1", blue, head, g_ear2.pos, g_ear2.axis, g_p2TanX, g_p2TanY, top);
@@ -3849,13 +3870,13 @@ void draw_p2_hud() {
   draw_aim_dot(y0);
 #endif
   if (g_survivalMap && !g_menu.open) {
-    if (!game_menu_up() && !p1_remote())
+    if (!game_menu_up() && !p1_remote() && !player_flashed(0x14052a084))
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
   }
   if (g_fx.hideHud) return;  // the mission turned player 2's HUD off
   if (!g_menu.open) draw_p2_script_hud(ps);  // with the map
   if (!g_menu.open) draw_p2_messages(y0, W, h);
-  if (g_survivalMap && !g_menu.open && !g_p2Remote && !g_fx.hideMap)
+  if (g_survivalMap && !g_menu.open && !g_p2Remote && !g_fx.hideMap && !player_flashed(ps))
     draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
   draw_shield_cracks(ps, y0, W, h);
