@@ -12,7 +12,10 @@ via Proton).
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: crosshair, health, weapon and ammo, damage flash, "down" notice
 
-Not yet: player 2's gun model, player 2 pause menu, testing on Steam Machine and with two real controllers.
+- player 2 has first-person hands and gun, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
+  restart and quit; either player's menu pauses the game for both
+
+Not yet: testing on Steam Machine. The published pre-release is older than this source.
 
 Play offline: the 64-bit MW3 still has remote code execution bugs in Special Ops.
 
