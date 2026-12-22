@@ -946,7 +946,8 @@ void p2_build_cmd(UserCmd& c, const P2Input& in, bool pick) {
   c.angles[1] = int(in.yaw * (65536.f / 360.f)) & 0xffff;
   c.gunPitch = view + g_p2.gunOff[0];
   c.gunYaw = norm180(in.yaw + delta[1] + g_p2.gunOff[1]);
-  if (at<uint32_t>(ps + 0x14) & 4) {  // steering a missile or looking through the drone (0x14007de20)
+  // Looking through the drone (+0x14 bit 4) or steering the flying missile (+0x10 bit 2), see 0x14007de20.
+  if ((at<uint32_t>(ps + 0x14) & 4) || (at<uint32_t>(ps + 0x10) & 2)) {
     c.buttons = (c.buttons & ~0x1000) | 0x100000;
     auto s8 = [](float v) { return uint8_t(int8_t(v > 1 ? 127.f : v < -1 ? -127.f : v * 127.f)); };
     c.rest[0x3e - 0x2c] = s8((g_p2Invert ? 1.f : -1.f) * stick(g_p2.pad.ry, 0.2f));
@@ -2153,6 +2154,10 @@ void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, 
   }
   const uint8_t b = at<uint8_t>(0x14054ed34);
   if (!g_p2Remote) at<uint8_t>(0x14054ed34) = b & ~1;  // seen from outside through a drone or missile
+  // The camera sits inside the missile: leave its model out of player 2's picture.
+  const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  if (g_p2Remote && (at<uint32_t>(rps + 0x10) & 2) && at<uint32_t>(rps + 0x44) < 0x7fe)
+    reinterpret_cast<void(__fastcall*)(uint32_t)>(va(0x1401d68e0))(at<uint32_t>(rps + 0x44));
   orig(lc, flag);
   at<uint8_t>(0x14054ed34) = b;
   if (g_showGun) p2_add_weapon();
