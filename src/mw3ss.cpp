@@ -927,12 +927,70 @@ void hook_pip_viewport(int lc) {  // 0x14005437e: viewport from the script's PiP
 }
 
 using CalcFovTan_t = void (*)(float fov, float aspect, float* tx, float* ty);
-void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546a6: same horizontal FOV as player 1
+// ---- Player 2's zoom ----
+// Same math as the game's own CG_GetViewFov (0x140069e60) and ADS zoom fraction (0x140071a60), with player 2's weapon
+// and aiming state. The server's ADS fraction changes at 20 Hz, so it is interpolated between updates.
+float g_aspect = 16.f / 9.f;  // player 1's full-screen aspect, captured in hook_calc_fov
+float p2_ads() {
+  static float prev = 0.f, cur = 0.f;
+  static LARGE_INTEGER tPrev{}, tCur{};
+  if (!g_local || !at<uintptr_t>(0x141140c30)) return prev = cur = 0.f;
+  const float v = at<float>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x338);
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  if (v != cur) {
+    // after a pause the last sample is old: this change happened within one server frame
+    prev = cur;
+    tPrev = tCur;
+    cur = v;
+    tCur = now;
+  }
+  double span = tPrev.QuadPart ? seconds_between(tPrev, tCur) : 0.05;
+  if (span > 0.1 || span < 0.02) span = 0.05;
+  double f = seconds_between(tCur, now) / span;
+  if (f > 1) f = 1;
+  return float(prev + (cur - prev) * f);
+}
+float p2_fov() {
+  float fov = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov
+  if (g_local && at<int>(0x142530ac8) == 4 && at<uintptr_t>(0x141140c30)) {
+    const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
+    const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+    typedef char(__fastcall * CanAim_t)(uint64_t, uint8_t);
+    typedef float(__fastcall * ZoomFov_t)(uint64_t, uint8_t);
+    typedef void(__fastcall * ZoomFrac_t)(uint64_t, uint8_t, float*, float*);
+    static float last = 0.f;
+    static bool in = true;
+    const float ads = p2_ads();
+    if (ads > last) in = true;
+    if (ads < last) in = false;
+    last = ads;
+    if ((w & 0xff) && at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) && ads > 0.f && at<int>(ps + 0x160) > 0 &&
+        !(at<uint32_t>(ps + 0xac) & 0x1800) && reinterpret_cast<CanAim_t>(va(0x140027ae0))(w, alt)) {
+      const float zoom = reinterpret_cast<ZoomFov_t>(va(0x140022630))(w, alt);
+      float fIn[4] = {}, fOut[4] = {};
+      reinterpret_cast<ZoomFrac_t>(va(0x140024620))(w, alt, fIn, fOut);
+      const float part = in ? fIn[0] : fOut[0];
+      float k = ads >= 1.f ? 1.f : part > 0.f ? (ads - (1.f - part)) / part : 0.f;
+      k = k < 0.f ? 0.f : k > 1.f ? 1.f : k;
+      if (zoom > 1.f) fov = fov * (1.f - k) + (zoom < fov ? zoom : fov) * k;
+    }
+  }
+  return fov * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce88) + 0x10);
+}
+
+void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546a6: player 2's own zoom
   if (!g_split) {
     reinterpret_cast<CalcFovTan_t>(va(0x1402bbf30))(fov, aspect, tx, ty);
     return;
   }
-  *tx = at<float>(0x140534e58);
+  if (g_camTest) {
+    *tx = at<float>(0x140534e58);
+  } else {
+    float unused;
+    reinterpret_cast<CalcFovTan_t>(va(0x1402bbf30))(p2_fov(), g_aspect, tx, &unused);
+  }
   *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
 }
 
@@ -997,7 +1055,7 @@ void p2_add_weapon() {
   if (k > 1.f) k = 1.f;
   g_bobPhase += (dt < 0.1f ? dt : 0.1f) * (6.f + 4.f * k);
   const float s = sinf(g_bobPhase);
-  const float ads = at<float>(ps + 0x338);
+  const float ads = p2_ads();
   const float bobR = s * 0.35f * k * (1.f - ads), bobU = -fabsf(s) * 0.3f * k * (1.f - ads);
   reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, ax);  // forward, left, up
   const float F = g_gunF + (g_gunAdsF - g_gunF) * ads;
@@ -1046,6 +1104,7 @@ void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
 }
 
 void hook_calc_fov(int lc) {
+  if (at<float>(0x14054de40) > 0.f && at<float>(0x14054de44) > 0.f) g_aspect = at<float>(0x14054de40) * at<float>(0x14054de44);
   reinterpret_cast<IntFn_t>(va(0x140068a80))(lc);
   if (g_split && g_pass == 1) {
     float* tan = reinterpret_cast<float*>(va(0x140534e58));
