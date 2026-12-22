@@ -2211,9 +2211,16 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
   }
 }
 
+// A small D-pad with one direction lit: 0 up, 1 down, 2 left, 3 right.
+void draw_dpad(float cx, float cy, int dir, const float* lit) {
+  const float dim[4] = {1, 1, 1, 0.3f}, s = 4.f;
+  static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};
+  hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
+  for (int i = 0; i < 4; i++) hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, i == dir ? lit : dim);
+}
+
 // Equipment on the D-pad (claymores, C4, air support, ...): icon, count and direction, left of the grenades.
 void draw_slots(uintptr_t ps, float right, float bottom) {
-  static const char* const names[4] = {"UP", "DOWN", "LEFT", "RIGHT"};
   float x = right;
   for (int i = 3; i >= 0; i--) {
     if (at<int>(ps + 0x4dc + i * 4) != 1) continue;
@@ -2229,12 +2236,12 @@ void draw_slots(uintptr_t ps, float right, float bottom) {
     const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f};
     const float* c = ammo <= 0 ? none : active ? sel : normal;
     const float width = wide ? 60.f : 30.f;
-    x -= width + 36.f;
+    x -= width + 28.f;
     if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - 30.f, width, 30.f, 0, 0, 1, 1, c, icon);
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
     hud_text(n, x + width + 4, bottom - 6, 0.4f, c);
-    hud_text(names[i], x, bottom + 14, 0.22f, c);
+    draw_dpad(x + width / 2, bottom + 9, i, c);
   }
 }
 
@@ -2385,7 +2392,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   draw_grenades(ps, right, bottom - 74);
-  draw_slots(ps, right - 146, bottom - 74);
+  draw_slots(ps, right - 106, bottom - 74);  // left of the grenades, same spacing
   const int w = at<int>(ps + 0x330);
   if (!(w & 0xff) || !weapon_def(w)) return;
   const float white[4] = {1, 1, 1, 0.85f};
@@ -2400,7 +2407,8 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   char label[256] = "", ammo[32];
   reinterpret_cast<char*(__fastcall*)(uint32_t, char, char*, int)>(va(0x140071790))(uint32_t(w), alt, label, sizeof label);
   if (!label[0]) weapon_label(w, label, 48);
-  snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
+  if (at<int>(weapon_def(w) + 0x60) != 0 && !reserve) snprintf(ammo, sizeof ammo, "%d", clip);  // equipment: just how many
+  else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
   hud_text(ammo, right - hud_width(ammo, 0.5f), bottom - 22, 0.5f, white);
   hud_text(label, right - hud_width(label, 0.35f), bottom - 50, 0.35f, white);
 }
