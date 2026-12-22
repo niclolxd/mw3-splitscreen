@@ -2275,7 +2275,7 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
 // Player 2's minimap, cash, challenges and so on: pieces of the game's own HUD, which are menus painted by name
 // (0x1402abb70) from the HUD's menu list 0x14062d000. Called while player 2's state, area and camera are in place.
 void paint_p2_hud_menus() {
-  static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
+  static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "combat_performance",
                                       "unlock_hint", "armory_unlock_hint"};
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
@@ -2437,6 +2437,38 @@ void draw_p2_flashed(uintptr_t ps, float top, float w, float h) {
   hud_rect(0, top, w, h, white);
 }
 
+struct DataRef { uintptr_t def, type; uint32_t offset, error; };  // a field of sp/playerdata.def
+// Player 2's cash in Survival. The game's own piece ("credit") counts up and down through one variable for the whole
+// PC, so it always shows player 1's amount; this reads player 2's from the server's data.
+void draw_p2_cash(float bottom) {
+  const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(const char*, unsigned)>(va(0x1402c0770))("sp/playerdata.def", 0x1ffc);
+  if (!def) return;
+  auto field = [&](const char* name) {
+    DataRef ref{};
+    reinterpret_cast<void(__fastcall*)(uintptr_t, DataRef*)>(va(0x1402c0e60))(def, &ref);
+    reinterpret_cast<void(__fastcall*)(DataRef*, const char*)>(va(0x1402c0f30))(&ref, name);
+    int v = 0;
+    if (!ref.error) memcpy(&v, reinterpret_cast<void*>(va(0x14252d06c + 16000 + ref.offset)), 4);
+    return v;
+  };
+  if (field("surHUD_wave") <= 0) return;  // not a Survival map
+  const int cash = field("surHUD_credits");
+  static int shown = 0, last = 0;
+  static DWORD changedAt = 0;
+  if (cash != last) {
+    last = cash;
+    changedAt = GetTickCount();
+  }
+  shown += (cash - shown) / 6;  // counts to the new amount
+  if (cash - shown < 6 && shown - cash < 6) shown = cash;
+  const bool fresh = changedAt && GetTickCount() - changedAt < 1500;
+  const float white[4] = {1, 1, 1, 0.9f}, line[4] = {1, 1, 1, 0.35f}, up[4] = {0.45f, 0.9f, 0.45f, 1}, down[4] = {0.95f, 0.45f, 0.4f, 1};
+  char s[32];
+  snprintf(s, sizeof s, "$ %d", shown);
+  hud_rect(24, bottom - 36, 180, 1, line);
+  hud_text(s, 24, bottom - 18, 0.4f, fresh && cash > shown ? up : fresh && cash < shown ? down : white);
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -2478,6 +2510,7 @@ void draw_p2_hud() {
   }
 
   draw_health_bar(ps, H);
+  draw_p2_cash(H);
 
   draw_ammo_corner(ps, W - 24, H);
   // Divider between the halves.
@@ -2787,7 +2820,6 @@ int xp_boost(int client, int real) {
   return g_xpBoost[client];
 }
 
-struct DataRef { uintptr_t def, type; uint32_t offset, error; };
 int data_client(const uintptr_t* buffer) {
   return *buffer == va(0x14252d06c) ? 0 : *buffer == va(0x14252d06c + 16000) ? 1 : -1;
 }

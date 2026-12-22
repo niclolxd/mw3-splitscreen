@@ -12,6 +12,7 @@ via Proton).
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: the game's own minimap, crosshair and script messages; both players: weapon and ammo, grenades, equipment,
   a health bar for both players
+- both players count as level 50 in split screen, without changing the saved rank
 - Survival: player 2 has their own cash, wave, challenges and wave summary, can ready up (BACK / Create) and use the
   armories (the shop opens in their half while player 1 plays on)
 - player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
