@@ -1,0 +1,33 @@
+# Changes
+
+## v0.2.0 (2026-12-22)
+
+**Setup program.** One file that finds the game, installs the mod and controller support, and can uninstall them.
+
+**Split screen is part of the game's menus.** SPLIT SCREEN stands under SOLO PLAY in Special Ops (in STORE's place) and
+opens the game's own lists of maps and missions. Under the picture: both players, their controllers, difficulty, roles,
+"ready" for both, and a countdown. Firewall and Fire Mission, which need two players, can be played. After a mission you
+are back at the list.
+
+**Player 2 has what player 1 has:**
+- weapons: two guns at once, grenade launchers and hybrid sights, scopes, riot shield (hits and cracks), rocket and knife
+  models, reload hint, red number when the clip is low, reliable switching
+- the Predator missile: drone view, steering, target boxes, crosshair, thermal picture with motion trails; air support and
+  bought squads on the D-pad
+- mission seats: AC-130 gunner, security cameras with guns, helicopter, bomb suit with its visor
+- flashbangs and stun grenades: white-out, frozen picture, drifting view, trails; crosshair and markers hidden meanwhile
+- own armories (both players can shop at once), own hints, sounds, screen shake, blood and pickup pictures
+- smooth turning at any frame rate
+
+**Both players:** button pictures for Xbox and PlayStation controllers, shops open with one press, ready up with B /
+Circle, larger minimaps, P1/P2 tags, aim assist, no mouse arrow in the menus while using a controller.
+
+**Fixed:** static noise in gunfights in split screen, menu buttons also moving the player, aim assist aiming above downed
+enemies.
+
+**Known:** a claymore in player 2's hands is not drawn; Chaos and DLC maps are not tested; eight of the sixteen
+missions have only been started, the other eight not been tried yet; not tried on Steam Machine / Proton.
+
+## v0.1.0
+
+First test version.

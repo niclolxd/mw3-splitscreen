@@ -28,3 +28,14 @@ Release used: https://github.com/GalvarinoDev/IW-Pad/releases/tag/$IWPAD_VER (iw
 EOF
 (cd "$R" && /c/Windows/System32/tar.exe -a -c -f "../mw3-splitscreen-$VER.zip" *)
 ls -la "$R.zip"
+
+# The same as one setup program, everything inside.
+BIN=${LLVM_MINGW:-$(ls -d /c/Tools/llvm-mingw-* | head -1)}/bin
+S=build/setup
+rm -rf "$S" && mkdir -p "$S"
+cp "$R/mw3ss.exe" "$R/mw3ss.dll" "$R/iw-pad.dll" "$R/README.txt" "$R/third-party/IW-Pad.txt" \
+   "$R/third-party/IW-Pad-LICENSE.txt" packaging/setup/setup.manifest packaging/setup/setup.rc "$S/"
+(cd "$S" && "$BIN/x86_64-w64-mingw32-windres.exe" setup.rc -o setup.o)
+"$BIN/x86_64-w64-mingw32-clang++" -std=c++20 -O2 -Wall -static -s -mwindows -municode "-DSETUP_VERSION=L\"$VER\"" \
+  -o "build/release/mw3-splitscreen-setup-$VER.exe" src/setup.cpp "$S/setup.o" -lcomctl32 -lshell32 -lole32 -luuid -ladvapi32
+ls -la build/release/

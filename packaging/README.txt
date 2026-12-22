@@ -4,10 +4,11 @@ For Call of Duty: Modern Warfare 3 (2011) on Steam, 64-bit single player / Speci
 Early test version. Play OFFLINE: the 64-bit MW3 still has remote code execution bugs in Special Ops.
 
 INSTALL
-1. Copy mw3ss.exe, mw3ss.dll and iw-pad.dll into the game folder (next to iw5sp.exe).
+1. Easiest: run mw3-splitscreen-setup.exe. It finds the game, installs everything and can uninstall it again.
+   By hand (zip): copy mw3ss.exe, mw3ss.dll and iw-pad.dll into the game folder (next to iw5sp.exe).
    Steam: right-click the game > Manage > Browse local files.
 2. Start the game with mw3ss.exe instead of the normal launcher.
-   - Windows: double-click mw3ss.exe (Steam must be running).
+   - Windows: the desktop shortcut, or double-click mw3ss.exe (Steam must be running).
    - Steam Machine / Steam Deck / Linux (Proton, not tested yet): set the launch option to
        bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%
      and in Steam Input use a gamepad layout for each controller.
@@ -44,5 +45,5 @@ KNOWN LIMITS
 FILES
   mw3ss.exe    launcher: starts the game and loads the mod
   mw3ss.dll    the split-screen mod (writes mw3ss.log in the game folder)
-  iw-pad.dll   IW-Pad, controller support for player 1 (see third-party/)
-Uninstall: delete these three files.
+  iw-pad.dll   IW-Pad, controller support for player 1 (licence and source: see the IW-Pad files)
+Uninstall: run the setup again and choose Uninstall, or delete these three files.

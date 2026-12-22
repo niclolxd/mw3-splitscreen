@@ -4,7 +4,7 @@ Local 2-player split-screen Spec Ops and Survival for the PC version of Call of 
 64-bit Steam build (`iw5sp.exe`), for playing on a TV with two controllers (also meant for Steam Machine / SteamOS
 via Proton).
 
-**Status: early test version (0.1).** Working on PC:
+**Status: early test version (0.2).** See [CHANGELOG.md](CHANGELOG.md). Working on PC:
 - SPLIT SCREEN in the game's own Special Ops menu: map, difficulty, roles, both controllers and "ready" for both players;
   also for the missions that need two players
 - player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
@@ -18,14 +18,15 @@ via Proton).
 - player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
   restart and quit; either player's menu pauses the game for both
 
-Not yet: testing on Steam Machine. The published pre-release is older than this source.
+Not yet: testing on Steam Machine.
 
 Play offline: the 64-bit MW3 still has remote code execution bugs in Special Ops.
 
 ## Install
 
-Download the zip from the latest release and follow `README.txt` inside it (copy three files into the game folder,
-start the game with `mw3ss.exe`). The zip includes [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (GPLv3, by
+Download `mw3-splitscreen-setup` from the [latest release](https://github.com/niclolxd/mw3-splitscreen/releases) and run it: it finds the
+game through Steam, installs everything and makes a shortcut. Windows may warn that it does not know the program (it is
+not signed). There is also a zip to copy by hand. Both include [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (GPLv3, by
 GalvarinoDev) unmodified, for player 1's controller, with its licence and source link.
 
 ## How it works
@@ -34,6 +35,7 @@ GalvarinoDev) unmodified, for player 1's controller, with its licence and source
 - `src/mw3ss.cpp` (`mw3ss.dll`): hooks the game. Player 2 is the second client of the game's own Spec Ops co-op
   mode, hosted locally with no network; its input is built from an XInput pad each server frame.
 - `FEASIBILITY.md` and `reports/` hold the reverse-engineering notes for each milestone.
+- `src/setup.cpp`: the setup program.
 - Build: `sh build.sh` (llvm-mingw). Package: `sh tools/package.sh VERSION`.
 
 This repository holds only original code, patches and notes. It contains no game files: you need your own copy
