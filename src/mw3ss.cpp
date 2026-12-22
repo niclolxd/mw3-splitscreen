@@ -446,6 +446,7 @@ float hud_k();
 const char* button_mark(const char* name, bool ps);
 bool g_reloadHint = false;  // the "Reload" hint is being drawn
 extern bool g_p2Text;
+void p2_shield_blast(int event, int damage);
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
@@ -1167,6 +1168,7 @@ void p2_events(int next) {
       if (e >= 0xd && e <= 0xf && param >= 1 && param <= 3 && !(at<uint32_t>(ps + 0xc) & 4))
         g_p2Hint = {2 + param, at<int>(ps + 0x330), at<int>(0x14052a074)};  // no room to stand, to crouch, to lie down
       if (e == 0x12) p2_out_of_ammo(ps);
+      if (e == 0x41 || e == 0x42) p2_shield_blast(e, param);
       if (e == 0x63 || e == 0x64)
         g_p2Hint = {2, reinterpret_cast<int(__fastcall*)(uintptr_t, int)>(va(0x140025490))(ps, at<int>(ps + (e == 0x63 ? 0x328 : 0x32c))),
                     at<int>(0x14052a074)};
@@ -3504,6 +3506,7 @@ void hook_pip_2d_begin() {  // inside 0x1401d81e0: the start of the extra camera
   if (g_split && g_local) p2_thermal_smear();
 }
 
+void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -3527,6 +3530,7 @@ void draw_p2_hud() {
   if (g_survivalMap && !g_menu.open && !g_p2Remote)
     draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
+  draw_shield_cracks(ps, y0, W, h);
   draw_p2_flashed(ps, y0, W, h);
 
   const int health = at<int>(ps + 0x160);
@@ -3681,7 +3685,81 @@ void* __fastcall hook_last_alias(uint8_t pl, uint32_t w, uint8_t alt) {
 // 0x70..0x8e land, 0x8f..0xad hard land); player 2's character gets the same events.
 typedef void(__fastcall* EntityEvent_t)(int lc, uint8_t* cent, int event, uint8_t flags);
 EntityEvent_t g_origEntityEvent = nullptr;
+// Bullets on player 2's riot shield (event 0x3f, 0x14006ef90): sound and shake with player 2's view in place. The marks on
+// the glass are drawn by draw_shield_cracks; the game's are fixed to player 1's hands.
+struct ShieldHit { float x, y; int time; uint32_t seed; } g_shieldHits[12] = {};
+int g_shieldHitN = 0;
+struct AsPlayer2View {  // player 2's eye where the game looks for player 1's, for one call
+  uint8_t view[48], gun[12];
+  AsPlayer2View() {
+    memcpy(view, reinterpret_cast<void*>(va(0x140534e60)), sizeof view);
+    memcpy(gun, reinterpret_cast<void*>(va(0x140534e94)), sizeof gun);
+    memcpy(reinterpret_cast<void*>(va(0x140534e60)), g_ear2.pos, 12);
+    memcpy(reinterpret_cast<void*>(va(0x140534e6c)), g_ear2.axis, 36);
+    memcpy(reinterpret_cast<void*>(va(0x140534e94)), g_ear2.pos, 12);
+  }
+  ~AsPlayer2View() {
+    memcpy(reinterpret_cast<void*>(va(0x140534e60)), view, sizeof view);
+    memcpy(reinterpret_cast<void*>(va(0x140534e94)), gun, sizeof gun);
+  }
+};
+void p2_shield_hit(const uint8_t* cent) {
+  const uint32_t where = *reinterpret_cast<const uint32_t*>(cent + 0xe4);
+  float v[3] = {};
+  uint8_t back[8] = {};
+  reinterpret_cast<void(__fastcall*)(uint32_t, float*, uint8_t*)>(va(0x14000f740))(where, v, back);
+  g_shieldHits[g_shieldHitN++ % 12] = {v[1], v[2], at<int>(0x14052a074), GetTickCount() * 2654435761u + where};
+  const int queued = at<int>(0x140547e78);
+  at<int>(0x140547e78) = 2;  // full: no mark on player 1's shield
+  {
+    AsPlayer2View as;
+    using Hit_t = void(__fastcall*)(uint32_t, uint32_t, uint32_t, uint8_t, uint32_t, uint64_t, uint32_t);
+    reinterpret_cast<Hit_t>(va(0x14006ef90))(0, *reinterpret_cast<const uint16_t*>(cent + 0x162), *reinterpret_cast<const uint32_t*>(cent + 0x158),
+                                             0, cent[0xdd], 0x3f, where);
+  }
+  at<int>(0x140547e78) = queued;
+}
+void p2_shield_blast(int event, int damage) {  // a grenade (0x41) or an explosion (0x42) on the shield: shake
+  if (!g_ear2Valid) return;
+  AsPlayer2View as;
+  if (event == 0x41) reinterpret_cast<void(__fastcall*)()>(va(0x140070c80))();
+  else reinterpret_cast<void(__fastcall*)(int, int)>(va(0x140070cc0))(0, damage);
+}
+void draw_shield_cracks(uintptr_t ps, float top, float w, float h) {
+  const int gun = at<int>(ps + 0x330), now = at<int>(0x14052a074);
+  const uintptr_t d = gun & 0xff ? weapon_def(gun) : 0;
+  if (!d || at<int>(d + 0x54) != 4 || g_p2TanX <= 0 || g_p2TanY <= 0) return;  // 4: riot shield
+  const float k = hud_k();
+  for (const ShieldHit& hit : g_shieldHits) {
+    const int age = now - hit.time;
+    if (!hit.time || age < 0 || age > 25000) continue;
+    const float depth = 16.f;  // the shield is held about this far from the eye
+    const float cx = (1.f - hit.x / depth / g_p2TanX) * 0.5f * w, cy = top + (1.f - hit.y / depth / g_p2TanY) * 0.5f * h;
+    const float fade = age > 20000 ? float(25000 - age) / 5000.f : 1.f;
+    uint32_t r = hit.seed | 1;
+    auto rnd = [&] { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return float(r % 1000) / 1000.f; };
+    auto dot = [&](float x, float y, float s, float a) {
+      const float c[4] = {0.93f, 0.96f, 1.f, a * fade};
+      if (x > 0 && x < w && y > top && y < top + h) hud_rect(x - s / 2, y - s / 2, s, s, c);
+    };
+    dot(cx, cy, 5 * k, 0.8f);
+    const int arms = 6 + int(rnd() * 3);
+    for (int a = 0; a < arms; a++) {
+      float ang = (float(a) + rnd() * 0.7f) * 6.2832f / float(arms);
+      const float len = (14 + rnd() * 26) * k;
+      float x = cx, y = cy;
+      for (float t = 0; t < len; t += 1.5f * k) {
+        x += cosf(ang) * 1.5f * k;
+        y += sinf(ang) * 1.5f * k;
+        if (rnd() < 0.12f) ang += (rnd() - 0.5f) * 1.1f;
+        dot(x, y, (t < len * 0.4f ? 1.6f : 1.f) * k, 0.65f * (1.f - t / len * 0.6f));
+      }
+    }
+  }
+}
+
 void __fastcall hook_entity_event(int lc, uint8_t* cent, int event, uint8_t flags) {
+  if (event == 0x3f && g_local && g_split && g_ear2Valid && *reinterpret_cast<uint16_t*>(cent + 0x164) == 1) p2_shield_hit(cent);
   if (event >= 0x70 && event <= 0xad && is_p2_cent(cent)) {
     int dip = *reinterpret_cast<int*>(cent + 0xe4);
     if (event >= 0x8f) dip = reinterpret_cast<int(__fastcall*)(float)>(va(0x140010720))(float(dip));
@@ -4608,6 +4686,10 @@ void mod_command(char* line) {
     if (arg) sscanf(arg, "%d %f %f %f %f %d", &g_smear, &g_smearAt[0], &g_smearAt[1], &g_smearAt[2], &g_smearAt[3], &g_smearId);
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
     g_testThermal = arg && *arg == '1';
+  } else if (!strcmp(line, "!shieldhit")) {  // a mark on player 2's shield
+    static uint32_t n = 7;
+    n = n * 1103515245u + 12345u;
+    g_shieldHits[g_shieldHitN++ % 12] = {float(int(n >> 16) % 9 - 4), float(int(n >> 8) % 9 - 4), at<int>(0x14052a074), n};
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
