@@ -2848,14 +2848,16 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
 // Anywhere in a text, "\x01" and a letter stand for a button. The game's text drawing (0x1401d1790) and measuring
 // (0x1401b80f0) are hooked: they leave room for it, and it is drawn there from small rectangles.
 //   PlayStation: a cross, b circle, c square, d triangle; Xbox: A B C(X) D(Y)
-//   e L1, f R1, g L2, h R2, i LB, j RB, k LT, l RT, m L3, n R3, u/v/w/x D-pad up/down/left/right, y Create, z Back
+//   e L1, f R1, g L2, h R2, i LB, j RB, k LT, l RT, m L3, n R3, u/v/w/x D-pad up/down/left/right, y Create, z Back,
+//   s Start, o Options, q left stick
 struct ButtonRun { uint8_t x, y, w, h; float rgba[4]; };
 struct ButtonPic { char id = 0; int size = 0, n = 0; ButtonRun* runs = nullptr; };
-float button_aspect(char id) { return strchr("efghijkl", id) ? 1.55f : strchr("yz", id) ? 2.6f : 1.f; }
+float button_aspect(char id) { return strchr("efghijkl", id) ? 1.55f : strchr("yzs", id) ? 2.6f : id == 'o' ? 3.f : 1.f; }
 const char* button_label(char id) {
   static const struct { char id; const char* text; } labels[] = {
       {'A', "A"}, {'B', "B"}, {'C', "X"}, {'D', "Y"}, {'e', "L1"}, {'f', "R1"}, {'g', "L2"}, {'h', "R2"}, {'i', "LB"}, {'j', "RB"},
-      {'k', "LT"}, {'l', "RT"}, {'m', "L3"}, {'n', "R3"}, {'y', "CREATE"}, {'z', "BACK"}};
+      {'k', "LT"}, {'l', "RT"}, {'m', "L3"}, {'n', "R3"}, {'y', "CREATE"}, {'z', "BACK"},
+      {'s', "START"}, {'o', "OPTIONS"}, {'q', "L"}};
   for (const auto& l : labels)
     if (l.id == id) return l.text;
   return nullptr;
@@ -2954,6 +2956,15 @@ float button_room(char id, void* font) { return button_height(font) * (button_as
 
 // "Reload" becomes "Press X to reload" with the player's button, as on consoles.
 const char* reload_hint(const char* s) {
+  // player 1 has to hold the button to take a gun from the ground (a controller also reloads with it)
+  if (s && g_local && !g_p2Text && !strncmp(s, "Press \x01", 7) && GetCurrentThreadId() == g_mainThread && p1_on_pad() &&
+      at<int>(0x14052a084 + 0x1b4) == 5 && at<int>(0x14052a084 + 0x1b8) < 0) {
+    const int ent = at<int>(0x14052a084 + 0x1bc);
+    if (ent < 0 || ent >= 0x7fe || at<uint8_t>(0x14054ea00 + uintptr_t(ent) * 0x1a8 + 0xdc) == 3) return s;
+    static char hold[256];
+    snprintf(hold, sizeof hold, "Hold %s", s + 6);
+    return hold;
+  }
   if (!g_reloadHint || !s || GetCurrentThreadId() != g_mainThread || (!g_p2Text && !p1_on_pad())) return s;
   using Localize_t = const char* (*)(const char*);
   const char* word = reinterpret_cast<Localize_t>(va(0x14029f120))("PLATFORM_RELOAD");
@@ -3035,7 +3046,8 @@ const char* button_mark(const char* name, bool ps) {
       {"L2", "\x01""g", "\x01""k"}, {"LT", "\x01""g", "\x01""k"}, {"R2", "\x01""h", "\x01""l"}, {"RT", "\x01""h", "\x01""l"},
       {"L3", "\x01""m", "\x01""m"}, {"LS", "\x01""m", "\x01""m"}, {"R3", "\x01""n", "\x01""n"}, {"RS", "\x01""n", "\x01""n"},
       {"D-PAD UP", "\x01""u", "\x01""u"}, {"D-PAD DOWN", "\x01""v", "\x01""v"}, {"D-PAD LEFT", "\x01""w", "\x01""w"}, {"D-PAD RIGHT", "\x01""x", "\x01""x"},
-      {"CREATE", "\x01""y", "\x01""z"}, {"BACK", "\x01""y", "\x01""z"}};
+      {"CREATE", "\x01""y", "\x01""z"}, {"BACK", "\x01""y", "\x01""z"},
+      {"START", "\x01""o", "\x01""s"}, {"LEFT STICK", "\x01""q", "\x01""q"}};
   char plain[32];  // IW-Pad colours its names: "^5X^7"
   size_t n = 0;
   for (const char* s = name; *s && n + 1 < sizeof plain; s++) {
@@ -3056,7 +3068,13 @@ using KeyName_t = int(__fastcall*)(int lc, const char* binding, char* out, int s
 int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   const int r = reinterpret_cast<KeyName_t>(va(0x1402adb00))(lc, binding, out, size);
   if (GetCurrentThreadId() != g_mainThread || !binding) return r;
-  if (g_local && !strcmp(out, "F5")) {  // Survival's "ready up": B / Circle
+  // driving and boats: the left stick
+  const bool move = !strncmp(binding, "+forward", 8) || !strncmp(binding, "+back", 5) || !strncmp(binding, "+move", 5);
+  if (g_local && move && strncmp(binding, "+movedown", 9) && (g_p2Text || p1_on_pad())) {
+    snprintf(out, size_t(size), "%s", button_mark("LEFT STICK", false));
+    return r;
+  }
+  if (g_local && (!strcmp(out, "F5") || !strcmp(binding, "skip"))) {  // Survival's "ready up": B / Circle
     g_readyShown[g_p2Text] = GetTickCount();
     if (g_p2Text) snprintf(out, size_t(size), "%s", button_mark("B", g_p2.index < 0 && !g_p2.fake));
     else if (p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark("B", false));
@@ -3070,6 +3088,8 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   static const struct { const char *start, *ps, *xbox; } names[] = {
       {"+activate", "SQUARE", "X"},      {"+usereload", "SQUARE", "X"},     {"+reload", "SQUARE", "X"},
       {"+gostand", "CROSS", "A"},        {"+stance", "CIRCLE", "B"},        {"+togglecrouch", "CIRCLE", "B"},
+      {"toggleprone", "CIRCLE", "B"},      {"togglecrouch", "CIRCLE", "B"},      {"+prone", "CIRCLE", "B"},
+      {"+throw", "L2", "LT"},             {"+speed", "L2", "LT"},             {"+holdbreath", "L3", "L3"},
       {"weapnext", "TRIANGLE", "Y"},     {"+frag", "R1", "RB"},             {"+smoke", "L1", "LB"},
       {"+attack", "R2", "RT"},           {"+speed_throw", "L2", "LT"},      {"+toggleads", "L2", "LT"},
       {"+melee", "R3", "R3"},            {"+sprint", "L3", "L3"},           {"+breath", "L3", "L3"},
@@ -4401,13 +4421,16 @@ void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "playe
   reinterpret_cast<Void_t>(va(0x1401d2930))();
   if (at<int>(0x1406e2558) == 6 || !g_xget) return;
   const char* msg = nullptr;
-  if (g_p2Joined) msg = "PLAYER 2 JOINED - CHOOSE A SPEC OPS MISSION (PLAYER 2: START TO LEAVE)";
-  else if (g_p2.index >= 0) msg = "PLAYER 2: PRESS START TO JOIN SPLIT SCREEN";
+  char line[160];
+  const char* start = button_mark("START", g_p2.index < 0 && !g_p2.fake);
+  if (g_p2Joined) snprintf(line, sizeof line, "PLAYER 2 JOINED - CHOOSE A SPEC OPS MISSION (PLAYER 2: %s TO LEAVE)", start), msg = line;
+  else if (g_p2.connected) snprintf(line, sizeof line, "PLAYER 2: PRESS %s TO JOIN SPLIT SCREEN", start), msg = line;
   if (!msg) return;
   const float c[4] = {1, 1, 1, 0.9f}, bg[4] = {0, 0, 0, 0.55f};
   const float W = float(vid_w()), H = float(vid_h());
-  hud_rect(0, H - 34, W, 34, bg);
-  hud_text(msg, 20, H - 10, 0.32f, c);
+  const float k = hud_k();
+  hud_rect(0, H - 34 * k, W, 34 * k, bg);
+  hud_text(msg, 20 * k, H - 11 * k, 0.32f * k, c);
 }
 
 bool install_m5() {
