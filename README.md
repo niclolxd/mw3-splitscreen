@@ -12,6 +12,8 @@ via Proton).
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: the game's reactive crosshair, weapon and ammo, grenades, D-pad equipment, damage flash, "down" notice;
   a health bar for both players
+- Survival: player 2 has their own cash, wave and challenge display and can use the armories (the shop fills the
+  screen and player 1 waits while player 2 shops)
 - player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
   restart and quit; either player's menu pauses the game for both
 

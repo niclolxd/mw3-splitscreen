@@ -192,6 +192,8 @@ DropClient_t g_origDrop = nullptr;  // drop remote client 0x140263900
 int g_p2Tick = 0;
 extern DWORD g_svThread;
 bool g_p2Joined = false;  // player 2 pressed START at the menus
+bool g_survival = false;  // the running local mission is a Survival map
+int g_session = 0;        // counts local missions
 
 // ---- Milestone 2: player 2's controller (XInput) -> usercmd (mapping: reports/07-m2-pad-mapping.md) ----
 struct XPad {
@@ -433,6 +435,11 @@ int g_p2Sens = 5;           // 1..10, 5 = default speed
 bool g_p2Invert = false;
 bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) is up
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
+extern bool g_shopOpen;
+void shop_input(const XPad& p, WORD pressed);
+void shop_server_cmd(const char* text);
+void shop_send_replies();
+bool shop_take_reply(const char* text);
 extern int g_menuFull;
 
 void settings_load() {
@@ -526,6 +533,19 @@ void pause_frame() {
   if (!inGame || !game_menu_up()) g_p1Menu = false;
   else if (reinterpret_cast<MenuOpen_t>(va(0x1402999b0))(0, "pausedmenu")) g_p1Menu = true;
   if (g_menu.open && !p2_menu_allowed()) p2_menu_close();
+  // Sometimes the game keeps "a menu has the input" after the mission briefing with no menu open: player 1 has no HUD
+  // and no controls. Clear it when that lasts a second.
+  static DWORD stuckSince = 0;
+  if (inGame && game_menu_up() && at<int>(0x142605050 + 0x14c0) == 0 && !load_wait()) {
+    if (!stuckSince) stuckSince = GetTickCount();
+    else if (GetTickCount() - stuckSince > 1000) {
+      logf("clearing a stuck menu flag");
+      reinterpret_cast<void(__fastcall*)(int, uint32_t)>(va(0x14007f310))(0, ~0x10u);
+      stuckSince = 0;
+    }
+  } else {
+    stuckSince = 0;
+  }
   const uintptr_t paused = at<uintptr_t>(0x141efb7a8);
   if (!paused) return;
   if (load_wait()) {
@@ -607,6 +627,12 @@ void pad_poll() {
   }
   if (!g_local) return;
   if (g_menu.open) return p2_menu_input(p, pressed);
+  if (g_shopOpen) {
+    g_p2.latched = 0;
+    g_inqN = 0;
+    g_inLast.buttons = 0;
+    return shop_input(p, pressed);
+  }
   if ((pressed & X_START) && p2_menu_allowed()) {
     g_menu = P2Menu{};
     g_menu.open = true;
@@ -847,6 +873,8 @@ bool local_start(const char* map, bool survival) {
   set_patch(g_noSend, true);
   set_patch(g_noStall, true);
   g_local = true;
+  g_survival = survival;
+  g_session++;
   g_p2.angInit = false;
   g_p2.stance = 0;
   g_p2.latched = 0;
@@ -875,6 +903,7 @@ void hook_pull_input() {
   const int last = at<int>(0x1425332ec), now = at<int>(0x14252b62c) > last ? at<int>(0x14252b62c) : last + 1;
   g_p2Tick++;
   p2_begin_cmds();
+  shop_send_replies();
   if (!g_inqN) g_inq[g_inqN++] = g_inLast;  // no frame was drawn since the last one: the buttons are still held
   int n = g_inqN;
   if (n > now - last) n = now - last;  // at least 1 ms each; the newest ones win
@@ -920,6 +949,11 @@ void hook_sv_frame(int msec) {
     at<int>(0x14064a034) = 2;  // slot 0 (player 1): normally set by the party's stats handshake, which we skip
     at<int>(0x14064a038) = now;
     at<uint8_t>(0x14252f469) = 0x7f;
+    // Player 2 has no profile here: same rank as player 1, so the Survival shops unlock the same things. This is the
+    // server's copy for client 1; it is never saved.
+    const int rank[2] = {0x14252d06c + 8 - 0x140000000, 0x14252d06c + 16 - 0x140000000};  // experience, prestige
+    for (const int r : rank)
+      if (!at<int>(0x140000000 + r + 16000)) memcpy(reinterpret_cast<void*>(va(0x140000000 + r + 16000)), reinterpret_cast<void*>(va(0x140000000 + r)), 4);
   }
   g_svThread = GetCurrentThreadId();
   g_origSvFrame(msec);
@@ -1879,6 +1913,12 @@ void half_placement(uint8_t* out) {
   }
   reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(vid_w()), float(vid_h() / 2), vid_w(), vid_h(), 0);
   for (int i = 0; i < 4; i++) *safe[i] = was[i];
+  // the game measures the bottom margin from the full screen: give the half its own, clear of the health bar
+  float* p = reinterpret_cast<float*>(out);
+  p[0x11] -= 14.f;
+  p[0x19] -= 14.f;
+  p[0xd] -= 14.f * p[5];
+  p[0x15] -= 14.f * p[5];
 }
 
 void hook_draw_2d(int lc, float* org, float* axis) {
@@ -2145,6 +2185,60 @@ void draw_p2_script_hud(uintptr_t ps) {
   memcpy(cgPs, savedPs, kPsSize);
 }
 
+// Survival: cash, wave and the two running challenges. Player 1 sees them through menus that read the "player data" of
+// this PC's player; player 2's values are in the server's copy for client 1 (0x14252d06c + 16000), by field name.
+int pdata_offset(const char* name) {
+  const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(const char*, unsigned)>(va(0x1402c0770))("sp/playerdata.def", 0x1ffc);
+  if (!def) return -1;
+  struct { uintptr_t def, type; int offset, error; } ref{};
+  reinterpret_cast<void(__fastcall*)(uintptr_t, void*)>(va(0x1402c0e60))(def, &ref);
+  reinterpret_cast<void(__fastcall*)(void*, const char*)>(va(0x1402c0f30))(&ref, name);
+  return ref.error ? -1 : ref.offset;
+}
+
+void draw_p2_survival(float bottom) {
+  if (!g_survival) return;
+  static int session = -1, credits, wave, label, progress, reward;
+  if (session != g_session) {
+    session = g_session;
+    credits = pdata_offset("surHUD_credits");
+    wave = pdata_offset("surHUD_wave");
+    label = pdata_offset("surHUD_challenge_label");
+    progress = pdata_offset("surHUD_challenge_progress");
+    reward = pdata_offset("surHUD_challenge_reward");
+    logf("survival data: credits %d wave %d challenge %d %d %d", credits, wave, label, progress, reward);
+  }
+  if (credits < 0 || wave < 0 || label < 0 || progress < 0 || reward < 0) return;
+  const uint8_t* d = reinterpret_cast<const uint8_t*>(va(0x14252d06c)) + 16000;
+  auto num = [&](int o) { int v; memcpy(&v, d + o, 4); return v; };
+  if (num(wave) <= 0) return;
+  const float white[4] = {1, 1, 1, 0.9f}, back[4] = {0, 0, 0, 0.5f};
+  const float x = 24;
+  char s[64];
+  snprintf(s, sizeof s, "$ %d", num(credits));
+  hud_text(s, x, bottom - 16, 0.42f, white);
+  float y = bottom - 44;
+  for (int i = 1; i >= 0; i--) {
+    char key[34];
+    memcpy(key, d + label + i * 33, 33);  // text of up to 32 characters: a localized string's name
+    key[33] = 0;
+    if (!key[0]) continue;
+    const char* text = reinterpret_cast<const char*(__fastcall*)(const char*)>(va(0x14029f120))(key);
+    float f;
+    memcpy(&f, d + progress + i * 4, 4);
+    if (!(f >= 0)) f = 0;
+    if (f > 1) f = 1;
+    hud_text(text ? text : key, x, y, 0.27f, white);
+    hud_rect(x, y + 3, 90, 4, back);
+    hud_rect(x, y + 3, 90 * f + 1, 4, white);
+    snprintf(s, sizeof s, "$ %d", num(reward + i * 4));
+    hud_text(s, x + 98, y + 9, 0.27f, white);
+    y -= 28;
+  }
+  snprintf(s, sizeof s, "WAVE %d", num(wave));
+  hud_text(s, x, float(vid_h() / 2) + 30, 0.32f, white);
+}
+
 // Health bar in the bottom left corner of a player's half.
 void draw_health_bar(uintptr_t ps, float bottom) {
   const int health = at<int>(ps + 0x160), full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
@@ -2206,6 +2300,7 @@ void draw_p2_hud() {
   }
 
   draw_health_bar(ps, H);
+  draw_p2_survival(H);
 
   draw_p2_grenades(ps, W - 24, H - 74);
   draw_p2_slots(ps, W - 170, H - 74);
@@ -2383,6 +2478,7 @@ void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
       g_svCmdLogged++;
       logf("p2 server cmd: %.200s", text);
     }
+    shop_server_cmd(text);
     if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
       const int w = atoi(text + 3);
       if (w > 0) {
@@ -2464,6 +2560,7 @@ void hook_cbuf(int lc, const char* text) {
     line[n] = 0;
     logf("cbuf %d: %s", lc, line);
   }
+  if (text && shop_take_reply(text)) return;
   if (text && intercept_launch(text)) return;
   g_origCbuf(lc, text);
 }
@@ -2488,7 +2585,7 @@ void full_menu_frame(bool inGame) {
     snprintf(last, sizeof last, "%s", top);
     if (top[0]) logf("game menu: %s", top);
   }
-  const bool full = inGame && (g_p1Menu || strstr(top, "eog_summary"));
+  const bool full = inGame && (g_p1Menu || g_shopOpen || strstr(top, "eog_summary"));
   if (full && g_split) {
     g_menuFull = g_splitMode;
     set_split(0);
@@ -2496,6 +2593,118 @@ void full_menu_frame(bool inGame) {
     if (inGame) set_split(g_menuFull);
     g_menuFull = 0;
   }
+}
+
+// ---- Player 2 at the Survival armories ----
+// The shop is a menu the script opens on the buying player's own game ("popupopen N" / "openmenu N"), and the choice
+// goes back as "mr N choice". Player 2 has no game of their own, so the menu opens on this one, player 2's pad moves
+// through it, and the choice is handed to the server as player 2's. The menu reads cash and unlocks from this PC's
+// player data; player 2's copy stands in only while the menu draws or handles a key, so nothing of it is ever saved.
+extern bool g_logSvCmd;
+char g_shopWant[64] = "";    // menu to open for player 2 on the next frame
+bool g_shopPopup = false;    // opened with "popupopen"
+bool g_shopOpen = false;     // player 2 is using a menu
+char g_shopReply[8][256];    // choices waiting for the next server frame
+int g_shopReplies = 0;
+
+struct ShopData {  // player 2's data in place of player 1's, for one call
+  static constexpr size_t kSize = 0x1ffc;
+  bool on;
+  static uint8_t* local() { return reinterpret_cast<uint8_t*>(va(0x141f09989)); }
+  static uint8_t* saved() { static uint8_t s[kSize]; return s; }
+  ShopData() : on(g_shopOpen && g_local && GetCurrentThreadId() == g_mainThread) {
+    if (!on) return;
+    memcpy(saved(), local(), kSize);
+    memcpy(local(), reinterpret_cast<void*>(va(0x14252d06c + 16000)), kSize);
+  }
+  ~ShopData() {
+    if (on) memcpy(local(), saved(), kSize);
+  }
+};
+
+void hook_ui_refresh(int lc) {  // 0x14029d170: draws the open menus
+  ShopData d;
+  reinterpret_cast<IntFn_t>(va(0x14029d170))(lc);
+}
+
+void shop_key(int key) {
+  ShopData d;
+  auto press = reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0));
+  press(0, key, 1);
+  press(0, key, 0);
+}
+
+// A server command for player 2 about menus.
+void shop_server_cmd(const char* text) {
+  const bool popup = !strncmp(text, "popupopen ", 10), open = !strncmp(text, "openmenu ", 9);
+  if (popup || open) {
+    const int n = atoi(text + (popup ? 10 : 9));
+    const char* name = n >= 0 && n < 32 ? reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(n + 0x11bf) : nullptr;
+    if (g_logSvCmd || (name && strstr(name, "armory"))) logf("p2 menu: %s (%s)", name ? name : "?", text);
+    if (name && strstr(name, "armory")) {
+      snprintf(g_shopWant, sizeof g_shopWant, "%s", name);
+      g_shopPopup = popup;
+    }
+  } else if (g_shopOpen && !strncmp(text, "popupclose", 10)) {
+    reinterpret_cast<void(__fastcall*)(int, uint8_t)>(va(0x140299aa0))(0, 1);
+  } else if (!strncmp(text, "popupclose", 10) || !strncmp(text, "closemenu", 9)) {
+    g_shopWant[0] = 0;
+  }
+}
+
+// The menu's answer, a console command queued by the menu: "cmd mr N choice". True when it was player 2's.
+bool shop_take_reply(const char* text) {
+  if (!g_shopOpen || strncmp(text, "cmd mr ", 7) || g_shopReplies >= 8) return false;
+  char* out = g_shopReply[g_shopReplies++];
+  snprintf(out, sizeof g_shopReply[0], "%s", text + 4);
+  if (char* e = strpbrk(out, "\r\n;")) *e = 0;
+  logf("p2 menu answer: %s", out);
+  return true;
+}
+
+void shop_send_replies() {  // from the server frame
+  for (int i = 0; i < g_shopReplies; i++)
+    reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(1, g_shopReply[i]);
+  g_shopReplies = 0;
+}
+
+void shop_frame(bool inGame) {
+  if (!inGame) {
+    g_shopWant[0] = 0;
+    g_shopOpen = false;
+    g_shopReplies = 0;
+    return;
+  }
+  if (g_shopWant[0] && !game_menu_up() && !g_menu.open && !load_wait()) {
+    char name[64];
+    snprintf(name, sizeof name, "%s", g_shopWant);
+    g_shopWant[0] = 0;
+    g_shopOpen = true;
+    ShopData d;
+    if (g_shopPopup) reinterpret_cast<int(__fastcall*)(int, const char*, char)>(va(0x14029ce80))(0, name, 1);
+    else reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14029bfa0))(0, name);
+    logf("p2 menu open: %s (%s)", name, top_menu());
+  } else if (g_shopOpen && !game_menu_up()) {
+    g_shopOpen = false;
+    g_p2.heldMask = g_p2.pad.buttons;  // the closing button must not also act in the game
+    logf("p2 menu closed");
+  }
+}
+
+// Player 2's pad while their menu is open.
+void shop_input(const XPad& p, WORD pressed) {
+  static int last = 0;
+  static DWORD repeatAt = 0;
+  const int dir = (p.buttons & X_UP) || p.ly > 20000 ? 154 : (p.buttons & X_DOWN) || p.ly < -20000 ? 155
+                : (p.buttons & X_LEFT) || p.lx < -20000 ? 156 : (p.buttons & X_RIGHT) || p.lx > 20000 ? 157 : 0;
+  const DWORD now = GetTickCount();
+  if (dir && (dir != last || now >= repeatAt)) {
+    shop_key(dir);
+    repeatAt = now + (dir != last ? 400 : 120);
+  }
+  last = dir;
+  if (pressed & X_A) shop_key(13);
+  if (pressed & (X_B | X_START)) shop_key(27);
 }
 
 // Called every frame before the screen is drawn: starts a pending split-screen mission, turns split screen on once
@@ -2513,6 +2722,7 @@ void menu_frame() {
     local_start(map, !strncmp(map, "so_survival", 11));
   }
   pause_frame();
+  shop_frame(g_local && state == 6);
   full_menu_frame(g_local && state == 6);
   if (g_local && state == 6) g_sawActive = true;
   if (g_local && g_p2Joined && state == 6 && !g_split && !g_menuFull) set_split(2);
@@ -2537,6 +2747,8 @@ void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "playe
 }
 
 bool install_m5() {
+  for (const uintptr_t site : {0x1400837a8, 0x1400838c1, 0x140083917})
+    if (!patch_call(site, 0x14029d170, reinterpret_cast<void*>(hook_ui_refresh))) return false;
   static const uint8_t cbuf[] = {0x48, 0x89, 0x5c, 0x24, 0x08};
   g_origCbuf = reinterpret_cast<Cbuf_AddText_t>(detour(kCbufAddText, cbuf, sizeof cbuf, reinterpret_cast<void*>(hook_cbuf)));
   if (!patch_call(0x14008393c, 0x1401d2930, reinterpret_cast<void*>(hook_ui_draw))) return false;
@@ -2611,6 +2823,9 @@ void mod_command(char* line) {
     g_scriptHud = !arg || *arg != '0';
   } else if (!strcmp(line, "!pdata")) {
     pdata_dump(arg);
+  } else if (!strcmp(line, "!shop")) {  // test: open a menu for player 2
+    snprintf(g_shopWant, sizeof g_shopWant, "%s", arg ? arg : "survival_armory_weapon");
+    g_shopPopup = true;
   } else if (!strcmp(line, "!sway")) {
     g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {
