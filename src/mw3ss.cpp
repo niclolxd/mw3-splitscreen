@@ -2085,7 +2085,10 @@ void pip_setup() {
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const int since = at<int>(ps + 0x51c), left = since + at<int>(ps + 0x520) - at<int>(0x14052a074);
     if (since && left > 0 && left <= at<int>(ps + 0x520)) {
-      const float stun = 5.f * (left < 1500 ? float(left) / 1500.f : 1.f);
+      // only effects that touch the picture: 1 flashed, 0 blurred for +0x04 ms; others only slow the player (AC-130 seat)
+      const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518));
+      const float most = !def ? 0.f : at<int>(def + 0x10) == 1 ? 5.f : at<int>(def + 0x10) == 0 && at<int>(def + 4) > 0 && at<int>(ps + 0x520) < 60000 ? 2.5f : 0.f;
+      const float stun = most * (left < 1500 ? float(left) / 1500.f : 1.f);
       if (stun > blur) blur = stun;
     }
   }
@@ -5222,6 +5225,8 @@ void mod_command(char* line) {
     g_testGod = arg && *arg == '1';
     if (!g_testGod)
       for (int i = 0; i < 2; i++) at<uint8_t>(0x140f57cf0 + uintptr_t(i) * 0x2a0 + 0x141) = 1;
+  } else if (!strcmp(line, "!p2fx") && arg) {  // a command as the mission would send it to player 2
+    p2_fx_command(arg, false);
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
