@@ -2367,7 +2367,7 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
     const uint32_t w = at<uint32_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8);
     if (!(w & 0xff) || !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8)) return false;
     if (at<uint8_t>(0x14054ea00 + uintptr_t(ent) * 0x1a8 + 0xdc) == 3) {  // a live grenade in reach
-      snprintf(out, n, "PRESS %s TO THROW BACK", g_p2.index < 0 && !g_p2.fake ? "R1" : "RB");
+      snprintf(out, n, "^3%s^7 throw back", g_p2.index < 0 && !g_p2.fake ? "R1" : "RB");
       return true;
     }
     const bool swap = at<int>(at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) + 0x60) == 0 &&
