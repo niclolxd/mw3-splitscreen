@@ -480,7 +480,26 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
     g_p2.sel = at<int>(ps + 0x330);
     g_p2.alt = (at<int>(ps + 0x334) >> 15) & 1;
   }
-  if (!(g_p2.sel & 0xff) && now - g_p2.lastSwitch > 1000) g_p2.weapNext = true;  // spawned empty-handed: pick the first weapon
+  if (!(g_p2.sel & 0xff) && now - g_p2.lastSwitch > 1000) {  // spawned empty-handed: take the best primary
+    // Weapon class (WeaponDef+0x58): 0 rifle, 1 sniper, 2 MG, 3 SMG, 4 shotgun, 5 pistol, 7 launcher.
+    int best = 0, bestRank = 99;
+    for (int k = 0; k < 15; k++) {
+      const int w = at<int>(ps + 0x234 + k * 4);
+      const uintptr_t d = w & 0xff ? weapon_def(w) : 0;
+      if (!d || at<int>(d + 0x60) != 0) continue;
+      const int cls = at<int>(d + 0x58);
+      const int rank = cls <= 4 ? 0 : cls == 5 ? 1 : 2;
+      if (rank < bestRank) { bestRank = rank; best = w; }
+    }
+    if (best) {
+      g_p2.sel = best;
+      g_p2.alt = false;
+      g_p2.lastSwitch = now;
+      g_p2.weapNext = false;
+    } else {
+      g_p2.weapNext = true;  // no class info: take the first weapon
+    }
+  }
   if (g_p2.weapNext) {
     g_p2.weapNext = false;
     const bool blocked = at<int>(ps + 4) >= 6 || (at<int>(ps + 0xc) & 0xc08) || (at<int>(ps + 0x334) & 0x880) ||
@@ -694,18 +713,60 @@ void set_split(int mode) {
   logf("split screen mode %d", mode);
 }
 
-// Player 2's eye: the server-side player state of client 1 (only while our local session runs), else a debug
-// camera 64 units to the right of player 1.
+// Player 2's eye. The server updates player 2's playerState only on its 20 Hz frames, so drawing it directly looks
+// choppy: the position is interpolated between the last two server updates (one update of delay, like a normal
+// client), and the view angles come from our own look accumulators every rendered frame unless the server moved
+// the view by itself (scripts, vehicles, death), in which case its angles are used.
+struct EyeSample {
+  float pos[3];
+  LARGE_INTEGER t;
+};
+EyeSample g_eyePrev{}, g_eyeCur{};
+bool g_eyeHave = false;
+
+double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
+  static LARGE_INTEGER f{};
+  if (!f.QuadPart) QueryPerformanceFrequency(&f);
+  return double(b.QuadPart - a.QuadPart) / double(f.QuadPart);
+}
+
 bool p2_eye(float eye[3], float angles[3]) {
   if (g_local && at<int>(0x142530ac8) == 4) {
+    if (!at<uintptr_t>(0x141140c30)) return false;
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-    if (!ps) return false;
     const float* o = reinterpret_cast<const float*>(ps + 0x1c);
     const float* a = reinterpret_cast<const float*>(ps + 0x10c);
-    eye[0] = o[0]; eye[1] = o[1]; eye[2] = o[2] + *reinterpret_cast<const float*>(ps + 0x11c);
+    float pos[3] = {o[0], o[1], o[2] + at<float>(ps + 0x11c)};
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!g_eyeHave || memcmp(pos, g_eyeCur.pos, sizeof pos)) {  // a new server update
+      float d2 = 0;
+      for (int i = 0; i < 3; i++) d2 += (pos[i] - g_eyeCur.pos[i]) * (pos[i] - g_eyeCur.pos[i]);
+      g_eyePrev = (!g_eyeHave || d2 > 256.f * 256.f) ? EyeSample{{pos[0], pos[1], pos[2]}, now} : g_eyeCur;  // snap on teleport
+      g_eyeCur = EyeSample{{pos[0], pos[1], pos[2]}, now};
+      g_eyeHave = true;
+    }
+    const double span = seconds_between(g_eyePrev.t, g_eyeCur.t);
+    double f = span > 0.001 ? seconds_between(g_eyeCur.t, now) / (span < 0.1 ? span : 0.1) : 1.0;
+    if (f > 1) f = 1;
+    for (int i = 0; i < 3; i++) eye[i] = float(g_eyePrev.pos[i] + (g_eyeCur.pos[i] - g_eyePrev.pos[i]) * f);
+
     angles[0] = a[0]; angles[1] = a[1]; angles[2] = a[2];
+    if (g_p2.angInit && at<int>(ps + 4) < 6) {  // alive: use our own look angles (same math the server uses)
+      const float* delta = reinterpret_cast<const float*>(ps + 0x60);
+      float pitch = norm180(g_p2.pitch + delta[0]);
+      if (pitch > 85.f) pitch = 85.f;
+      if (pitch < -85.f) pitch = -85.f;
+      const float yaw = norm180(g_p2.yaw + delta[1]);
+      const float dy = norm180(yaw - a[1]), dp = pitch - norm180(a[0]);
+      if (dy > -45.f && dy < 45.f && dp > -45.f && dp < 45.f) {  // otherwise the server moved the view: follow it
+        angles[0] = pitch;
+        angles[1] = yaw;
+      }
+    }
     return true;
   }
+  g_eyeHave = false;
   const float* org = reinterpret_cast<const float*>(va(0x140534e48 + 0x18));
   const float* left = reinterpret_cast<const float*>(va(0x140534e48 + 0x24 + 12));
   for (int i = 0; i < 3; i++) eye[i] = org[i] - left[i] * 64.f;
@@ -950,6 +1011,40 @@ bool install_m3() {
   return ok;
 }
 
+// ---- Server commands to player 2 ----
+// The server sends scripted orders (switch weapon, etc.) to a player's own game as reliable commands; player 2
+// has no game of its own, so SV_AddServerCommand drops them for its slot. We read the ones that matter here.
+typedef void(__fastcall* SvAddCmd_t)(uintptr_t cl, const char* text);
+SvAddCmd_t g_origSvAddCmd = nullptr;
+int g_svCmdLogged = 0;
+bool g_logSvCmd = false;  // log every server command sent to player 2 ("!svcmdlog 1")
+
+void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
+  if (g_local && text && (cl - 0x14252b638) / 16000 == 1) {
+    if (g_logSvCmd && strncmp(text, "cs ", 3) && g_svCmdLogged < 400) {
+      g_svCmdLogged++;
+      logf("p2 server cmd: %.80s", text);
+    }
+    if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
+      const int w = atoi(text + 3);
+      if (w > 0) {
+        g_p2.sel = w;
+        g_p2.alt = false;
+        g_p2.lastSwitch = GetTickCount();
+        g_p2.weapNext = false;
+        logf("p2 scripted weapon switch: %d", w);
+      }
+    }
+  }
+  g_origSvAddCmd(cl, text);
+}
+
+bool install_svcmd() {
+  static const uint8_t prologue[] = {0x48, 0x89, 0x74, 0x24, 0x18};
+  g_origSvAddCmd = reinterpret_cast<SvAddCmd_t>(detour(0x14026b810, prologue, sizeof prologue, reinterpret_cast<void*>(hook_sv_add_cmd)));
+  return g_origSvAddCmd != nullptr;
+}
+
 // ---- Milestone 5: start split screen from the game's own menus ----
 Cbuf_AddText_t g_origCbuf = nullptr;
 bool g_logCbuf = false;  // log console commands the game queues ("!cbuflog 1"; used to find how menus launch missions)
@@ -1064,6 +1159,8 @@ void mod_command(char* line) {
     logf("fake pad %s: %04x %d %d %d %d %d %d", g_p2.fake ? "on" : "off", bt, lx, ly, rx, ry, lt, rt);
   } else if (!strcmp(line, "!cbuflog")) {
     g_logCbuf = arg && *arg == '1';
+  } else if (!strcmp(line, "!svcmdlog")) {
+    g_logSvCmd = arg && *arg == '1';
   } else if (!strcmp(line, "!pad")) {
     g_p2.forcedIndex = arg ? atoi(arg) : -1;
     g_p2.index = g_p2.forcedIndex >= 0 ? g_p2.forcedIndex : -1;
@@ -1174,6 +1271,7 @@ DWORD WINAPI init(void*) {
   logf("player 2 hooks: %s", install_m1() ? "ok" : "FAILED");
   logf("split-screen hooks: %s", install_m3() ? "ok" : "FAILED");
   logf("menu hooks: %s", install_m5() ? "ok" : "FAILED");
+  logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
 }
