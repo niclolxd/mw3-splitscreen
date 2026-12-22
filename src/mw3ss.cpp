@@ -4779,6 +4779,22 @@ void __fastcall hook_ui_key(int lc, int key, int down) {  // 0x14029baa0
   g_origUiKey(lc, key, down);
 }
 
+// The arrow of the mouse in the menus: not while player 1 has a controller, unless the mouse has just been moved.
+bool p1_pad_connected();
+using Cursor_t = void(__fastcall*)(const float* place, float x, float y, float w, float h, int hAlign, int vAlign, const float* rgba, void* material);
+void __fastcall hook_menu_cursor(const float* place, float x, float y, float w, float h, int hAlign, int vAlign, const float* rgba, void* material) {  // 0x14029d60a
+  static float last[2] = {};
+  static bool have = false;
+  static DWORD moved = 0;
+  const float now[2] = {at<float>(0x142605060), at<float>(0x142605064)};
+  if (have && (now[0] != last[0] || now[1] != last[1])) moved = GetTickCount();
+  have = true;
+  last[0] = now[0];
+  last[1] = now[1];
+  if (p1_pad_connected() && (!moved || GetTickCount() - moved > 3000)) return;
+  reinterpret_cast<Cursor_t>(va(0x14028c2b0))(place, x, y, w, h, hAlign, vAlign, rgba, material);
+}
+
 void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's menus
   auto draw = reinterpret_cast<IntFn_t>(va(0x14029d170));
   if (g_inP2Ui || !strstr(raw_top_menu(), "armory")) return draw(lc);
@@ -5606,6 +5622,7 @@ DWORD WINAPI init(void*) {
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("thermal colors: %s", patch_call(0x1401d8038, 0x1401d8910, reinterpret_cast<void*>(hook_pip_thermal_colors)) ? "ok" : "FAILED");
+  logf("menu cursor: %s", patch_call(0x14029d60a, 0x14028c2b0, reinterpret_cast<void*>(hook_menu_cursor)) ? "ok" : "FAILED");
   logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
