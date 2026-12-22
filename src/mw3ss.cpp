@@ -2578,7 +2578,11 @@ void menus_recalculate() {
 void paint_p2_hud_menus() {
   static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
                                       "unlock_hint", "armory_unlock_hint",
-                                      "vehiclehud"};  // the last: boxes around targets (drone, missile)
+                                      "vehiclehud",       // boxes around targets (drone, missile)
+                                      "missilecam_hud"};  // the missile's crosshair
+  // "Player 1 is flying a missile", which shows that crosshair: here for player 2
+  const uint8_t missileWas = at<uint8_t>(0x140547921);
+  at<uint8_t>(0x140547921) = (at<uint32_t>(0x14052a084 + 0x10) & 2) != 0;
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
   if (count < 1 || count > 640) return;
@@ -2610,6 +2614,7 @@ void paint_p2_hud_menus() {
       }
   }
   g_halfTop = 0.f;
+  at<uint8_t>(0x140547921) = missileWas;
   memcpy(data, savedData, sizeof savedData);
   menus_recalculate();
   at<int>(0x14053b084) = savedFade;
