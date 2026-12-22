@@ -192,6 +192,7 @@ DropClient_t g_origDrop = nullptr;  // drop remote client 0x140263900
 int g_p2Tick = 0;
 extern DWORD g_svThread;
 bool g_p2Joined = false;  // player 2 pressed START at the menus
+bool g_survivalMap = false;  // the running local mission is a Survival map
 extern int g_xpBoost[2];
 
 // ---- Milestone 2: player 2's controller (XInput) -> usercmd (mapping: reports/07-m2-pad-mapping.md) ----
@@ -423,7 +424,8 @@ float norm180(float a) {
 // ---- Pause: player 2's own menu, and a real pause for both players ----
 // The game's pause menu only freezes the game in solo play (0x140083ae0: not in co-op, where the partner is online).
 // Here both players sit at one PC, so either player's menu pauses for both, through the game's own cl_paused dvar.
-enum { M_RESUME, M_SENS, M_INVERT, M_RESTART, M_QUIT, M_COUNT };
+enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_RESTART, M_QUIT, M_COUNT };
+extern bool g_aimAssist;
 struct P2Menu {
   bool open = false;
   int item = 0;
@@ -453,6 +455,7 @@ void settings_load() {
   while (fscanf(f, "%31s %d", key, &v) == 2) {
     if (!strcmp(key, "p2_sensitivity") && v >= 1 && v <= 10) g_p2Sens = v;
     if (!strcmp(key, "p2_invert")) g_p2Invert = v != 0;
+    if (!strcmp(key, "p2_aim_assist")) g_aimAssist = v != 0;
   }
   fclose(f);
 }
@@ -465,7 +468,7 @@ void settings_save() {
     logf("cannot write mw3ss.cfg");
     return;
   }
-  fprintf(f, "p2_sensitivity %d\np2_invert %d\n", g_p2Sens, g_p2Invert ? 1 : 0);
+  fprintf(f, "p2_sensitivity %d\np2_invert %d\np2_aim_assist %d\n", g_p2Sens, g_p2Invert ? 1 : 0, g_aimAssist ? 1 : 0);
   fclose(f);
 }
 
@@ -522,6 +525,7 @@ void p2_menu_input(const XPad& p, WORD pressed) {
       if (g_p2Sens > 10) g_p2Sens = 10;
       break;
     case M_INVERT: if (a || dx) g_p2Invert = !g_p2Invert; break;
+    case M_ASSIST: if (a || dx) g_aimAssist = !g_aimAssist; break;
     default: if (a) g_menu.confirm = true; break;
   }
 }
@@ -588,6 +592,101 @@ bool p2_trigger(BYTE rt) {
   return down;
 }
 
+// ---- Aim assist for player 2 ----
+// The server still builds the console game's target lists: per player, the enemies in view with a clear line (0x2c bytes
+// each at 0x1404dad90 + player * 0x210c: entity, distance squared, bounds min[3], max[3], velocity[3]; count after 0x40
+// of them). What the console game did with them is gone, so this part is new: slower look near a target, following it
+// while the player moves, and a short pull onto it when starting to aim down sights.
+bool g_aimAssist = true;  // player 2's pause menu; kept in mw3ss.cfg
+extern float g_rawAng[3];
+bool p2_eye_now(float out[3]);
+
+struct AimTarget {
+  int ent;
+  float yaw, pitch;    // from the view direction, degrees
+  float sizeYaw, sizePitch;  // half the target's size as seen, degrees
+  float dist;
+};
+
+bool p2_best_target(AimTarget& best) {
+  float eye[3];
+  if (!p2_eye_now(eye)) return false;
+  const uintptr_t list = 0x1404dad90 + 0x210c;
+  const int count = at<int>(0x1404db890 + 0x210c);
+  float bestScore = 1e9f;
+  for (int i = 0; i < count && i < 64; i++) {
+    const uintptr_t t = list + uintptr_t(i) * 0x2c;
+    const int ent = at<int>(t);
+    if (ent < 2 || ent >= 0x7fe || at<uint8_t>(0x140f57cf0 + uintptr_t(ent) * 0x2a0) != 0xd) continue;  // soldiers only
+    const uintptr_t cent = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
+    if (!(at<uint8_t>(cent + 0x18c) & 1)) continue;
+    float d[3];
+    for (int k = 0; k < 3; k++) d[k] = at<float>(cent + 0x18 + k * 4) - eye[k];  // drawn (interpolated) position
+    const float top = at<float>(t + 0x1c) > 20.f ? at<float>(t + 0x1c) : 60.f;
+    d[2] += top * 0.68f;  // chest
+    const float flat = sqrtf(d[0] * d[0] + d[1] * d[1]), dist = sqrtf(flat * flat + d[2] * d[2]);
+    if (flat < 20.f || dist > 2500.f) continue;
+    AimTarget a;
+    a.ent = ent;
+    a.yaw = norm180(atan2f(d[1], d[0]) * 57.29578f - g_rawAng[1]);
+    a.pitch = norm180(-atan2f(d[2], flat) * 57.29578f - g_rawAng[0]);
+    a.sizeYaw = atan2f(16.f, flat) * 57.29578f;
+    a.sizePitch = atan2f(top * 0.45f, flat) * 57.29578f;
+    a.dist = dist;
+    const float score = fabsf(a.yaw) / (a.sizeYaw + 2.f) + 0.5f * fabsf(a.pitch) / (a.sizePitch + 2.f);
+    if (score < bestScore) {
+      bestScore = score;
+      best = a;
+    }
+  }
+  return bestScore < 1e8f;
+}
+
+// Called every frame with the stick look of this frame (degrees); changes it and adds the assist.
+void p2_aim_assist(const XPad& p, float& lookYaw, float& lookPitch, float dt) {
+  static int lastEnt = -1;
+  static float lastYaw = 0, lastPitch = 0, pullLeft = 0;
+  static bool wasAds = false;
+  const bool ads = p.lt > 30;
+  if (ads && !wasAds) pullLeft = 0.25f;  // seconds of pull after starting to aim
+  if (!ads) pullLeft = 0;
+  wasAds = ads;
+  AimTarget t;
+  if (!g_aimAssist || dt <= 0 || !p2_best_target(t)) {
+    lastEnt = -1;
+    return;
+  }
+  // 0..1: how close the crosshair is to the target (1 on it, 0 about two and a half body widths away)
+  const float ny = fabsf(t.yaw) / (t.sizeYaw * 2.5f + 0.8f), np = fabsf(t.pitch) / (t.sizePitch * 1.6f + 0.8f);
+  float on = 1.f - (ny > np ? ny : np);
+  on = on < 0 ? 0 : on > 0.6f ? 1.f : on / 0.6f;
+  lookYaw *= 1.f - 0.5f * on;
+  lookPitch *= 1.f - 0.5f * on;
+  // Follow the target's movement across the view while the player is steering or walking.
+  const float absYaw = t.yaw + g_rawAng[1], absPitch = t.pitch + g_rawAng[0];
+  const bool active = lookYaw != 0 || lookPitch != 0 || stick(p.lx, 0.24f) != 0 || stick(p.ly, 0.24f) != 0;
+  if (lastEnt == t.ent && active && on > 0) {
+    const float dy = norm180(absYaw - lastYaw), dp = norm180(absPitch - lastPitch);
+    if (fabsf(dy) < 6.f && fabsf(dp) < 6.f) {
+      lookYaw += dy * 0.45f * on;
+      lookPitch += dp * 0.3f * on;
+    }
+  }
+  lastEnt = t.ent;
+  lastYaw = absYaw;
+  lastPitch = absPitch;
+  if (pullLeft > 0) {
+    pullLeft -= dt;
+    if (fabsf(t.yaw) < t.sizeYaw + 5.f && fabsf(t.pitch) < t.sizePitch + 4.f && t.dist < 2000.f) {
+      const float k = 1.f - expf(-dt * 14.f);
+      lookYaw += t.yaw * k;
+      lookPitch += t.pitch * k;
+    } else {
+      pullLeft = 0;
+    }
+  }
+}
+
 // Every rendered frame: read the pad, integrate look, run the stance and weapon-switch button logic.
 void pad_poll() {
   if (!g_xget) return;
@@ -650,8 +749,12 @@ void pad_poll() {
   // Look: right stick, squared response, slower while aiming.
   const float rx = stick(p.rx, 0.2f), ry = stick(p.ry, 0.2f);
   const float scale = (p.lt > 30 ? 0.45f : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
-  g_p2.yaw -= rx * (rx < 0 ? -rx : rx) * 220.f * scale * (dt < 0.1f ? dt : 0.1f);
-  g_p2.pitch -= (g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * (dt < 0.1f ? dt : 0.1f);
+  const float step = dt < 0.1f ? dt : 0.1f;
+  float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
+  float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
+  p2_aim_assist(p, lookYaw, lookPitch, step);
+  g_p2.yaw += lookYaw;
+  g_p2.pitch += lookPitch;
 
   // Stance on B: tap = crouch/stand, hold 300 ms = prone (or stand from prone). A stands up when not standing.
   if (pressed & X_B) {
@@ -878,6 +981,7 @@ bool local_start(const char* map, bool survival) {
   set_patch(g_noSend, true);
   set_patch(g_noStall, true);
   g_local = true;
+  g_survivalMap = survival;
   g_xpBoost[0] = g_xpBoost[1] = -1;
   g_p2.angInit = false;
   g_p2.stance = 0;
@@ -1406,6 +1510,12 @@ uintptr_t __fastcall hook_snd_atten(const float* p, void* curve, float mn, float
   ear_select(p);
   return g_origSndAtten(p, curve, mn, mx);
 }
+bool p2_eye_now(float out[3]) {  // where player 2 looks from, this frame
+  if (!g_ear2Valid) return false;
+  memcpy(out, g_ear2.pos, 12);
+  return true;
+}
+
 bool install_ears() {
   static const uint8_t play[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08};
   static const uint8_t place[] = {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18};
@@ -2469,6 +2579,32 @@ void draw_p2_cash(float bottom) {
   hud_text(s, 24, bottom - 18, 0.4f, fresh && cash > shown ? up : fresh && cash < shown ? down : white);
 }
 
+// The markers of the Survival shops on a player's minimap (the game shows them in the world only). Same picture as the
+// marker, placed as the game places things on the turning map (0x140037a90), at the rim when out of range.
+void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
+  const float s = float(vid_h() / 2) / 480.f, size = 100.f * s, half = size / 2;
+  const float cx = 24 + 2 * s + half, cy = top + 24 + 2 * s + half;
+  const float scale = size / at<float>(at<uintptr_t>(0x1404f7938) + 0x10);
+  const float c = cosf(yaw / 57.29578f), n = sinf(yaw / 57.29578f);
+  for (int i = 0; i < 256 && list[0]; i++, list += 0xa8 / 4) {
+    if (list[0] != 13 || list[4] != 0x7ff || !(uint32_t(list[12]) >> 24)) continue;
+    char name[64];
+    if (!reinterpret_cast<int(__fastcall*)(int, int, char*, int)>(va(0x140053cf0))(0, list[0x13], name, sizeof name)) continue;
+    void* icon = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(name, 7);
+    if (!icon) continue;
+    const float* pos = reinterpret_cast<const float*>(list + 1);
+    const float dx = (pos[0] - eye[0]) * scale, dy = (pos[1] - eye[1]) * scale;
+    float x = dx * n - dy * c, y = -dy * n - dx * c;
+    const float lim = half - 5, m = fabsf(x) > fabsf(y) ? fabsf(x) : fabsf(y);
+    if (m > lim) {
+      x *= lim / m;
+      y *= lim / m;
+    }
+    const float w = 14, white[4] = {1, 1, 1, 1};
+    reinterpret_cast<DrawPic_t>(va(0x1401d2090))(cx + x - w / 2, cy + y - w / 2, w, w, 0, 0, 1, 1, white, icon);
+  }
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -2478,6 +2614,11 @@ void draw_p2_hud() {
 
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
+  if (g_survivalMap && !g_menu.open) {
+    if (!game_menu_up())
+      draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
+    draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
+  }
   if (!g_menu.open) draw_p2_script_hud(ps);
 
   draw_p2_flashed(ps, y0, W, h);
@@ -2526,9 +2667,9 @@ void draw_p2_menu() {
   hud_rect(0, y0, W, H - y0, dim);
   const float x = W * 0.34f, w = W * 0.32f;
   hud_text("PLAYER 2 - PAUSED", x, y0 + 62 * k, 0.55f * k, white);
-  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "RESTART MISSION", "QUIT MISSION"};
+  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "RESTART MISSION", "QUIT MISSION"};
   for (int i = 0; i < M_COUNT; i++) {
-    const float y = y0 + (108 + 38 * i) * k;
+    const float y = y0 + (100 + 36 * i) * k;
     const bool sel = i == g_menu.item;
     if (sel) hud_rect(x - 10 * k, y - 27 * k, w + 20 * k, 36 * k, bar);
     const bool ask = sel && g_menu.confirm;
@@ -2537,6 +2678,7 @@ void draw_p2_menu() {
     char v[16] = "";
     if (i == M_SENS) snprintf(v, sizeof v, "%d", g_p2Sens);
     if (i == M_INVERT) snprintf(v, sizeof v, "%s", g_p2Invert ? "ON" : "OFF");
+    if (i == M_ASSIST) snprintf(v, sizeof v, "%s", g_aimAssist ? "ON" : "OFF");
     if (v[0]) hud_text(v, x + w - 50 * k, y, 0.38f * k, sel ? white : grey);
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;  // a PlayStation pad read over HID
