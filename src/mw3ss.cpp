@@ -697,6 +697,21 @@ bool g_viewportSaved = false;
 int vid_w() { return at<int>(0x14064fe4c); }
 int vid_h() { return at<int>(0x14064fe50); }
 
+// When the extra camera's picture is copied to the screen (0x14018bbc0, and 0x14018b960 with blur) the engine trims a few
+// pixels off every edge and stretches the rest over the gap, so player 2 looked ~3% wider and ~7% taller than player 1.
+// Skip the trim while the screen is split (jne -> nops: take the main camera's path).
+BytePatch g_noTrim[2] = {{0x14018bd38, {0x90, 0x90}, 2, {}, false}, {0x14018bada, {0x90, 0x90}, 2, {}, false}};
+void set_no_trim(bool on) {
+  static const uint8_t expect[2][2] = {{0x75, 0x10}, {0x75, 0x0f}};
+  for (int i = 0; i < 2; i++) {
+    if (on && !g_noTrim[i].on && memcmp(reinterpret_cast<void*>(va(g_noTrim[i].addr)), expect[i], 2)) {
+      logf("no-trim patch %d: unexpected bytes", i);
+      continue;
+    }
+    set_patch(g_noTrim[i], on);
+  }
+}
+
 void set_split(int mode) {
   const bool on = mode > 0;
   g_splitMode = mode;
@@ -713,6 +728,7 @@ void set_split(int mode) {
     memcpy(reinterpret_cast<void*>(va(0x14054ce60)), g_savedExtraCam, sizeof g_savedExtraCam);
   }
   g_split = on;
+  set_no_trim(on);
   logf("split screen mode %d", mode);
 }
 
