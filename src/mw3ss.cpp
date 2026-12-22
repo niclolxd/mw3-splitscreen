@@ -446,6 +446,7 @@ float hud_k();
 const char* button_mark(const char* name, bool ps);
 bool g_reloadHint = false;  // the "Reload" hint is being drawn
 extern bool g_p2Text;
+bool g_p2KnifeBlood = false;  // player 2 stabbed somebody: blood on the knife (shown by p2_add_weapon)
 void p2_shield_blast(int event, int damage);
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
@@ -883,11 +884,27 @@ void pad_poll() {
 uintptr_t weapon_def(int w) { return at<uintptr_t>(0x1404e8e60 + uintptr_t(w & 0xff) * 8); }
 
 // Y: next primary weapon in player 2's inventory (CG_CycleWeapon 0x140074570, simplified).
+// The game remembers for every gun whether it was last used in its second mode (launcher).
+int weapon_slot(uintptr_t ps, int w) {
+  for (int k = 0; k < 15; k++)
+    if ((w & 0xff) && at<int>(ps + 0x234 + k * 4) == w) return k;
+  return -1;
+}
+bool weapon_alt(uintptr_t ps, int w) {
+  const int k = weapon_slot(ps, w);
+  return k >= 0 && at<uint8_t>(ps + 0x270 + k * 0xc + 2) != 0;
+}
+bool weapon_has_alt(int w) { return (w & 0xff) && reinterpret_cast<uint8_t(__fastcall*)(uint64_t)>(va(0x1400271d0))(uint32_t(w)); }
+
 void p2_weapon(uintptr_t ps, UserCmd& c) {
   const DWORD now = GetTickCount();
-  const int changing = at<int>(ps + 0x20c);  // 3, 4: putting a weapon away; heavy ones (riot shield) take over a second
-  if ((changing == 3 || changing == 4) && g_p2.lastSwitch && now - g_p2.lastSwitch < 4000) g_p2.lastSwitch = now - 500;
-  if (now - g_p2.lastSwitch > 1000) {  // follow the server when we have not asked for anything lately
+  // A request stands until it is met: the server starts no switch while throwing, stabbing or firing, and putting heavy
+  // weapons away takes over a second.
+  const int inHand = at<int>(ps + 0x330);
+  const bool inAlt = at<int>(ps + 0x334) & 0x8000;
+  if ((inHand & 0xff) && at<int>(weapon_def(inHand) + 0x60) == 0) g_p2.back = inHand;
+  const bool met = inHand == g_p2.sel && inAlt == g_p2.alt, gone = weapon_slot(ps, g_p2.sel) < 0;
+  if ((met && now - g_p2.lastSwitch > 300) || (gone && now - g_p2.lastSwitch > 1000) || now - g_p2.lastSwitch > 6000) {
     g_p2.sel = at<int>(ps + 0x330);
     g_p2.alt = (at<int>(ps + 0x334) >> 15) & 1;
   }
@@ -927,17 +944,15 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
       bool held = false;
       for (int k = 0; k < 15; k++) held |= (w & 0xff) && at<int>(ps + 0x234 + k * 4) == w;
       if (held && w != cur) {
-        const uintptr_t d = weapon_def(cur);
-        if (d && at<int>(d + 0x60) == 0) g_p2.back = cur;
         g_p2.sel = w;
-        g_p2.alt = false;
+        g_p2.alt = weapon_alt(ps, w);
         g_p2.lastSwitch = now;
       } else if (held) {  // pressed again: back to the gun
         bool have = false;
         for (int k = 0; k < 15; k++) have |= (g_p2.back & 0xff) && at<int>(ps + 0x234 + k * 4) == g_p2.back;
         if (have) {
           g_p2.sel = g_p2.back;
-          g_p2.alt = false;
+          g_p2.alt = weapon_alt(ps, g_p2.back);
           g_p2.lastSwitch = now;
         } else {
           g_p2.weapNext = true;
@@ -945,10 +960,18 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
       }
     } else if (type == 2 && !locked && (cur & 0xff)) {
       const bool isAlt = at<int>(ps + 0x334) & 0x8000;
-      if (isAlt || reinterpret_cast<char(__fastcall*)(uint32_t)>(va(0x140022840))(uint32_t(cur))) {
+      if (isAlt || weapon_has_alt(cur)) {
         g_p2.sel = cur;
         g_p2.alt = !isAlt;
         g_p2.lastSwitch = now;
+      } else {  // another gun has the launcher: take that one
+        for (int k = 0; k < 15; k++)
+          if (const int w = at<int>(ps + 0x234 + k * 4); weapon_has_alt(w)) {
+            g_p2.sel = w;
+            g_p2.alt = true;
+            g_p2.lastSwitch = now;
+            break;
+          }
       }
     } else if (type == 3) {
       c.buttons |= 0x40000;
@@ -964,13 +987,25 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
     int i = 0;
     for (int k = 0; k < 15; k++)
       if (at<int>(ps + 0x234 + k * 4) == g_p2.sel) i = k;
-    for (int n = 0; !blocked && n < 15; n++) {
+    const int selType = curDef ? at<int>(curDef + 0x60) : 0;
+    bool done = blocked;
+    if (!done && g_p2.alt && curDef && !at<uint8_t>(curDef + 0x9a9)) {  // from the launcher back to the gun it is on
+      g_p2.alt = false;
+      g_p2.lastSwitch = now;
+      done = true;
+    } else if (!done && selType != 0 && selType != 4 && weapon_slot(ps, g_p2.back) >= 0) {  // from equipment back to the gun
+      g_p2.sel = g_p2.back;
+      g_p2.alt = weapon_alt(ps, g_p2.back);
+      g_p2.lastSwitch = now;
+      done = true;
+    }
+    for (int n = 0; !done && n < 15; n++) {
       i = (i + 1) % 15;
       const int w = at<int>(ps + 0x234 + i * 4);
       const uintptr_t d = w & 0xff ? weapon_def(w) : 0;
       if (d && at<int>(d + 0x60) == type && w != g_p2.sel) {
         g_p2.sel = w;
-        g_p2.alt = false;
+        g_p2.alt = weapon_alt(ps, w);
         g_p2.lastSwitch = now;
         break;
       }
@@ -1091,7 +1126,10 @@ void local_stop() {
 #ifdef MW3SS_TEST
 // Test builds only (sh build.sh test): "!rushwave N" defeats all enemies until Survival wave N, for both players in turn.
 int g_rushWave = 0;
+bool g_testGod = false;  // "!god 0|1": nobody takes damage
 void rush_waves() {  // from the server frame
+  if (g_testGod)
+    for (int i = 0; i < 2; i++) at<uint8_t>(0x140f57cf0 + uintptr_t(i) * 0x2a0 + 0x141) = 0;
   static int turn = 0, tick = 0;
   if (!g_rushWave || ++tick % 10) return;
   if (at<int>(0x14252d06c + 2721) >= g_rushWave) {
@@ -1121,6 +1159,11 @@ void p2_out_of_ammo(uintptr_t ps) {
   auto ammo = [&](int w, uint8_t alt) { return reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, uint32_t(w), alt); };
   const bool alt = at<uint32_t>(ps + 0x334) & 0x8000;
   if (ammo(cur, alt)) return;
+  if (const int k = weapon_slot(ps, cur); k >= 0 && at<uint8_t>(ps + 0x270 + k * 0xc + 1)) {  // two guns: both empty?
+    const int key = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x14001f7e0))(uint32_t(cur), alt);
+    for (int i = 0; i < 15; i++)
+      if (at<int>(ps + 0x3cc + i * 0xc) == key && (at<int>(ps + 0x3cc + i * 0xc + 4) || at<int>(ps + 0x3cc + i * 0xc + 8))) return;
+  }
   int to = 0;
   if (alt) {
     to = cur;
@@ -1168,6 +1211,7 @@ void p2_events(int next) {
       if (e >= 0xd && e <= 0xf && param >= 1 && param <= 3 && !(at<uint32_t>(ps + 0xc) & 4))
         g_p2Hint = {2 + param, at<int>(ps + 0x330), at<int>(0x14052a074)};  // no room to stand, to crouch, to lie down
       if (e == 0x12) p2_out_of_ammo(ps);
+      if (e == 0x33) g_p2KnifeBlood = true;
       if (e == 0x41 || e == 0x42) p2_shield_blast(e, param);
       if (e == 0x63 || e == 0x64)
         g_p2Hint = {2, reinterpret_cast<int(__fastcall*)(uintptr_t, int)>(va(0x140025490))(ps, at<int>(ps + (e == 0x63 ? 0x328 : 0x32c))),
@@ -1701,6 +1745,15 @@ bool p2_eye(float eye[3], float angles[3]) {
       if (g_p2Remote != was) logf("p2 remote view %s", g_p2Remote ? "on" : "off");
       if (!g_p2Remote) p2_view_bob(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
       else memcpy(g_rawAng, a, 12);
+      // behind a mounted gun the eye is where the gun wants the player (0x14006b0c0...)
+      const uintptr_t tps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+      if (!g_p2Remote && (at<uint32_t>(tps + 0xac) & 0x1800) && at<uint32_t>(tps + 0x180) < 0x7fe) {
+        const uintptr_t cent = 0x14054ea00 + uintptr_t(at<uint32_t>(tps + 0x180)) * 0x1a8;
+        const uintptr_t obj = reinterpret_cast<uintptr_t(__fastcall*)(int, int)>(va(0x140246870))(at<uint16_t>(cent + 0x160), 0);
+        float at0[3];
+        using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
+        if (obj && reinterpret_cast<TagOrigin_t>(va(0x1400403f0))(va(cent), obj, at<uint16_t>(0x1413b8360), at0)) memcpy(e, at0, 12);
+      }
     }
     memcpy(eye, e, sizeof e);
     memcpy(angles, a, sizeof a);
@@ -1867,6 +1920,7 @@ struct P2Fx {
   bool ownVision[5] = {};  // picture settings of its own: normal, night, missile, thermal, pain
   char vision[4][200] = {};  // commands to carry out while drawing
   int visionN = 0;
+  int sounds[8] = {}, soundN = 0;
   struct { char text[256]; DWORD at; } messages[4] = {};  // texts of the mission, newest first
 } g_fx;
 int g_fxTime = 0;
@@ -1913,6 +1967,12 @@ void p2_fx_frame() {
   const int now = at<int>(0x14052a074);
   if (now < g_fxTime) g_fx = P2Fx{};  // new level or restart
   g_fxTime = now;
+  for (int i = 0; i < g_fx.soundN; i++) {  // numbers of the level's sound list
+    logf("p2 own sound %d", g_fx.sounds[i]);
+    if (at<uintptr_t>(0x141140c30))
+      reinterpret_cast<void(__fastcall*)(int, float*, int)>(va(0x14004a730))(1, reinterpret_cast<float*>(va(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x1c)), g_fx.sounds[i]);
+  }
+  g_fx.soundN = 0;
   if (g_fx.blurMs) {
     const float k = float((g_fx.blurReal ? int(GetTickCount()) : now) - g_fx.blurStart) / float(g_fx.blurMs);
     g_fx.blur = k >= 1.f ? g_fx.blurTo : g_fx.blurFrom + (g_fx.blurTo - g_fx.blurFrom) * (k > 0.f ? k : 0.f);
@@ -2040,6 +2100,7 @@ using CalcFovTan_t = void (*)(float fov, float aspect, float* tx, float* ty);
 // and aiming state. The server's ADS fraction changes at 20 Hz, so it is interpolated between updates.
 float g_aspect = 16.f / 9.f;  // player 1's full-screen aspect, captured in hook_calc_fov
 float p2_ads() { return g_local && at<uintptr_t>(0x141140c30) ? g_adsNow : 0.f; }  // smoothed with the eye
+float g_zoomPart = 0.f;  // how far the scope is up: 0..1
 float p2_base_fov() {
   const float game = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov
   if (g_fx.fov < 1.f) return game;
@@ -2065,6 +2126,7 @@ float p2_fov() {
     static float last = 0.f;
     static bool in = true;
     const float ads = p2_ads();
+    g_zoomPart = 0.f;
     if (ads > last) in = true;
     if (ads < last) in = false;
     last = ads;
@@ -2076,6 +2138,7 @@ float p2_fov() {
       const float part = in ? fIn[0] : fOut[0];
       float k = ads >= 1.f ? 1.f : part > 0.f ? (ads - (1.f - part)) / part : 0.f;
       k = k < 0.f ? 0.f : k > 1.f ? 1.f : k;
+      g_zoomPart = k;
       if (zoom > 1.f) fov = fov * (1.f - k) + (zoom < fov ? zoom : fov) * k;
     }
   }
@@ -2120,7 +2183,7 @@ bool g_showGun = true;  // "!gun 0|1"
 uint32_t g_p2ModelWeapon = 0;
 // The gun and its attachments as DObj models, like CG_ChangeViewmodelDobj (0x140073cf0): optic in weapon bits 12-14
 // (its reticle in 21-23), underbarrel in 15-16, others in 17-20. Returns the number of models.
-int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
+int p2_gun_models(uint32_t w, void* gun, DObjModel* out, bool hybrid) {
   int n = 0;
   auto add = [&](void* m) {
     if (m && n < 10) out[n++] = DObjModel{m, 0, 0, {}};
@@ -2136,7 +2199,7 @@ int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
     const uintptr_t a = attachment(0x20, s - 1);
     if (const uintptr_t m = view_model(a)) {
       add(reinterpret_cast<void*>(m));
-      if (const uintptr_t r = raw(a + 0x30)) add(reinterpret_cast<void*>(raw(r + ((w >> 21) & 7) * 8)));
+      if (const uintptr_t r = hybrid ? 0 : raw(a + 0x30)) add(reinterpret_cast<void*>(raw(r + ((w >> 21) & 7) * 8)));
     }
   }
   if (const uint32_t u = (w >> 15) & 3) add(reinterpret_cast<void*>(view_model(attachment(0x28, u - 1))));
@@ -2178,7 +2241,18 @@ uint32_t g_p2LastWeapon = 0;              // 0x140539eb0: weapon of the last ani
 typedef void(__fastcall* SetAnim_t)(void* obj, uint32_t anim, float weight, float time, float rate, int, int, int);
 
 extern bool g_motionOn;
+// The second gun when player 2 carries two of a kind.
+struct LeftGun {
+  alignas(16) uint8_t obj[0xb0] = {};
+  alignas(16) uint8_t pose[0x70] = {};
+  void* tree = nullptr;
+  int animState = -1;
+  bool made = false;
+} g_left;
+bool g_p2AltAnims = false, g_p2Thrown = false, g_p2Hybrid = false;
+
 void p2_gun_forget() {  // level change: the engine dropped the memory, do not free it
+  g_left = LeftGun{};
   memset(g_p2Obj, 0, sizeof g_p2Obj);
   g_p2Model = nullptr;
   g_p2Tree = nullptr;
@@ -2187,6 +2261,8 @@ void p2_gun_forget() {  // level change: the engine dropped the memory, do not f
 void p2_gun_free() {
   if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
   if (g_p2Tree) reinterpret_cast<void(__fastcall*)(void*)>(va(0x14023f2e0))(g_p2Tree);
+  if (g_left.made) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_left.obj);
+  if (g_left.tree) reinterpret_cast<void(__fastcall*)(void*)>(va(0x14023f2e0))(g_left.tree);
   p2_gun_forget();
 }
 // Hands for the view weapon, or null when this weapon has no animations (then the static gun is used).
@@ -2199,15 +2275,15 @@ void* p2_hands(uintptr_t wd, uint32_t w) {
   if (void* h = at<void*>(0x140539ec0)) return h;
   return *reinterpret_cast<void**>(wd + 0x10);
 }
-void p2_gun_start_anims(uint32_t w) {
+void p2_gun_start_anims(uint32_t w, void* obj, void* tree) {
   auto set = reinterpret_cast<SetAnim_t>(va(0x1402fd420));
-  reinterpret_cast<void(__fastcall*)(void*, int, int)>(va(0x1402fa810))(g_p2Tree, 0, 0);
-  set(g_p2Obj, 0, 1.f, 0.f, 1.f, 0, 1, 0);
-  set(g_p2Obj, 1, 1.f, 0.f, 1.f, 0, 1, 0);
-  const uintptr_t anims = *reinterpret_cast<uintptr_t*>(g_p2Tree);
+  reinterpret_cast<void(__fastcall*)(void*, int, int)>(va(0x1402fa810))(tree, 0, 0);
+  set(obj, 0, 1.f, 0.f, 1.f, 0, 1, 0);
+  set(obj, 1, 1.f, 0.f, 1.f, 0, 1, 0);
+  const uintptr_t anims = *reinterpret_cast<uintptr_t*>(tree);
   if (*reinterpret_cast<uintptr_t*>(anims + 0x290) != *reinterpret_cast<uintptr_t*>(anims + 0x20)) {
-    set(g_p2Obj, 0x28, 1.f, 0.f, 0.f, 0, 1, 0);
-    reinterpret_cast<void(__fastcall*)(void*, uint32_t, float)>(va(0x1402fd920))(g_p2Tree, 0x28, 1.f);
+    set(obj, 0x28, 1.f, 0.f, 0.f, 0, 1, 0);
+    reinterpret_cast<void(__fastcall*)(void*, uint32_t, float)>(va(0x1402fd920))(tree, 0x28, 1.f);
   }
   g_p2AnimState = -1;
   g_p2LastWeapon = w;
@@ -2261,8 +2337,18 @@ void p2_gun_animate(uintptr_t ps) {
   *reinterpret_cast<void**>(hand) = g_p2Obj;
   *reinterpret_cast<void**>(hand + 8) = g_p2Tree;
   *reinterpret_cast<int*>(hand + 0x18) = g_p2AnimState;
+  if (g_left.made) {
+    *reinterpret_cast<void**>(hand + 0x20) = g_left.obj;
+    *reinterpret_cast<void**>(hand + 0x28) = g_left.tree;
+    *reinterpret_cast<int*>(hand + 0x38) = g_left.animState;
+  }
   at<uint32_t>(0x140539eb0) = g_p2LastWeapon;
   reinterpret_cast<void(__fastcall*)(int, uintptr_t, int)>(va(0x140075b40))(0, reinterpret_cast<uintptr_t>(cgPs), 0);
+  if (g_left.made) {
+    at<uint32_t>(0x140539eb0) = g_p2LastWeapon;
+    reinterpret_cast<void(__fastcall*)(int, uintptr_t, int)>(va(0x140075b40))(0, reinterpret_cast<uintptr_t>(cgPs), 1);
+    g_left.animState = *reinterpret_cast<int*>(hand + 0x38);
+  }
   g_p2AnimState = *reinterpret_cast<int*>(hand + 0x18);
   g_p2LastWeapon = at<uint32_t>(0x140539eb0);
   at<uint32_t>(0x140539eb0) = savedWeapon;
@@ -2271,6 +2357,10 @@ void p2_gun_animate(uintptr_t ps) {
   reinterpret_cast<void(__fastcall*)(void*, float, int)>(va(0x1402f93f0))(g_p2Obj, at<int>(0x14052a070) * 0.001f, 1);
   p2_anim_sounds(ps);
   reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_p2Obj);  // pose again this frame
+  if (g_left.made) {
+    reinterpret_cast<void(__fastcall*)(void*, float, int)>(va(0x1402f93f0))(g_left.obj, at<int>(0x14052a070) * 0.001f, 1);
+    reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_left.obj);
+  }
 }
 
 // ---- Player 2's weapon motion: idle "breathing", lag when turning, walking bob, crouch tilt ----
@@ -2414,8 +2504,18 @@ void p2_add_weapon() {
   void* hands = p2_hands(wd, w);
   void *rocket, *knife;
   p2_loose_parts(ps, wd, w, &rocket, &knife);
-  const bool other = model != g_p2Model || w != g_p2ModelWeapon || (g_p2Tree && !g_gunAnim) || (hands && hands != g_p2Hands);
-  if (other || rocket != g_p2Rocket || knife != g_p2Knife) {
+  const bool altMode = at<uint32_t>(ps + 0x334) & 0x8000, hybrid = at<uint32_t>(ps + 0x10) & 0x400;
+  const int slot = weapon_slot(ps, int(w));
+  const bool two = slot >= 0 && at<uint8_t>(ps + 0x270 + slot * 0xc + 1) && hands && g_gunAnim;
+  const bool other = model != g_p2Model || w != g_p2ModelWeapon || (g_p2Tree && !g_gunAnim) || (hands && hands != g_p2Hands) ||
+                     altMode != g_p2AltAnims || two != g_left.made;
+  bool thrown = false;  // a grenade that has left the hand (0x1400731c0)
+  if (const int st = at<int>(ps + 0x20c); (st == 6 || st == 0x13) && reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140026f30))(w, 0) == 2) {
+    int fireTime = 0, fireDelay = 0;
+    reinterpret_cast<void(__fastcall*)(uint32_t, uint8_t, uint8_t, int*, int*)>(va(0x1400252f0))(w, 0, 0, &fireTime, &fireDelay);
+    thrown = fireDelay < fireTime && at<int>(ps + 0x204) == 0;
+  }
+  if (other || rocket != g_p2Rocket || knife != g_p2Knife || thrown != g_p2Thrown || hybrid != g_p2Hybrid) {
     if (other) p2_gun_free();
     else reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);  // only the parts change: the animations go on
     DObjModel m[12];
@@ -2425,27 +2525,45 @@ void p2_add_weapon() {
     } else if (hands) {
       memset(g_p2Anims, 0, sizeof g_p2Anims);
       reinterpret_cast<void(__fastcall*)(uint64_t, void*)>(va(0x1400701e0))(w, g_p2Anims);
-      g_p2Tree = reinterpret_cast<void*(__fastcall*)(void*)>(va(0x14023f2d0))(g_p2Anims + 0x28);
+      // animations: one gun +0x28, its second mode +0x2e0, two guns +0x598 (right) and +0x850 (left)
+      auto tree = [](int at0) -> void* {
+        return reinterpret_cast<void*(__fastcall*)(void*)>(va(0x14023f2d0))(g_p2Anims + at0);
+      };
+      g_p2Tree = tree(two ? 0x598 : altMode ? 0x2e0 : 0x28);
+      if (two) g_left.tree = tree(0x850);
       m[n++] = DObjModel{hands, 0, 0, {}};
     }
     const int gun = n;
-    n += p2_gun_models(w, model, m + n);
+    if (!thrown || !g_p2Tree) n += p2_gun_models(w, model, m + n, hybrid);
     if (rocket && n < 12) m[n++] = DObjModel{rocket, at<uint16_t>(0x1413b8344), 0, {}};  // tag_clip
-    if (knife && g_p2Tree && n < 12) m[n++] = DObjModel{knife, at<uint16_t>(0x1413b8364), 0, {}};  // tag_weapon_left
-    if (g_p2Tree) m[gun].boneName = at<uint16_t>(0x1413b835e);  // tag_weapon
+    if (knife && g_p2Tree && n < 12) m[n++] = DObjModel{knife, at<uint16_t>(two ? 0x1413b8366 : 0x1413b8364), 0, {}};  // tag_weapon_left, or right with two guns
+    if (g_p2Tree && n > gun) m[gun].boneName = at<uint16_t>(0x1413b835e);  // tag_weapon
     reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, g_p2Tree, g_p2Obj, 0);
-    if (g_p2Tree && other) p2_gun_start_anims(w);
+    if (g_p2Tree && other) p2_gun_start_anims(w, g_p2Obj, g_p2Tree);
+    if (g_left.tree && !g_left.made) {
+      reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, g_left.tree, g_left.obj, 0);
+      p2_gun_start_anims(w, g_left.obj, g_left.tree);
+      g_left.made = true;
+    }
     // hide the parts this weapon does not have (every attachment is built into the gun model)
     typedef void(__fastcall * HideTags_t)(void*, uint8_t, uint32_t);
     typedef void(__fastcall * HideParts_t)(uint32_t, void*, uint32_t);
-    reinterpret_cast<HideTags_t>(va(0x14002a880))(g_p2Obj, uint8_t(w), 0);
-    reinterpret_cast<HideParts_t>(va(0x140029cc0))(w, g_p2Obj, 0);
+    using Reticle_t = void(__fastcall*)(uint8_t, void*, uint8_t, uint8_t);  // which of a hybrid sight's reticles
+    for (void* obj : {static_cast<void*>(g_p2Obj), static_cast<void*>(g_left.obj)}) {
+      if (obj == g_left.obj && !g_left.made) break;
+      if (!thrown) reinterpret_cast<HideTags_t>(va(0x14002a880))(obj, uint8_t(w), 0);
+      if (!thrown) reinterpret_cast<HideParts_t>(va(0x140029cc0))(w, obj, 0);
+      if (!thrown) reinterpret_cast<Reticle_t>(va(0x14002a0e0))(uint8_t(w), obj, altMode, hybrid);
+    }
+    g_p2AltAnims = altMode;
+    g_p2Thrown = thrown;
+    g_p2Hybrid = hybrid;
     g_p2Model = model;
     g_p2ModelWeapon = w;
     g_p2Hands = hands;
     g_p2Rocket = rocket;
     g_p2Knife = knife;
-    logf("p2 gun model: weapon %x, %d models%s", w, n, g_p2Tree ? ", animated" : "");
+    logf("p2 gun model: weapon %x, %d models%s%s%s", w, n, g_p2Tree ? ", animated" : "", g_left.made ? ", two guns" : "", altMode ? ", second mode" : "");
   }
   if (g_p2Tree) p2_gun_animate(ps);
   float eye[3], ang[3], ax[9];
@@ -2469,10 +2587,35 @@ void p2_add_weapon() {
   pa[0] = gunAng[0];
   pa[1] = gunAng[1];
   pa[2] = gunAng[2];
+  if (g_left.made) {  // apart, by the gun's own distance
+    memcpy(g_left.pose, g_p2Pose, sizeof g_left.pose);
+    float* l = reinterpret_cast<float*>(g_left.pose + 0x18);
+    const float apart = at<float>(wd + 0x630);
+    for (int i = 0; i < 3; i++) {
+      l[i] += -ax[3 + i] * apart * at<float>(0x1403f3b20);
+      o[i] += -ax[3 + i] * apart;
+    }
+  }
   p2_read_camera_bone(o, ax);
+  // Behind a scope that fills the screen the gun and its flash are not shown (0x14006e990).
+  const uintptr_t sight = reinterpret_cast<uintptr_t(__fastcall*)(uint32_t, uint8_t)>(va(0x1400264c0))(w, altMode);
+  if (g_zoomPart > 0.f && sight && (*reinterpret_cast<uintptr_t*>(sight) || *reinterpret_cast<int*>(sight + 0x20))) {
+    g_p2Shots = 0;
+    return;
+  }
+  if (g_p2KnifeBlood) {
+    g_p2KnifeBlood = false;
+    using TagMatrix_t = int(__fastcall*)(void* pose, void* obj, uint32_t tag, float* axis, float* origin);
+    using PlayFx_t = void(__fastcall*)(int clientMask, void* fx, int time, const float* origin, const float* axis);
+    void* blood = at<void*>(at<uint8_t>(at<uintptr_t>(0x14062cf78) + 0x10) ? 0x1405134b8 : 0x1405134c0);
+    float bax[9], borg[3];
+    if (knife && blood && reinterpret_cast<TagMatrix_t>(va(0x140040200))(g_p2Pose, g_p2Obj, at<uint16_t>(0x1413b8358), bax, borg))
+      reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(4, blood, at<int>(0x14062ca40), borg, bax);
+  }
   p2_muzzle_flash(ps, w);
   const uint32_t fx = at<uint8_t>(at<uintptr_t>(0x1406402f8) + 0x10) ? 3u : 0u;
   reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_p2Obj, g_p2Pose, 0x7ff, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
+  if (g_left.made) reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_left.obj, g_left.pose, 0x7fe, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
 }
 
 // The camera sits inside the missile player 2 steers: its model is left out (of both views; its trail stays).
@@ -3758,14 +3901,78 @@ void draw_shield_cracks(uintptr_t ps, float top, float w, float h) {
   }
 }
 
+// Player 2's own events arrive as somebody else's: footsteps, reloads, landings and so on play the version other people
+// make. For these events the game gets player 1's treatment with player 2's weapon in place (which sounds to play; nothing
+// here touches player 1's gun or HUD).
+bool own_event(int e) {
+  return e == 0x02 || (e >= 0x18 && e <= 0x1b) || (e >= 0x1e && e <= 0x21) || e == 0x23 || e == 0x27 || e == 0x2c || e == 0x2e ||
+         (e >= 0x5f && e <= 0x61) || (e >= 0x6b && e <= 0xae);
+}
+void play_on(int ent, void* alias) {
+  if (alias) reinterpret_cast<void(__fastcall*)(int, uint32_t, void*)>(va(0x14004a490))(0, uint32_t(ent), alias);
+}
+// Events of player 2 that need more than that. True: done.
+bool p2_event(uint8_t* cent, int event) {
+  const int param = *reinterpret_cast<int*>(cent + 0xe4);
+  const uint32_t w = *reinterpret_cast<uint32_t*>(cent + 0x158);
+  const uint8_t alt = *reinterpret_cast<int*>(cent + 0x15c) != 0;
+  if (event == 0x40) {  // the shield broke: no more cracks (the game would clear player 1's)
+    memset(g_shieldHits, 0, sizeof g_shieldHits);
+    return true;
+  }
+  if (event == 0x12) {  // click of an empty gun
+    const uintptr_t d = w & 0xff ? weapon_def(int(w)) : 0;
+    if (!d || at<uint8_t>(d + 0x991) || !at<void*>(d + 0x108)) return false;
+    play_on(1, at<void*>(d + 0x108));
+    return true;
+  }
+  if (event == 0x2f) {  // throwing a grenade
+    void* a = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x140023e90))(uint32_t(param), alt);
+    if (!a) return false;
+    reinterpret_cast<void(__fastcall*)(uint32_t, const float*, void*)>(va(0x14004a4f0))(1, reinterpret_cast<float*>(cent + 0xf8), a);
+    return true;
+  }
+  if (event == 0x10 || event == 0x11) {  // picking up a weapon, ammunition
+    const uintptr_t d = param & 0xff ? weapon_def(param) : 0;
+    void* a = d ? at<void*>(d + (event == 0x10 ? 0x88 : 0x98)) : nullptr;
+    if (!a) return false;
+    play_on(1, a);
+    return true;
+  }
+  return false;
+}
+
 void __fastcall hook_entity_event(int lc, uint8_t* cent, int event, uint8_t flags) {
+  if (g_local && g_split && g_ear2Valid && event >= 0x39 && event <= 0x3e && !(cent[0xde] & 4)) {
+    AsPlayer2View as;  // a bullet passing player 2's head (0x14006f7c0)
+    reinterpret_cast<void(__fastcall*)(int, float*, float*)>(va(0x140075010))(0, reinterpret_cast<float*>(cent + 0x134), reinterpret_cast<float*>(cent + 0x18));
+  }
   if (event == 0x3f && g_local && g_split && g_ear2Valid && *reinterpret_cast<uint16_t*>(cent + 0x164) == 1) p2_shield_hit(cent);
   if (event >= 0x70 && event <= 0xad && is_p2_cent(cent)) {
     int dip = *reinterpret_cast<int*>(cent + 0xe4);
-    if (event >= 0x8f) dip = reinterpret_cast<int(__fastcall*)(float)>(va(0x140010720))(float(dip));
+    if (event >= 0x8f) {  // hard landing: the fall's damage, scaled as in 0x1400426c5
+      const float part = float(dip & 0x7f) * 0.01f;
+      dip = reinterpret_cast<int(__fastcall*)(float)>(va(0x140010720))(dip & 0x80 ? part * 172.f + 128.f : part * 150.f + 200.f);
+    }
     if (dip > 0) {
       g_landDip = -float(dip);
       g_landTime = at<int>(0x14052a074);
+    }
+  }
+  if (g_local && g_split && is_p2_cent(cent) && at<uintptr_t>(0x141140c30)) {
+    if (p2_event(cent, event)) return;
+    if (own_event(event)) {
+      struct { uintptr_t at; uint32_t now, was; } swaps[] = {
+          {0x14052a3b4, *reinterpret_cast<uint32_t*>(cent + 0x158), 0}, {0x14052a3b8, *reinterpret_cast<int*>(cent + 0x15c) ? 0x8000u : 0u, 0},
+          {0x14052a130, at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac), 0}, {0x140534e3c, at<uint32_t>(0x140534e3c), 0},
+          {0x140534e40, at<uint32_t>(0x140534e40), 0}};
+      for (auto& s : swaps) {
+        s.was = at<uint32_t>(s.at);
+        at<uint32_t>(s.at) = s.now;
+      }
+      g_origEntityEvent(lc, cent, event, flags | 1);
+      for (const auto& s : swaps) at<uint32_t>(s.at) = s.was;
+      return;
     }
   }
   g_origEntityEvent(lc, cent, event, flags);
@@ -3794,13 +4001,15 @@ void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
       g_svCmdLogged++;
       logf("p2 server cmd: %.200s", text);
     }
-    p2_fx_command(text, uintptr_t(__builtin_return_address(0)) == va(kBroadcast));
+    const bool all = uintptr_t(__builtin_return_address(0)) == va(kBroadcast);
+    p2_fx_command(text, all);
+    if (!all && !strncmp(text, "ls ", 3) && g_fx.soundN < 8) g_fx.sounds[g_fx.soundN++] = atoi(text + 3);  // a sound for player 2 only
     shop_server_cmd(text);
     if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
       const int w = atoi(text + 3);
       if (w > 0) {
         g_p2.sel = w;
-        g_p2.alt = false;
+        g_p2.alt = at<uintptr_t>(0x141140c30) && weapon_alt(at<uintptr_t>(0x141140c30) + 0xb0d8, w);
         g_p2.lastSwitch = GetTickCount();
         g_p2.weapNext = false;
         logf("p2 scripted weapon switch: %d", w);
@@ -4690,6 +4899,30 @@ void mod_command(char* line) {
     static uint32_t n = 7;
     n = n * 1103515245u + 12345u;
     g_shieldHits[g_shieldHitN++ % 12] = {float(int(n >> 16) % 9 - 4), float(int(n >> 8) % 9 - 4), at<int>(0x14052a074), n};
+  } else if (!strcmp(line, "!give") && arg && at<uintptr_t>(0x141140c30)) {  // "!give HEX [akimbo] [player]": only this gun
+    unsigned w = 0;
+    int akimbo = 0, player = 1;
+    if (sscanf(arg, "%x %d %d", &w, &akimbo, &player) >= 1 && weapon_def(int(w))) {
+      const uintptr_t ps = at<uintptr_t>(0x141140c30) + uintptr_t(player & 1) * 0xb0d8;
+      if (at<int>(weapon_def(int(w)) + 0x60) == 0)
+        for (int k = 0; k < 15; k++) {
+          const int have = at<int>(ps + 0x234 + k * 4);
+          if ((have & 0xff) && at<int>(weapon_def(have) + 0x60) == 0 && have != at<int>(ps + 0x330)) at<int>(ps + 0x234 + k * 4) = 0;
+        }
+      reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, int)>(va(0x14016e050))(ps, w, akimbo);
+      reinterpret_cast<void(__fastcall*)(uintptr_t, uint32_t, uint8_t, int)>(va(0x140029c10))(ps, w, 0, 200);
+      reinterpret_cast<void(__fastcall*)(uintptr_t, uint32_t, uint8_t, int)>(va(0x140029c10))(ps, w, 1, 20);
+      if (player == 1) {
+        g_p2.sel = int(w);
+        g_p2.alt = false;
+        g_p2.lastSwitch = GetTickCount();
+      }
+      logf("gave player %d weapon %x", player + 1, w);
+    }
+  } else if (!strcmp(line, "!god")) {
+    g_testGod = arg && *arg == '1';
+    if (!g_testGod)
+      for (int i = 0; i < 2; i++) at<uint8_t>(0x140f57cf0 + uintptr_t(i) * 0x2a0 + 0x141) = 1;
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
