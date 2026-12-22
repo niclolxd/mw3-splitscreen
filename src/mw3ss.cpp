@@ -3018,13 +3018,19 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
     closedAt = GetTickCount();
   }
   if (stance >= 0) {
-    if (GetTickCount() - closedAt < 350) now = stance;
+    if (GetTickCount() - closedAt < 500) now = stance;
     else stance = -1;
   }
   UserCmd* c = reinterpret_cast<CreateCmd_t>(va(0x14007e1e0))(out, lc);
   if (held && c) {
     const uint32_t raw = uint32_t(c->buttons);
-    if (!menu) held &= raw;
+    // the controller part sends the press to the game some frames after the menu closed: only then look what is held
+    if (!menu && GetTickCount() - closedAt > 200) held &= raw;
+    static uint32_t told = 0;
+    if (!menu && (raw & held) && told != closedAt) {
+      told = closedAt;
+      logf("p1 menu press held back: %x", raw & held);
+    }
     c->buttons = int(raw & ~held);
   }
   return c;
