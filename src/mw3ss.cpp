@@ -2,6 +2,7 @@
 // Milestone 0: logging, call-site hooks, and a command mailbox (mw3ss_cmd.txt next to the exe is executed as
 // console commands once per frame, then deleted) for driving tests from outside the game.
 #include <new>
+#include <string>
 #include <windows.h>
 #include <math.h>
 #include <setupapi.h>
@@ -440,10 +441,13 @@ bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
 float hud_k();
+const char* button_mark(const char* name, bool ps);
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
-bool g_smear = false;  // "!smear 1": not usable yet, it turns player 1.s half black
+int g_smear = 0;  // "!smear MODE X Y W H ID": 0 off (not usable yet, it turned player 1's half black)
+float g_smearAt[4] = {0.f, 0.5f, 1.f, 0.5f};
+int g_smearId = 1;
 #ifdef MW3SS_TEST
 bool g_testThermal = false;
 #endif
@@ -2636,7 +2640,7 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
     const uint32_t w = at<uint32_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8);
     if (!(w & 0xff) || !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8)) return false;
     if (at<uint8_t>(0x14054ea00 + uintptr_t(ent) * 0x1a8 + 0xdc) == 3) {  // a live grenade in reach
-      snprintf(out, n, "^3%s^7 throw back", g_p2.index < 0 && !g_p2.fake ? "R1" : "RB");
+      snprintf(out, n, "%s throw back", button_mark("RB", g_p2.index < 0 && !g_p2.fake));
       return true;
     }
     const bool swap = at<int>(at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) + 0x60) == 0 &&
@@ -2646,7 +2650,7 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   }
   if (!text || !*text) return false;
   // put player 2's button where the game would put player 1's key
-  const char* key = g_p2.index < 0 && !g_p2.fake ? "SQUARE" : "X";
+  const char* key = button_mark("X", g_p2.index < 0 && !g_p2.fake);
   size_t k = 0;
   auto put = [&](const char* s) { while (*s && k + 1 < n) out[k++] = *s++; };
   for (const char* s = text; *s && k + 1 < n;) {
@@ -2815,6 +2819,180 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
 }
 
 
+// ---- Controller buttons as pictures ----
+// Anywhere in a text, "\x01" and a letter stand for a button. The game's text drawing (0x1401d1790) and measuring
+// (0x1401b80f0) are hooked: they leave room for it, and it is drawn there from small rectangles.
+//   PlayStation: a cross, b circle, c square, d triangle; Xbox: A B C(X) D(Y)
+//   e L1, f R1, g L2, h R2, i LB, j RB, k LT, l RT, m L3, n R3, u/v/w/x D-pad up/down/left/right, y Create, z Back
+struct ButtonRun { uint8_t x, y, w, h; float rgba[4]; };
+struct ButtonPic { char id = 0; int size = 0, n = 0; ButtonRun* runs = nullptr; };
+float button_aspect(char id) { return strchr("efghijkl", id) ? 1.55f : strchr("yz", id) ? 2.6f : 1.f; }
+const char* button_label(char id) {
+  static const struct { char id; const char* text; } labels[] = {
+      {'A', "A"}, {'B', "B"}, {'C', "X"}, {'D', "Y"}, {'e', "L1"}, {'f', "R1"}, {'g', "L2"}, {'h', "R2"}, {'i', "LB"}, {'j', "RB"},
+      {'k', "LT"}, {'l', "RT"}, {'m', "L3"}, {'n', "R3"}, {'y', "CREATE"}, {'z', "BACK"}};
+  for (const auto& l : labels)
+    if (l.id == id) return l.text;
+  return nullptr;
+}
+bool button_sample(char id, float u, float v, float* c) {  // u, v: -1..1 over the height; color at that point
+  auto set = [&](float r, float g, float b, float a) { c[0] = r; c[1] = g; c[2] = b; c[3] = a; return true; };
+  const float au = fabsf(u), av = fabsf(v), r = sqrtf(u * u + v * v);
+  if (strchr("uvwx", id)) {  // D-pad with one arm lit
+    if (!((au < 0.32f && av < 0.95f) || (av < 0.32f && au < 0.95f))) return false;
+    const bool lit = id == 'u' ? v < -0.32f : id == 'v' ? v > 0.32f : id == 'w' ? u < -0.32f : u > 0.32f;
+    return lit ? set(1, 1, 1, 1) : set(0.35f, 0.36f, 0.4f, 0.9f);
+  }
+  const float asp = button_aspect(id);
+  if (asp > 1.f) {  // shoulder buttons and others: a rounded plate
+    const float qx = au - (asp - 0.4f), qy = av - 0.45f;
+    const float d = sqrtf((qx > 0 ? qx * qx : 0) + (qy > 0 ? qy * qy : 0));
+    if (d > 0.4f) return false;
+    return d > 0.27f ? set(0.82f, 0.84f, 0.88f, 0.95f) : set(0.09f, 0.1f, 0.13f, 0.9f);
+  }
+  if (r > 0.98f) return false;
+  switch (id) {
+    case 'a': if (au < 0.46f && av < 0.46f && (fabsf(u - v) < 0.19f || fabsf(u + v) < 0.19f)) return set(0.49f, 0.72f, 1.f, 1); break;
+    case 'b': if (fabsf(r - 0.43f) < 0.095f) return set(1.f, 0.38f, 0.38f, 1); break;
+    case 'c': { const float m = au > av ? au : av; if (m > 0.27f && m < 0.45f) return set(0.95f, 0.55f, 0.8f, 1); break; }
+    case 'd': { const float w = v - 0.08f, e = 0.866f * au - 0.5f * w, m = w > e ? w : e; if (m > 0.13f && m < 0.31f) return set(0.3f, 0.9f, 0.65f, 1); break; }
+  }
+  return r > 0.86f ? set(0.62f, 0.64f, 0.7f, 0.95f) : set(0.09f, 0.1f, 0.13f, 0.9f);
+}
+const ButtonPic& button_pic(char id, int size) {
+  static ButtonPic cache[40];
+  static int next = 0;
+  for (const auto& p : cache)
+    if (p.id == id && p.size == size) return p;
+  ButtonPic& p = cache[next++ % 40];
+  free(p.runs);
+  p = ButtonPic{};
+  p.id = id;
+  p.size = size;
+  const int h = size, w = int(size * button_aspect(id) + 0.5f);
+  p.runs = static_cast<ButtonRun*>(malloc(sizeof(ButtonRun) * size_t(w * h)));
+  if (!p.runs) return p;
+  for (int y = 0; y < h; y++) {
+    const int row = p.n;
+    for (int x = 0; x < w; x++) {
+      float sum[4] = {};
+      for (int s = 0; s < 16; s++) {
+        float c[4];
+        const float u = ((x + (s % 4 + 0.5f) / 4) / w * 2 - 1) * button_aspect(id), v = (y + (s / 4 + 0.5f) / 4) / h * 2 - 1;
+        if (!button_sample(id, u, v, c)) continue;
+        for (int k = 0; k < 3; k++) sum[k] += c[k] * c[3];
+        sum[3] += c[3];
+      }
+      if (sum[3] < 0.8f) continue;
+      float c[4];
+      for (int k = 0; k < 3; k++) c[k] = floorf(sum[k] / sum[3] * 24 + 0.5f) / 24;
+      c[3] = floorf(sum[3] / 16 * 16 + 0.5f) / 16;
+      ButtonRun* last = p.n > row ? &p.runs[p.n - 1] : nullptr;
+      if (last && last->x + last->w == x && !memcmp(last->rgba, c, sizeof c)) {
+        last->w++;
+        continue;
+      }
+      ButtonRun& r = p.runs[p.n++];
+      r = {uint8_t(x), uint8_t(y), 1, 1, {c[0], c[1], c[2], c[3]}};
+    }
+    // equal pieces under each other become one
+    int keep = row;
+    for (int i = row; i < p.n; i++) {
+      bool joined = false;
+      for (int j = 0; j < row && !joined; j++) {
+        ButtonRun& a = p.runs[j];
+        if (a.x == p.runs[i].x && a.w == p.runs[i].w && a.y + a.h == y && !memcmp(a.rgba, p.runs[i].rgba, 16)) {
+          a.h++;
+          joined = true;
+        }
+      }
+      if (!joined) p.runs[keep++] = p.runs[i];
+    }
+    p.n = keep;
+  }
+  return p;
+}
+
+using RawText_t = void*(__fastcall*)(const char* s, int max, void* font, float x, float y, float sx, float sy, float rot,
+                                     const float* rgba, int style, int cursor, char cursorChar);
+using RawWidth_t = int(__fastcall*)(const char* s, int max, void* font, int style);
+RawText_t g_origText = nullptr;
+RawWidth_t g_origWidth = nullptr;
+float button_height(void* font) { return at<int>(reinterpret_cast<uintptr_t>(font) + 8) * 0.95f; }  // at text scale 1
+float button_room(char id, void* font) { return button_height(font) * (button_aspect(id) + 0.12f); }
+
+int __fastcall hook_text_width(const char* s, int max, void* font, int style) {  // 0x1401b80f0
+  if (!s || !strchr(s, '\x01')) return g_origWidth(s, max, font, style);
+  char part[512];
+  float w = 0;
+  while (*s) {
+    const char* m = strchr(s, '\x01');
+    const size_t n = m ? size_t(m - s) : strlen(s);
+    snprintf(part, sizeof part, "%.*s", int(n < 511 ? n : 511), s);
+    if (part[0]) w += g_origWidth(part, 0, font, style);
+    if (!m || !m[1]) break;
+    w += button_room(m[1], font);
+    s = m + 2;
+  }
+  return int(w + 0.5f);
+}
+void* __fastcall hook_text(const char* s, int max, void* font, float x, float y, float sx, float sy, float rot, const float* rgba,
+                           int style, int cursor, char cursorChar) {  // 0x1401d1790
+  if (!s || !strchr(s, '\x01') || GetCurrentThreadId() != g_mainThread)
+    return g_origText(s, max, font, x, y, sx, sy, rot, rgba, style, cursor, cursorChar);
+  void* cmd = nullptr;
+  char part[512], color[3] = "";
+  while (*s) {
+    const char* m = strchr(s, '\x01');
+    const size_t n = m ? size_t(m - s) : strlen(s);
+    snprintf(part, sizeof part, "%s%.*s", color, int(n < 500 ? n : 500), s);
+    for (size_t i = 0; i + 1 < n; i++)  // the colour goes on after the picture
+      if (s[i] == '^' && s[i + 1] >= '0' && s[i + 1] <= ';') color[0] = '^', color[1] = s[i + 1];
+    if (n) {
+      cmd = g_origText(part, max, font, x, y, sx, sy, rot, rgba, style, -1, 0);
+      x += g_origWidth(part, 0, font, 0) * sx;
+    }
+    if (!m || !m[1]) break;
+    const char id = m[1];
+    const float h = button_height(font) * sy, cap = at<int>(reinterpret_cast<uintptr_t>(font) + 8) * 0.48f * sy;
+    const int size = h < 8 ? 8 : h > 120 ? 120 : int(h + 0.5f);
+    const float left = floorf(x + button_height(font) * sx * 0.06f + 0.5f), top = floorf(y - cap / 2 - size / 2.f + 0.5f);
+    const float alpha = rgba ? rgba[3] : 1.f;
+    const ButtonPic& p = button_pic(id, size);
+    for (int i = 0; i < p.n; i++) {
+      const ButtonRun& r = p.runs[i];
+      const float c[4] = {r.rgba[0], r.rgba[1], r.rgba[2], r.rgba[3] * alpha};
+      hud_rect(left + r.x, top + r.y, r.w, r.h, c);
+    }
+    if (const char* label = button_label(id)) {
+      static const float green[3] = {0.45f, 0.9f, 0.35f}, red[3] = {1, 0.38f, 0.33f}, blue[3] = {0.4f, 0.65f, 1}, yellow[3] = {1, 0.85f, 0.25f},
+                         white[3] = {0.95f, 0.96f, 1};
+      const float* t = id == 'A' ? green : id == 'B' ? red : id == 'C' ? blue : id == 'D' ? yellow : white;
+      const float c[4] = {t[0], t[1], t[2], alpha}, k = label[1] ? 0.62f : 0.95f;
+      const float w = g_origWidth(label, 0, font, 0) * sx * k;
+      g_origText(label, 0x7fffffff, font, left + (size * button_aspect(id) - w) / 2, top + size / 2.f + cap * k / 2, sx * k, sy * k, 0, c, 0, -1, 0);
+    }
+    x += button_room(id, font) * sx;
+    s = m + 2;
+  }
+  return cmd;
+}
+
+// The marker for a button by its name in words, as the texts had it; the text itself when it is none.
+const char* button_mark(const char* name, bool ps) {
+  static const struct { const char* name; const char *ps, *xbox; } marks[] = {
+      {"SQUARE", "\x01""c", "\x01""C"}, {"X", "\x01""c", "\x01""C"}, {"CROSS", "\x01""a", "\x01""A"}, {"A", "\x01""a", "\x01""A"},
+      {"CIRCLE", "\x01""b", "\x01""B"}, {"B", "\x01""b", "\x01""B"}, {"TRIANGLE", "\x01""d", "\x01""D"}, {"Y", "\x01""d", "\x01""D"},
+      {"L1", "\x01""e", "\x01""i"}, {"LB", "\x01""e", "\x01""i"}, {"R1", "\x01""f", "\x01""j"}, {"RB", "\x01""f", "\x01""j"},
+      {"L2", "\x01""g", "\x01""k"}, {"LT", "\x01""g", "\x01""k"}, {"R2", "\x01""h", "\x01""l"}, {"RT", "\x01""h", "\x01""l"},
+      {"L3", "\x01""m", "\x01""m"}, {"LS", "\x01""m", "\x01""m"}, {"R3", "\x01""n", "\x01""n"}, {"RS", "\x01""n", "\x01""n"},
+      {"D-PAD UP", "\x01""u", "\x01""u"}, {"D-PAD DOWN", "\x01""v", "\x01""v"}, {"D-PAD LEFT", "\x01""w", "\x01""w"}, {"D-PAD RIGHT", "\x01""x", "\x01""x"},
+      {"CREATE", "\x01""y", "\x01""z"}, {"BACK", "\x01""y", "\x01""z"}};
+  for (const auto& m : marks)
+    if (!_stricmp(name, m.name)) return ps ? m.ps : m.xbox;
+  return name;
+}
+
 // Prompts in player 2's half name player 2's buttons, not player 1's keys. Called where the game turns "[{+binding}]"
 // into a key name.
 extern float g_halfTop;
@@ -2825,11 +3003,14 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   if (GetCurrentThreadId() != g_mainThread || !binding) return r;
   if (g_local && !strcmp(out, "F5")) {  // Survival's "ready up": B / Circle
     g_readyShown[g_p2Text] = GetTickCount();
-    if (g_p2Text) snprintf(out, size_t(size), "%s", g_p2.index < 0 && !g_p2.fake ? "CIRCLE" : "B");
-    else if (p1_on_pad()) snprintf(out, size_t(size), "B");
+    if (g_p2Text) snprintf(out, size_t(size), "%s", button_mark("B", g_p2.index < 0 && !g_p2.fake));
+    else if (p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark("B", false));
     return r;
   }
-  if (!g_p2Text) return r;
+  if (!g_p2Text) {
+    if (g_local && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), false));
+    return r;
+  }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
   static const struct { const char *start, *ps, *xbox; } names[] = {
       {"+activate", "SQUARE", "X"},      {"+usereload", "SQUARE", "X"},     {"+reload", "SQUARE", "X"},
@@ -2842,7 +3023,7 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   };
   for (const auto& n : names)
     if (!strncmp(binding, n.start, strlen(n.start))) {
-      snprintf(out, size_t(size), "%s", ps ? n.ps : n.xbox);
+      snprintf(out, size_t(size), "%s", button_mark(n.xbox, ps));
       return r;
     }
   return r;
@@ -2851,10 +3032,14 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
 // The same for the hints that ask for a key by its command (climb, hold breath).
 int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  // calls of 0x1402b0050
   const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
-  if (!g_p2Text || GetCurrentThreadId() != g_mainThread || !binding) return n;
+  if (GetCurrentThreadId() != g_mainThread || !binding) return n;
+  if (!g_p2Text) {
+    if (g_local && n && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), false));
+    return n;
+  }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
-  if (!strcmp(binding, "+gostand")) snprintf(out, size_t(size), "%s", ps ? "CROSS" : "A");
-  else if (!strcmp(binding, "+holdbreath")) snprintf(out, size_t(size), "L3");
+  if (!strcmp(binding, "+gostand")) snprintf(out, size_t(size), "%s", button_mark("A", ps));
+  else if (!strcmp(binding, "+holdbreath")) snprintf(out, size_t(size), "%s", button_mark("L3", ps));
   return n;
 }
 
@@ -3185,8 +3370,10 @@ void p2_thermal_smear() {
     return;
   }
   const int ms = at<int>(at<uintptr_t>(0x1406401f8) + 0x10);  // thermalBlurFactorNoScope
-  if (have) reinterpret_cast<void(__fastcall*)(int, float, float, float, float, int)>(va(0x1401d1a40))(ms, 0.f, 0.5f, 1.f, 0.5f, 1);
-  reinterpret_cast<void(__fastcall*)(float, float, float, float, int)>(va(0x1401d29d0))(0.f, 0.5f, 1.f, 0.5f, 1);
+  const float* a = g_smearAt;
+  if (have && (g_smear & 1)) reinterpret_cast<void(__fastcall*)(int, float, float, float, float, int)>(va(0x1401d1a40))(ms, a[0], a[1], a[2], a[3], g_smearId);
+  if (g_smear & 2) reinterpret_cast<void(__fastcall*)(float, float, float, float, int)>(va(0x1401d29d0))(a[0], a[1], a[2], a[3], g_smearId);
+  if (g_smear & 4) reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(g_smearId);  // the whole screen
   have = true;
 }
 
@@ -3275,8 +3462,8 @@ void draw_p2_menu() {
     if (v[0]) hud_text(v, x + w - 50 * k, y, 0.38f * k, sel ? white : grey);
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;  // a PlayStation pad read over HID
-  const char* h = g_menu.confirm ? (ps ? "CROSS: YES    CIRCLE: NO" : "A: YES    B: NO")
-                                 : (ps ? "CROSS: SELECT    CIRCLE: BACK" : "A: SELECT    B: BACK");
+  char h[64];
+  snprintf(h, sizeof h, g_menu.confirm ? "%s YES    %s NO" : "%s SELECT    %s BACK", button_mark("A", ps), button_mark("B", ps));
   hud_text(h, x, H - 32 * k, 0.28f * k, hint);
   hud_text("PLAYER 2 PAUSED THE GAME", x, y0 - 24 * k, 0.32f * k, white);
 }
@@ -3926,8 +4113,8 @@ const char* shop_label(const char* text) {
     }
     return false;
   };
-  if (find("ESC", false) || find("Esc", false) || find("B", true)) to = ps ? "CIRCLE" : "B";
-  else if (find("F2", false)) to = ps ? "SQUARE" : "X";
+  if (find("ESC", false) || find("Esc", false) || find("B", true)) to = button_mark("B", ps);
+  else if (find("F2", false)) to = button_mark("X", ps);
   if (!to) return text;
   char* o = out[turn++ & 3];
   snprintf(o, sizeof out[0], "%.*s%s%s", int(from - text), text, to, from + len);
@@ -4277,7 +4464,7 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!sndtest")) {
     g_sndTest = arg ? atoi(arg) : 0;
   } else if (!strcmp(line, "!smear")) {
-    g_smear = arg && *arg == '1';
+    if (arg) sscanf(arg, "%d %f %f %f %f %d", &g_smear, &g_smearAt[0], &g_smearAt[1], &g_smearAt[2], &g_smearAt[3], &g_smearId);
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
     g_testThermal = arg && *arg == '1';
   } else if (!strcmp(line, "!aimdot")) {
@@ -4439,6 +4626,14 @@ DWORD WINAPI init(void*) {
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
+  static const uint8_t raw[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}, wide[] = {0x48, 0x89, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08};
+  g_origWidth = reinterpret_cast<RawWidth_t>(detour(0x1401b80f0, wide, sizeof wide, reinterpret_cast<void*>(hook_text_width)));
+  g_origText = reinterpret_cast<RawText_t>(detour(0x1401d1790, raw, sizeof raw, reinterpret_cast<void*>(hook_text)));
+  logf("button pictures: %s", g_origWidth && g_origText ? "ok" : "FAILED");
+  bool keys = true;
+  for (const uintptr_t site : {0x14004fd2dull, 0x14004fd97ull, 0x14004fdc1ull, 0x14004fe3aull, 0x140052079ull, 0x140051d21ull})
+    keys = patch_call(site, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) && keys;
+  logf("prompt keys: %s", keys ? "ok" : "FAILED");
   logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
