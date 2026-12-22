@@ -443,6 +443,8 @@ float hud_k();
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
+bool g_smear = true;  // "!smear 0|1"
+bool g_testThermal = false;
 float p2_stun(uintptr_t ps, float sway[2], int* fade);
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
@@ -1833,6 +1835,7 @@ struct P2Fx {
   bool ownVision[5] = {};  // picture settings of its own: normal, night, missile, thermal, pain
   char vision[4][200] = {};  // commands to carry out while drawing
   int visionN = 0;
+  struct { char text[256]; DWORD at; } messages[4] = {};  // texts of the mission, newest first
 } g_fx;
 int g_fxTime = 0;
 void p2_fx_command(const char* text, bool all) {  // server thread
@@ -1860,6 +1863,13 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     g_fx.fovMs = ms;
   } else if (!all && !strncmp(text, "setclientdvar", 13)) {
     if (strstr(text, "hud_drawHUD")) g_fx.hideHud = strstr(text, "\"0\"") || strstr(text, " 0");
+  } else if (!strncmp(text, "gm ", 3) || !strncmp(text, "gmb ", 4)) {
+    const char* s = strchr(text, '"');
+    if (!s || !s[1]) return;
+    for (int i = 3; i > 0; i--) g_fx.messages[i] = g_fx.messages[i - 1];
+    snprintf(g_fx.messages[0].text, sizeof g_fx.messages[0].text, "%s", s + 1);
+    if (char* e = strrchr(g_fx.messages[0].text, '"')) *e = 0;
+    g_fx.messages[0].at = GetTickCount();
   } else if (!strncmp(text, "visionset_", 10)) {
     if (g_fx.visionN < 4) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
   } else {
@@ -1960,6 +1970,9 @@ void pip_setup() {
   if (!thermal && (tw & 0xff) && at<float>(tps + 0x338) >= 1.f)
     thermal = reinterpret_cast<uint8_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140027100))(tw, (at<uint32_t>(tps + 0x334) >> 15) & 1);
   if (at<uint32_t>(tps + 0x10) & 0x400) thermal = false;
+#ifdef MW3SS_TEST
+  thermal |= g_testThermal;
+#endif
   at<uint8_t>(0x14054dd18) = thermal;
 }
 
@@ -2809,6 +2822,16 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   return r;
 }
 
+// The same for the hints that ask for a key by its command (climb, hold breath).
+int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  // calls of 0x1402b0050
+  const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
+  if (!g_p2Text || GetCurrentThreadId() != g_mainThread || !binding) return n;
+  const bool ps = g_p2.index < 0 && !g_p2.fake;
+  if (!strcmp(binding, "+gostand")) snprintf(out, size_t(size), "%s", ps ? "CROSS" : "A");
+  else if (!strcmp(binding, "+holdbreath")) snprintf(out, size_t(size), "L3");
+  return n;
+}
+
 // The menus remember the results of their expressions (0x14028c670) until one of two counters moves: 0x1425fad74 every
 // refresh, 0x1425fad70 when player data changes. After switching between the players' data both must move, or one
 // player's texts show the other's numbers.
@@ -2823,7 +2846,8 @@ void paint_p2_hud_menus() {
   static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
                                       "unlock_hint", "armory_unlock_hint",
                                       "vehiclehud",       // boxes around targets (drone, missile)
-                                      "missilecam_hud"};  // the missile's crosshair
+                                      "missilecam_hud",   // the missile's crosshair
+                                      "reload", "mantlehint", "holdbreathhint", "invalidcmdhint", "facemaskoverlay"};
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
   if (count < 1 || count > 640) return;
@@ -2843,6 +2867,23 @@ void paint_p2_hud_menus() {
   memcpy(savedData, data, sizeof savedData);
   memcpy(data, reinterpret_cast<void*>(va(0x14252d06c + 16000)), sizeof savedData);
   menus_recalculate();
+  // What the hints (reload, climb, hold breath, "can't do that") read of player 1 besides the player state.
+  const uintptr_t me = 0x14052a084;  // player 2's state is in place here
+  const uintptr_t stun = at<int>(me + 0x51c) ? reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(me + 0x518)) : 0;
+  const uintptr_t stunWas = at<uintptr_t>(0x1405469a0), lastCmd = 0x1406e2750 + uintptr_t(at<int>(0x1406e4750) & 0x7f) * 0x40 + 4;
+  struct Swap { uintptr_t at; int now, was; } swaps[] = {
+      {0x140539e9c, at<int>(me + 0x330), 0},                           // selected weapon
+      {0x140539e30, 0, 0},                                             // objectives screen open
+      {0x1405469a8, stun ? at<int>(me + 0x51c) : 0, 0},                // stunned since, for how long
+      {0x1405469ac, stun ? at<int>(me + 0x520) : 0, 0},
+      {0x1406e2550, at<int>(0x1406e2550) & ~0x10, 0},                  // a menu has the input
+      {lastCmd, int((at<uint32_t>(lastCmd) & ~0x2000u) | (g_inLast.buttons & 0x2000u)), 0},  // holding the breath
+      {0x140539e68, g_p2Hint.type, 0}, {0x140539e6c, g_p2Hint.weapon, 0}, {0x140539e70, g_p2Hint.time, 0}};
+  for (auto& s : swaps) {
+    s.was = at<int>(s.at);
+    at<int>(s.at) = s.now;
+  }
+  if (stun) at<uintptr_t>(0x1405469a0) = stun;
   g_halfTop = float(vid_h() / 2);
   for (int i = 0; i < count; i++) {
     const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
@@ -2858,6 +2899,9 @@ void paint_p2_hud_menus() {
       }
   }
   g_halfTop = 0.f;
+  g_p2Hint = {at<int>(0x140539e68), at<int>(0x140539e6c), at<int>(0x140539e70)};  // the game ends them itself
+  for (const auto& s : swaps) at<int>(s.at) = s.was;
+  at<uintptr_t>(0x1405469a0) = stunWas;
   at<uint8_t>(0x140547921) = missileWas;
   memcpy(data, savedData, sizeof savedData);
   menus_recalculate();
@@ -2923,6 +2967,7 @@ void draw_p2_script_hud(uintptr_t ps) {
   at<uintptr_t>(0x140534dd8) = va(0x14054ea00 + 0x1a8);
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
   paint_p2_hud_menus();
+  if (at<uint32_t>(ps + 0x10) & 2) reinterpret_cast<IntFn_t>(va(0x1400707e0))(0);  // the missile's readouts
   memcpy(cgPs + 0x10c, g_rawAng, 12);
   draw_p2_warnings();
   at<uintptr_t>(0x140534dd8) = self;
@@ -3087,6 +3132,38 @@ void draw_aim_dot(float top) {
 }
 #endif
 
+void draw_p2_messages(float top, float w, float h) {  // texts the mission shows player 2
+  float y = top + h * 0.3f;
+  const float k = hud_k(), scale = 0.4f * k;
+  for (int i = 3; i >= 0; i--) {
+    const auto& m = g_fx.messages[i];
+    const DWORD age = GetTickCount() - m.at;
+    if (!m.text[0] || age > 5000) continue;
+    using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
+    const char* s = reinterpret_cast<LocalizeMsg_t>(va(0x140289a60))(m.text, "game message", 0);
+    if (!s || !*s) continue;
+    const float c[4] = {1, 1, 1, age > 4000 ? float(5000 - age) / 1000.f * 0.9f : 0.9f};
+    hud_text(s, (w - hud_width(s, scale)) / 2, y, scale, c);
+    y += 22 * k;
+  }
+}
+
+bool p1_remote() { return (at<uint32_t>(0x14052a084 + 0x10) & 2) || (at<uint32_t>(0x14052a084 + 0x14) & 4); }
+
+// Thermal pictures smear: the last picture is mixed into the new one (0x140069ca0, 0x14005f700). Same for player 2's half,
+// with the game's functions for a part of the screen (0..1: left, top, width, height; then which player's timer).
+void p2_thermal_smear() {
+  static bool have = false;
+  if (!at<uint8_t>(0x14054dd18) || !g_smear) {
+    have = false;
+    return;
+  }
+  const int ms = at<int>(at<uintptr_t>(0x1406401f8) + 0x10);  // thermalBlurFactorNoScope
+  if (have) reinterpret_cast<void(__fastcall*)(int, float, float, float, float, int)>(va(0x1401d1a40))(ms, 0.f, 0.5f, 1.f, 0.5f, 1);
+  reinterpret_cast<void(__fastcall*)(float, float, float, float, int)>(va(0x1401d29d0))(0.f, 0.5f, 1.f, 0.5f, 1);
+  have = true;
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -3094,17 +3171,20 @@ void draw_p2_hud() {
   const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
   const float white[4] = {1, 1, 1, 0.85f};
 
+  p2_thermal_smear();
   draw_health_bar(0x14052a084, y0);  // player 1
-  if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
+  if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
   if (!g_menu.open) draw_partner_tags(ps, y0);
 #ifdef MW3SS_TEST
   draw_aim_dot(y0);
 #endif
   if (g_survivalMap && !g_menu.open) {
-    if (!game_menu_up())
+    if (!game_menu_up() && !p1_remote())
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
   }
+  if (g_fx.hideHud) return;  // the mission turned player 2's HUD off
   if (!g_menu.open) draw_p2_script_hud(ps);  // with the map
+  if (!g_menu.open) draw_p2_messages(y0, W, h);
   if (g_survivalMap && !g_menu.open && !g_p2Remote)
     draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
@@ -4168,6 +4248,10 @@ void mod_command(char* line) {
 #ifdef MW3SS_TEST
   } else if (!strcmp(line, "!sndtest")) {
     g_sndTest = arg ? atoi(arg) : 0;
+  } else if (!strcmp(line, "!smear")) {
+    g_smear = arg && *arg == '1';
+  } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
+    g_testThermal = arg && *arg == '1';
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
@@ -4327,6 +4411,8 @@ DWORD WINAPI init(void*) {
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
+  logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
+                                 patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");
   settings_load();
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
