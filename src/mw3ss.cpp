@@ -1999,6 +1999,8 @@ MenuPaint_t g_origMenuPaint = nullptr;
 char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
   if (g_split && dc == va(0x14062d000)) {
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
+    // the game's own pause overlay (objectives, a second map) would cover player 1's HUD while player 2 has the menu
+    if (g_menu.open && name && !strcmp(name, "objectiveinfo")) return 0;
     for (const char* r : {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"})
       if (name && !strcmp(name, r)) return 0;
   }
