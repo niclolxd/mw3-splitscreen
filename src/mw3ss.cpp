@@ -3056,7 +3056,7 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
     const uintptr_t info = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
     const char* weaponName = info ? at<const char*>(info) : nullptr;
     const bool missile = weaponName && !strcmp(weaponName, "remote_missile_detonator");
-    if (missile) icon = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))("specialty_predator_missile", 7);
+    if (missile && g_survivalMap) icon = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))("specialty_predator_missile", 7);
     const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, mode[i]) != 0;
     const float h = (wide ? 22.f : 29.f) * f, width = (wide ? 44.f : 29.f) * f, off = 13.f * f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
