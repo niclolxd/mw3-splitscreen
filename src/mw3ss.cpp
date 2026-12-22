@@ -1675,7 +1675,9 @@ float p2_stun(uintptr_t ps, float sway[2], int* fade) {
   return 1.f + (at<float>(def + 0x258) - 1.f) * f;
 }
 
+float g_stunTurn[2] = {};  // how far the stun drift turned the view: the gun does not follow it
 void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
+  g_stunTurn[0] = g_stunTurn[1] = 0.f;
   memcpy(g_rawAng, ang, sizeof g_rawAng);
   memset(g_viewBob, 0, sizeof g_viewBob);
   const int pm = at<int>(ps + 4);
@@ -1710,8 +1712,10 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   }
 #endif
   // 0x14005f9f0: the view then points along (1, first, second) = forward, left, up
-  shake[1] += atanf(stun[0]) * 57.29578f;
-  shake[0] -= atanf(stun[1]) * 57.29578f;
+  g_stunTurn[0] = -atanf(stun[1]) * 57.29578f;
+  g_stunTurn[1] = atanf(stun[0]) * 57.29578f;
+  shake[0] += g_stunTurn[0];
+  shake[1] += g_stunTurn[1];
   for (int i = 0; i < 3; i++) {
     g_viewBob[i] += g_kick[3 + i];
     ang[i] += g_viewBob[i] + shake[i];  // shots follow the recoil but not the shake
@@ -2635,6 +2639,8 @@ void p2_add_weapon() {
   if (g_p2Tree) p2_gun_animate(ps);
   float eye[3], ang[3], ax[9];
   if (!p2_eye(eye, ang)) return;
+  ang[0] -= g_stunTurn[0];
+  ang[1] -= g_stunTurn[1];
   const float ads = p2_ads();
   float gunPos[3], gunAng[3];
   memcpy(gunPos, eye, sizeof eye);
