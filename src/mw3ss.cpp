@@ -2349,39 +2349,44 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
   }
 }
 
-// A small D-pad with one direction lit: 0 up, 1 down, 2 left, 3 right.
-void draw_dpad(float cx, float cy, int dir, const float* lit) {
-  const float dim[4] = {1, 1, 1, 0.3f}, s = 4.f;
-  static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};
-  hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
-  for (int i = 0; i < 4; i++) hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, i == dir ? lit : dim);
-}
-
-// Equipment on the D-pad (claymores, C4, air support, ...): icon, count and direction, left of the grenades.
-void draw_slots(uintptr_t ps, float right, float bottom) {
-  float x = right;
-  for (int i = 3; i >= 0; i--) {
+// Equipment (claymores, C4, air support, ...) around one small D-pad: every item sits at the direction that selects it,
+// with its count. Drawn only when there is something on it. cx, cy: middle of the D-pad.
+void draw_equipment(uintptr_t ps, float cx, float cy) {
+  static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};  // slots: up, down, left, right
+  const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f}, dim[4] = {1, 1, 1, 0.28f};
+  uint32_t weapon[4] = {};
+  bool any = false;
+  for (int i = 0; i < 4; i++) {
     if (at<int>(ps + 0x4dc + i * 4) != 1) continue;
     const uint32_t w = at<uint32_t>(ps + 0x4ec + i * 4);
     if (!(w & 0xff) || !weapon_def(int(w))) continue;
-    bool held = false;
-    for (int k = 0; k < 15; k++) held |= at<uint32_t>(ps + 0x234 + k * 4) == w;
-    if (!held) continue;
+    for (int k = 0; k < 15; k++)
+      if (at<uint32_t>(ps + 0x234 + k * 4) == w) weapon[i] = w;
+    any |= weapon[i] != 0;
+  }
+  if (!any) return;
+  const float s = 5.f;
+  hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
+  for (int i = 0; i < 4; i++) {
+    const uint32_t w = weapon[i];
+    const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, 0) : 0;
+    const float* c = !w ? dim : ammo <= 0 ? none : at<uint32_t>(ps + 0x330) == w ? sel : normal;
+    hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, c);
+    if (!w) continue;
     void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, 0);
     const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, 0) != 0;
-    const int ammo = reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, 0);
-    const bool active = at<uint32_t>(ps + 0x330) == w;
-    const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f};
-    const float* c = ammo <= 0 ? none : active ? sel : normal;
-    const float width = wide ? 60.f : 30.f;
-    x -= width + 28.f;
-    if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - 30.f, width, 30.f, 0, 0, 1, 1, c, icon);
+    const float h = wide ? 18.f : 24.f, width = wide ? 36.f : 24.f, off = 11.f;
+    const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
+    const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
+    if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, width, h, 0, 0, 1, 1, c, icon);
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
-    hud_text(n, x + width + 4, bottom - 6, 0.4f, c);
-    draw_dpad(x + width / 2, bottom + 9, i, c);
+    const float t = 0.28f;
+    if (dx[i] < 0) hud_text(n, x - hud_width(n, t) - 3, cy + 5, t, c);
+    else hud_text(n, x + width + 2, y + h - 2, t, c);
   }
 }
+
 
 // Prompts in player 2's half name player 2's buttons, not player 1's keys. Called where the game turns "[{+binding}]"
 // into a key name.
@@ -2540,7 +2545,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   draw_grenades(ps, right, bottom - 74);
-  draw_slots(ps, right - 106, bottom - 74);  // left of the grenades, same spacing
+  draw_equipment(ps, right - 190, bottom - 62);  // left of the grenades and the weapon name
   const int w = at<int>(ps + 0x330);
   if (!(w & 0xff) || !weapon_def(w)) return;
   const float white[4] = {1, 1, 1, 0.85f};
