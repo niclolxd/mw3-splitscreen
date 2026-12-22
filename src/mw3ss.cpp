@@ -439,6 +439,7 @@ bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 void p2_script_key(const char* event);
 void draw_p2_shop();
+bool shop_on_top();
 void shop_input(const XPad& p, WORD pressed);
 void shop_server_cmd(const char* text);
 void shop_send_replies();
@@ -1001,6 +1002,30 @@ void local_stop() {
   logf("local co-op stopped");
 }
 
+#ifdef MW3SS_TEST
+// Test builds only (sh build.sh test): "!rushwave N" defeats all enemies until Survival wave N, for both players in turn.
+int g_rushWave = 0;
+void rush_waves() {  // from the server frame
+  static int turn = 0, tick = 0;
+  if (!g_rushWave || ++tick % 10) return;
+  if (at<int>(0x14252d06c + 2721) >= g_rushWave) {
+    logf("wave %d reached", g_rushWave);
+    g_rushWave = 0;
+    return;
+  }
+  using Damage_t = uint64_t(__fastcall*)(uintptr_t target, uintptr_t inflictor, uintptr_t attacker, const float* dir, const float* point,
+                                         int damage, unsigned flags, int mod, uint32_t weapon, uint8_t alt, int hitLoc, unsigned, unsigned);
+  for (int i = 2; i < 0x7fe; i++) {
+    const uintptr_t e = 0x140f57cf0 + uintptr_t(i) * 0x2a0;
+    if (at<uint8_t>(e) != 0xd || !at<uint8_t>(e + 0xb4) || at<int>(e + 0x16c) <= 0) continue;
+    const uintptr_t team = at<uintptr_t>(e + 0x120);
+    if (!team || *reinterpret_cast<int*>(team + 8) != 1) continue;  // 1: axis
+    const uintptr_t player = 0x140f57cf0 + uintptr_t(turn++ & 1) * 0x2a0;
+    reinterpret_cast<Damage_t>(va(0x14012c280))(va(e), va(player), va(player), nullptr, nullptr, 20000, 0, 1, 0, 0, 0, 0, 0);
+  }
+}
+#endif
+
 // Pulls local input each server frame; afterwards feed player 2 (client 1) one usercmd.
 void hook_pull_input() {
   g_origPullInput();
@@ -1012,6 +1037,9 @@ void hook_pull_input() {
   g_p2Tick++;
   p2_begin_cmds();
   shop_send_replies();
+#ifdef MW3SS_TEST
+  rush_waves();
+#endif
   if (!g_inqN) g_inq[g_inqN++] = g_inLast;  // no frame was drawn since the last one: the buttons are still held
   int n = g_inqN;
   if (n > now - last) n = now - last;  // at least 1 ms each; the newest ones win
@@ -2382,10 +2410,18 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   return r;
 }
 
+// The menus remember the results of their expressions (0x14028c670) until one of two counters moves: 0x1425fad74 every
+// refresh, 0x1425fad70 when player data changes. After switching between the players' data both must move, or one
+// player's texts show the other's numbers.
+void menus_recalculate() {
+  at<int>(0x1425fad70)++;
+  at<int>(0x1425fad74)++;
+}
+
 // Player 2's minimap, cash, challenges and so on: pieces of the game's own HUD, which are menus painted by name
 // (0x1402abb70) from the HUD's menu list 0x14062d000. Called while player 2's state, area and camera are in place.
 void paint_p2_hud_menus() {
-  static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "combat_performance",
+  static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
                                       "unlock_hint", "armory_unlock_hint"};
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
@@ -2402,6 +2438,7 @@ void paint_p2_hud_menus() {
   uint8_t* data = reinterpret_cast<uint8_t*>(va(0x141f09989));
   memcpy(savedData, data, sizeof savedData);
   memcpy(data, reinterpret_cast<void*>(va(0x14252d06c + 16000)), sizeof savedData);
+  menus_recalculate();
   g_halfTop = float(vid_h() / 2);
   for (int i = 0; i < count; i++) {
     const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
@@ -2412,6 +2449,7 @@ void paint_p2_hud_menus() {
   }
   g_halfTop = 0.f;
   memcpy(data, savedData, sizeof savedData);
+  menus_recalculate();
   at<int>(0x14053b084) = savedFade;
   at<int>(0x140514584) = savedClient;
   memcpy(angles, savedAngles, 12);
@@ -2548,37 +2586,6 @@ void draw_p2_flashed(uintptr_t ps, float top, float w, float h) {
 }
 
 struct DataRef { uintptr_t def, type; uint32_t offset, error; };  // a field of sp/playerdata.def
-// Player 2's cash in Survival. The game's own piece ("credit") counts up and down through one variable for the whole
-// PC, so it always shows player 1's amount; this reads player 2's from the server's data.
-void draw_p2_cash(float bottom) {
-  const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(const char*, unsigned)>(va(0x1402c0770))("sp/playerdata.def", 0x1ffc);
-  if (!def) return;
-  auto field = [&](const char* name) {
-    DataRef ref{};
-    reinterpret_cast<void(__fastcall*)(uintptr_t, DataRef*)>(va(0x1402c0e60))(def, &ref);
-    reinterpret_cast<void(__fastcall*)(DataRef*, const char*)>(va(0x1402c0f30))(&ref, name);
-    int v = 0;
-    if (!ref.error) memcpy(&v, reinterpret_cast<void*>(va(0x14252d06c + 16000 + ref.offset)), 4);
-    return v;
-  };
-  if (field("surHUD_wave") <= 0) return;  // not a Survival map
-  const int cash = field("surHUD_credits");
-  static int shown = 0, last = 0;
-  static DWORD changedAt = 0;
-  if (cash != last) {
-    last = cash;
-    changedAt = GetTickCount();
-  }
-  shown += (cash - shown) / 6;  // counts to the new amount
-  if (cash - shown < 6 && shown - cash < 6) shown = cash;
-  const bool fresh = changedAt && GetTickCount() - changedAt < 1500;
-  const float white[4] = {1, 1, 1, 0.9f}, line[4] = {1, 1, 1, 0.35f}, up[4] = {0.45f, 0.9f, 0.45f, 1}, down[4] = {0.95f, 0.45f, 0.4f, 1};
-  char s[32];
-  snprintf(s, sizeof s, "$ %d", shown);
-  hud_rect(24, bottom - 36, 180, 1, line);
-  hud_text(s, 24, bottom - 18, 0.4f, fresh && cash > shown ? up : fresh && cash < shown ? down : white);
-}
-
 // The markers of the Survival shops on a player's minimap (the game shows them in the world only). Same picture as the
 // marker, placed as the game places things on the turning map (0x140037a90), at the rim when out of range.
 void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
@@ -2605,6 +2612,41 @@ void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
   }
 }
 
+// "P1" / "P2" above the partner's head, in each player's half. Small, one colour per player, seen through walls so the
+// two can find each other; fainter when the partner is close.
+void draw_partner_tag(const char* text, const float* rgb, const float head[3], const float eye[3], const float axis[9], float tanX,
+                      float tanY, float top) {
+  float d[3], v[3] = {};
+  for (int i = 0; i < 3; i++) d[i] = head[i] - eye[i];
+  for (int r = 0; r < 3; r++)
+    for (int i = 0; i < 3; i++) v[r] += d[i] * axis[r * 3 + i];  // forward, left, up
+  if (v[0] < 20.f || tanX <= 0 || tanY <= 0) return;
+  const float w = float(vid_w()), h = float(vid_h() / 2);
+  const float nx = -v[1] / v[0] / tanX, ny = -v[2] / v[0] / tanY;
+  if (nx < -0.97f || nx > 0.97f || ny < -0.93f || ny > 0.95f) return;
+  const float scale = 0.32f, x = (nx + 1) * 0.5f * w, y = top + (ny + 1) * 0.5f * h;
+  const float near01 = v[0] < 150.f ? v[0] / 150.f : 1.f;
+  const float c[4] = {rgb[0], rgb[1], rgb[2], 0.35f + 0.5f * near01};
+  hud_text(text, x - hud_width(text, scale) / 2, y, scale, c);
+}
+
+void draw_partner_tags(uintptr_t ps2, float top) {
+  static const float blue[3] = {0.5f, 0.8f, 1.f}, orange[3] = {1.f, 0.72f, 0.3f};
+  const uintptr_t ps1 = at<uintptr_t>(0x141140c30);  // the server's state of player 1
+  float head[3];
+  if (!game_menu_up() && at<int>(ps2 + 0x160) > 0 && (at<uint8_t>(0x14054ea00 + 0x1a8 + 0x18c) & 1)) {
+    for (int i = 0; i < 3; i++) head[i] = at<float>(0x14054ea00 + 0x1a8 + 0x18 + i * 4);  // as drawn in player 1's view
+    head[2] += at<float>(ps2 + 0x11c) + 16.f;
+    draw_partner_tag("P2", orange, head, reinterpret_cast<float*>(va(0x140534e60)), reinterpret_cast<float*>(va(0x140534e6c)),
+                     at<float>(0x140534e58), at<float>(0x140534e5c), 0);
+  }
+  if (g_ear2Valid && !shop_on_top() && at<int>(ps1 + 0x160) > 0) {
+    for (int i = 0; i < 3; i++) head[i] = at<float>(0x14052a084 + 0x1c + i * 4);
+    head[2] += at<float>(0x14052a084 + 0x11c) + 16.f;
+    draw_partner_tag("P1", blue, head, g_ear2.pos, g_ear2.axis, g_p2TanX, g_p2TanY, top);
+  }
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -2614,6 +2656,7 @@ void draw_p2_hud() {
 
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
+  if (!g_menu.open) draw_partner_tags(ps, y0);
   if (g_survivalMap && !g_menu.open) {
     if (!game_menu_up())
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
@@ -2651,7 +2694,6 @@ void draw_p2_hud() {
   }
 
   draw_health_bar(ps, H);
-  draw_p2_cash(H);
 
   draw_ammo_corner(ps, W - 24, H);
   // Divider between the halves.
@@ -2991,9 +3033,12 @@ struct BoostedXp {
     xp = p;
     was = *p;
     *xp = want;
+    menus_recalculate();
   }
   ~BoostedXp() {
-    if (xp) *xp = was;
+    if (!xp) return;
+    *xp = was;
+    menus_recalculate();
   }
 };
 
@@ -3024,9 +3069,12 @@ struct ShopData {  // player 2's data in place of player 1's, for one call
     memcpy(&xp, local() + kXpOffset, 4);
     xp += xp_boost(1, xp);
     memcpy(local() + kXpOffset, &xp, 4);
+    menus_recalculate();
   }
   ~ShopData() {
-    if (on) memcpy(local(), saved(), kSize);
+    if (!on) return;
+    memcpy(local(), saved(), kSize);
+    menus_recalculate();
   }
 };
 
@@ -3358,6 +3406,10 @@ void mod_command(char* line) {
     }
   } else if (!strcmp(line, "!level50")) {
     g_level50 = !arg || *arg != '0';
+#ifdef MW3SS_TEST
+  } else if (!strcmp(line, "!rushwave")) {
+    g_rushWave = arg ? atoi(arg) : 0;
+#endif
   } else if (!strcmp(line, "!sway")) {
     g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {

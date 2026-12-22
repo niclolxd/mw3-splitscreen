@@ -7,7 +7,7 @@ SHOTS=${SHOTS:-build/shots}
 CMDS=$1; NAME=${2:-shot}; WAIT=${3:-8}; MAP=${MAP:-so_ied_berlin}
 cd "$(dirname "$0")/.."
 powershell -NoProfile -Command "\$p=Get-Process iw5sp -ErrorAction SilentlyContinue; if(\$p){\$p.CloseMainWindow()|Out-Null; for(\$i=0;\$i -lt 20 -and -not \$p.HasExited;\$i++){Start-Sleep 1;\$p.Refresh()}}" >/dev/null
-mkdir -p "$SHOTS"; cp build/mw3ss.dll "$M/"
+mkdir -p "$SHOTS"; cp "${DLL:-build/mw3ss.dll}" "$M/mw3ss.dll"
 # __iw5sp exists while the game runs; left behind by a crash it makes the next start ask about safe mode
 rm -f "$M/__iw5sp"
 (cd "$M" && ./mw3ss.exe &)

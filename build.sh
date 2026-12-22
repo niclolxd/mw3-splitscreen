@@ -5,7 +5,10 @@ set -e
 cd "$(dirname "$0")"
 BIN=${LLVM_MINGW:-$(ls -d /c/Tools/llvm-mingw-* | head -1)}/bin
 FLAGS="-std=c++20 -O2 -Wall -static -s"
-mkdir -p build
-"$BIN/x86_64-w64-mingw32-clang++" $FLAGS -shared -o build/mw3ss.dll src/mw3ss.cpp -lhid -lsetupapi
-"$BIN/x86_64-w64-mingw32-clang++" $FLAGS -mwindows -municode -o build/mw3ss.exe src/launcher.cpp
-ls -la build/
+OUT=build
+# "sh build.sh test": extra commands for testing (wave skipping), in build/test only; never packaged
+[ "$1" = test ] && OUT=build/test && FLAGS="$FLAGS -DMW3SS_TEST"
+mkdir -p "$OUT"
+"$BIN/x86_64-w64-mingw32-clang++" $FLAGS -shared -o "$OUT/mw3ss.dll" src/mw3ss.cpp -lhid -lsetupapi
+"$BIN/x86_64-w64-mingw32-clang++" $FLAGS -mwindows -municode -o "$OUT/mw3ss.exe" src/launcher.cpp
+ls -la "$OUT/"
