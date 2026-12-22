@@ -2589,6 +2589,29 @@ void draw_pickup_picture(uintptr_t ps, float cx, float top, float k) {
   reinterpret_cast<DrawPic_t>(va(0x1401d2090))(cx - width / 2, top, width, height, 0, 0, 1, 1, white, icon);
 }
 
+// Survival's shops open with a press; everything else keeps the game's hold. The prompt says so.
+bool shop_prompt(uintptr_t ps) {
+  const int text = at<int>(ps + 0x1b8);
+  if (!at<int>(ps + 0x1b4) || text < 0 || text > 64) return false;
+  const char* s = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(text + 0x92);
+  return s && strstr(s, "ARMORY_USE");
+}
+void hold_to_press(char* s, size_t n) {  // "Hold X to use ..." -> "Press X to use ..."
+  char* h = strstr(s, "Hold ");
+  const bool upper = !h && (h = strstr(s, "HOLD "));
+  if (!h || strlen(s) + 2 > n) return;
+  memmove(h + 5, h + 4, strlen(h + 4) + 1);
+  memcpy(h, upper ? "PRESS" : "Press", 5);
+}
+const char* __fastcall hook_hint_text(int lc) {  // calls of 0x140052030: player 1's prompt
+  const char* s = reinterpret_cast<const char*(__fastcall*)(int)>(va(0x140052030))(lc);
+  static char out[1100];
+  if (!s || !g_local || !shop_prompt(0x14052a084)) return s;
+  snprintf(out, sizeof out, "%s", s);
+  hold_to_press(out, sizeof out);
+  return out;
+}
+
 bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   using Localize_t = const char* (*)(const char*);
   using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
@@ -2637,6 +2660,7 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
     if (k > 5 && !_strnicmp(out, "press", 5)) memcpy(out, out[1] == 'R' ? "HOLD " : "Hold ", 5);  // see hook_use
   }
   out[k] = 0;
+  if (shop_prompt(ps)) hold_to_press(out, n);
   return k > 0;
 }
 
@@ -3462,10 +3486,12 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
 void __fastcall hook_use(uintptr_t ent) {  // 0x14011ffeb
   auto use = reinterpret_cast<void(__fastcall*)(uintptr_t)>(va(0x140175c90));
   const uintptr_t dvar = at<uintptr_t>(0x14114a9d0), gc = at<uintptr_t>(0x141140c30);
-  if (!g_local || ent != va(0x140f57cf0) + 0x2a0 || !dvar || !gc) return use(ent);
+  const int player = ent == va(0x140f57cf0) ? 0 : ent == va(0x140f57cf0) + 0x2a0 ? 1 : -1;
+  if (!g_local || player < 0 || !dvar || !gc) return use(ent);
   int& hold = *reinterpret_cast<int*>(dvar + 0x10);
   const int was = hold;
-  hold = at<int>(gc + 0xb0d8 + 0x1b4) == 5 ? 250 : 0;  // only for things on the ground
+  if (shop_prompt(gc + player * 0xb0d8)) hold = 0;
+  else if (player == 1) hold = at<int>(gc + 0xb0d8 + 0x1b4) == 5 ? 250 : 0;  // only for things on the ground
   use(ent);
   hold = was;
 }
@@ -4413,6 +4439,9 @@ DWORD WINAPI init(void*) {
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
+  logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
+                                   patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
+                                   patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
   logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
                                  patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");
   settings_load();
