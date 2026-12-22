@@ -453,9 +453,9 @@ void p2_shield_blast(int event, int damage);
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
-int g_smear = 0;  // "!smear MODE X Y W H ID": 0 off (not usable yet, it turned player 1's half black)
-float g_smearAt[4] = {0.f, 0.5f, 1.f, 0.5f};
-int g_smearId = 1;
+int g_smear = 1;  // "!smear 0|1": old pictures mixed in for player 2 (p2_old_picture)
+// The game keeps one old picture for everybody; while player 1 uses it (0x1405469c0) player 2 gets a blur instead.
+bool p2_can_smear() { return g_smear && !at<int>(0x1405469c0); }
 float g_remoteBlur = 1.6f;  // "!dronelook BLUR"
 #ifdef MW3SS_TEST
 bool g_testThermal = false;
@@ -731,6 +731,9 @@ void p2_aim_assist(const XPad& p, float& lookYaw, float& lookPitch, float dt) {
 }
 
 // Every rendered frame: read the pad, integrate look, run the stance and weapon-switch button logic.
+#ifdef MW3SS_TEST
+int g_turnLog = 0;
+#endif
 void pad_poll() {
   if (!g_xget) return;
   const DWORD now = GetTickCount();
@@ -755,8 +758,13 @@ void pad_poll() {
     return;
   }
   g_p2.connected = true;
-  const float dt = g_p2.lastPoll ? (now - g_p2.lastPoll) / 1000.f : 0.f;
-  g_p2.lastPoll = now;
+  // the precise clock: GetTickCount moves in steps of 16 ms, which made turning uneven
+  static LARGE_INTEGER ticks = {}, perSecond = {};
+  if (!perSecond.QuadPart) QueryPerformanceFrequency(&perSecond);
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  const float dt = ticks.QuadPart ? float(double(t.QuadPart - ticks.QuadPart) / double(perSecond.QuadPart)) : 0.f;
+  ticks = t;
   const XPad& p = g_p2.pad;
   g_p2.heldMask &= p.buttons;
   const WORD b = p.buttons & ~g_p2.heldMask, pressed = b & ~g_p2.prev, released = g_p2.prev & ~b;
@@ -812,6 +820,18 @@ void pad_poll() {
     lookYaw *= 0.35f;
     lookPitch *= 0.35f;
   }
+#ifdef MW3SS_TEST
+  if (g_turnLog > 0) {
+    static float turns[60];
+    turns[--g_turnLog] = lookYaw;
+    if (!g_turnLog) {
+      char s[500];
+      int n = 0;
+      for (int i = 59; i >= 20; i--) n += snprintf(s + n, sizeof s - n, "%.2f ", turns[i]);
+      logf("turn per frame: %s", s);
+    }
+  }
+#endif
   g_p2.yaw += lookYaw;
   g_p2.pitch += lookPitch;
   const int lookPm = lookPs ? at<int>(lookPs + 4) : 0;
@@ -1683,8 +1703,15 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   p2_shake(eye, shake);
   float stun[2];
   p2_stun(ps, stun, nullptr);
-  shake[0] += stun[0];
-  shake[1] += stun[1];
+#ifdef MW3SS_TEST
+  if (stun[0] != 0.f) {
+    static DWORD said = 0;
+    if (GetTickCount() - said > 300) said = GetTickCount(), logf("stun sway p2 %.3f %.3f, p1 %.3f %.3f", stun[0], stun[1], at<float>(0x1405469b4), at<float>(0x1405469b8));
+  }
+#endif
+  // 0x14005f9f0: the view then points along (1, first, second) = forward, left, up
+  shake[1] += atanf(stun[0]) * 57.29578f;
+  shake[0] -= atanf(stun[1]) * 57.29578f;
   for (int i = 0; i < 3; i++) {
     g_viewBob[i] += g_kick[3 + i];
     ang[i] += g_viewBob[i] + shake[i];  // shots follow the recoil but not the shake
@@ -2078,16 +2105,16 @@ void pip_setup() {
   }
   at<float>(0x14054ceb8) = at<float>(0x140534e48 + 0x48);   // zNear
   p2_fx_frame();
-  // extra blur; a little in the drone and missile, where player 1 gets a smeared picture (see p2_thermal_smear)
-  float blur = g_p2Remote && g_remoteBlur > g_fx.blur ? g_remoteBlur : g_fx.blur;
-  // stunned: player 1 sees double (old pictures mixed in, not possible here either): blurred instead, fading out
+  // extra blur; a little in the drone and missile, where player 1 gets a smeared picture (p2_old_picture)
+  float blur = g_p2Remote && !p2_can_smear() && g_remoteBlur > g_fx.blur ? g_remoteBlur : g_fx.blur;
+  // stunned: player 1 sees double (old pictures mixed in, p2_old_picture); blurred when that is not possible
   if (at<uintptr_t>(0x141140c30)) {
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const int since = at<int>(ps + 0x51c), left = since + at<int>(ps + 0x520) - at<int>(0x14052a074);
     if (since && left > 0 && left <= at<int>(ps + 0x520)) {
       // only effects that touch the picture: 1 flashed, 0 blurred for +0x04 ms; others only slow the player (AC-130 seat)
       const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518));
-      const float most = !def ? 0.f : at<int>(def + 0x10) == 1 ? 5.f : at<int>(def + 0x10) == 0 && at<int>(def + 4) > 0 && at<int>(ps + 0x520) < 60000 ? 2.5f : 0.f;
+      const float most = !def ? 0.f : at<int>(def + 0x10) == 1 ? (g_smear ? 0.f : 5.f) : !p2_can_smear() && at<int>(def + 0x10) == 0 && at<int>(def + 4) > 0 && at<int>(ps + 0x520) < 60000 ? 2.5f : 0.f;
       const float stun = most * (left < 1500 ? float(left) / 1500.f : 1.f);
       if (stun > blur) blur = stun;
     }
@@ -3706,25 +3733,65 @@ void draw_p2_messages(float top, float w, float h) {  // texts the mission shows
 
 bool p1_remote() { return (at<uint32_t>(0x14052a084 + 0x10) & 2) || (at<uint32_t>(0x14052a084 + 0x14) & 4); }
 
-// Thermal pictures smear: the last picture is mixed into the new one (0x140069ca0, 0x14005f700). Tried for player 2 with the
-// game's functions for a part of the screen; the extra camera's picture is not in the buffer they save, so it is off.
-void p2_thermal_smear() {
-  static bool have = false;
-  if (!at<uint8_t>(0x14054dd18) || !g_smear) {
-    have = false;
+// Old pictures mixed into the new one, for player 2 (for player 1: 0x140069ca0, 0x14005f7c0): the thermal cameras and
+// stun grenades leave trails, a flashbang freezes the last picture and lets it fade away. The game's copy of a part of
+// the screen does nothing on PC (0x14018a870) and its drawing starts at the top left corner, so: copy the whole screen
+// (0x1401d2980) once both halves are there, before player 2's HUD, and draw the lower half of the copy ourselves.
+void p2_old_picture(uintptr_t ps, float top, float w, float h) {
+  static int frozenFor = 0;     // the flash the frozen picture belongs to
+  static DWORD last = 0;        // when the last picture for a trail was taken
+  static int lastTime = 0;
+  if (!g_smear) return;
+  // Each number is copied once per frame time, and that time is 0 here: take turns with cleared ones (the drawing runs a
+  // frame behind).
+  auto copy = [] {
+    static int id = 1;
+    id = id % 3 + 1;
+    at<int>(0x141887e20 + uintptr_t(id) * 4) = -1;
+    reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(id);
+  };
+  auto draw = [&](uintptr_t material, const float* c) {
+    // the game's own command makes the copy the current picture; here it draws nothing itself
+    reinterpret_cast<void(__fastcall*)(float, float, float, float, float, float)>(va(0x1401d1ac0))(0, 0, 0, 0, 0, 0);
+    reinterpret_cast<DrawPic_t>(va(0x1401d2090))(0, top, w, h, 0, top / (top + h), 1, 1, c, at<void*>(material));
+  };
+  const int now = at<int>(0x14052a074), start = at<int>(ps + 0x51c), length = at<int>(ps + 0x520), left = start + length - now;
+  const int* def = start && length > 0 && left > 0 && left <= length ? reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518))) : nullptr;
+  if (def && def[4] == 1) {  // flashed
+    last = 0;
+    if (frozenFor != start) {
+      frozenFor = start;
+      copy();
+      return;
+    }
+    auto wave = [&](int over) {
+      const float f = over > 0 && left < over ? float(left) / float(over) : 1.f;
+      return (sinf((f - 0.5f) * 3.14159265f) + 1.f) * 0.5f;
+    };
+    const float white = wave(def[2]), c[4] = {white, white, white, wave(def[3])};
+    draw(0x141887dd8, c);
     return;
   }
-  const int ms = at<int>(at<uintptr_t>(0x1406401f8) + 0x10);  // thermalBlurFactorNoScope
-  const float* a = g_smearAt;
-  if (have && (g_smear & 1)) reinterpret_cast<void(__fastcall*)(int, float, float, float, float, int)>(va(0x1401d1a40))(ms, a[0], a[1], a[2], a[3], g_smearId);
-  if (g_smear & 2) reinterpret_cast<void(__fastcall*)(float, float, float, float, int)>(va(0x1401d29d0))(a[0], a[1], a[2], a[3], g_smearId);
-  if (g_smear & 4) reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(g_smearId);  // the whole screen
-  have = true;
-}
-
-void hook_pip_2d_begin() {  // inside 0x1401d81e0: the start of the extra camera's own 2D steps
-  reinterpret_cast<Void_t>(va(0x1401d2930))();
-  if (g_split && g_local) p2_thermal_smear();
+  int ms = 0;  // how long a picture takes to fade to a hundredth
+  if (def && def[4] == 0) ms = left < def[0] ? int(float(left) / float(def[0]) * float(def[1]) + 0.5f) : def[1];
+  if (at<uint8_t>(0x14054dd18)) {
+    const int thermal = at<int>(at<uintptr_t>(0x1406401f8) + 0x10);
+    if (thermal > ms) ms = thermal;
+  }
+  if (ms < 1 || !p2_can_smear()) {
+    last = 0;
+    return;
+  }
+  const DWORD tick = GetTickCount();
+  const int gone = now - lastTime;
+  if (last && tick - last < 200 && gone >= 0 && gone < ms) {
+    float a = powf(0.01f, float(gone) / float(ms));
+    const float c[4] = {1, 1, 1, a > 0.99f ? 0.99f : a};
+    draw(0x141887dd0, c);
+  }
+  copy();
+  last = tick;
+  lastTime = now;
 }
 
 // The colours of people in a thermal picture (r_thermalColorOffset, Scale, DetailScale): the game sets them for its main
@@ -3742,12 +3809,33 @@ void __fastcall hook_pip_thermal_colors(int index, uintptr_t scene) {  // 0x1401
 
 void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
 void draw_p2_hud() {
+#ifdef MW3SS_TEST
+  if (g_local && at<uintptr_t>(0x141140c30)) {  // how far each camera moves while flashed
+    static float lo[2][2], hi[2][2];
+    static bool was = false;
+    const uintptr_t sp = at<uintptr_t>(0x141140c30);
+    const int left = at<int>(sp + 0x51c) + at<int>(sp + 0x520) - at<int>(0x14052a074), left2 = at<int>(sp + 0xb0d8 + 0x51c) + at<int>(sp + 0xb0d8 + 0x520) - at<int>(0x14052a074);
+    const bool on = left > 0 && left2 > 0 && at<int>(sp + 0x51c);
+    const float* ax[2] = {reinterpret_cast<float*>(va(0x140534e6c)), g_ear2.axis};
+    for (int p = 0; p < 2 && on; p++) {
+      const float v[2] = {asinf(ax[p][2]) * 57.3f, atan2f(ax[p][1], ax[p][0]) * 57.3f};
+      for (int i = 0; i < 2; i++) {
+        if (!was || v[i] < lo[p][i]) lo[p][i] = v[i];
+        if (!was || v[i] > hi[p][i]) hi[p][i] = v[i];
+      }
+    }
+    if (was && !on)
+      for (int p = 0; p < 2; p++) logf("flash drift p%d: up/down %.2f, left/right %.2f degrees", p + 1, hi[p][0] - lo[p][0], hi[p][1] - lo[p][1]);
+    was = on;
+  }
+#endif
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   if (!at<uintptr_t>(0x141140c30) || !client_strings_ready()) return;
   const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
   const float white[4] = {1, 1, 1, 0.85f};
 
+  p2_old_picture(ps, y0, W, h);
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
   if (!g_menu.open) draw_partner_tags(ps, y0);
@@ -3765,7 +3853,7 @@ void draw_p2_hud() {
     draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
   draw_shield_cracks(ps, y0, W, h);
-  draw_p2_flashed(ps, y0, W, h);
+  if (!g_smear) draw_p2_flashed(ps, y0, W, h);
 
   const int health = at<int>(ps + 0x160);
 
@@ -5268,7 +5356,7 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!dronelook") && arg) {
     g_remoteBlur = float(atof(arg));
   } else if (!strcmp(line, "!smear")) {
-    if (arg) sscanf(arg, "%d %f %f %f %f %d", &g_smear, &g_smearAt[0], &g_smearAt[1], &g_smearAt[2], &g_smearAt[3], &g_smearId);
+    if (arg) g_smear = atoi(arg);
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
     g_testThermal = arg && *arg == '1';
   } else if (!strcmp(line, "!shieldhit")) {  // a mark on player 2's shield
@@ -5317,6 +5405,22 @@ void mod_command(char* line) {
           logf("hud picture %s: %s", n ? n : "?", b);
         }
       }
+  } else if (!strcmp(line, "!turnlog")) {
+    g_turnLog = 60;
+  } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
+    int p = 2, kind = 1, ms = 5000;
+    sscanf(arg, "%d %d %d", &p, &kind, &ms);
+    for (int i = 0; i < 16; i++) {
+      const int* d = reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(i));
+      if (!d) continue;
+      logf("stun %d: %d %d %d %d kind %d", i, d[0], d[1], d[2], d[3], d[4]);
+      if (d[4] != kind || (kind == 0 && d[1] < 1) || ms <= 0) continue;
+      const uintptr_t ps = at<uintptr_t>(0x141140c30) + (p == 2 ? 0xb0d8 : 0);
+      at<int>(ps + 0x518) = i;
+      at<int>(ps + 0x51c) = at<int>(0x14052a074);
+      at<int>(ps + 0x520) = ms;
+      ms = 0;
+    }
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
@@ -5486,7 +5590,6 @@ DWORD WINAPI init(void*) {
   for (const uintptr_t site : {0x14004fd2dull, 0x14004fd97ull, 0x14004fdc1ull, 0x14004fe3aull, 0x140052079ull, 0x140051d21ull})
     keys = patch_call(site, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) && keys;
   logf("prompt keys: %s", keys ? "ok" : "FAILED");
-  logf("thermal smear: %s", patch_call(0x1401d822d, 0x1401d2930, reinterpret_cast<void*>(hook_pip_2d_begin)) ? "ok" : "FAILED");
   logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
