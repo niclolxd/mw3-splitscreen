@@ -2327,7 +2327,7 @@ float hud_width(const char* s, float scale) {
 
 // Player 2's "press X to ..." prompt (the game's own is CG_DrawCursorhint near 0x14004fc84, for player 1 only). The
 // server puts it in each player's state: +0x1b4 kind (5 = weapon), +0x1b8 hint string or -1, +0x1bc entity.
-// The picture of the gun on the ground, under the prompt (0x14004f...: icons by weapon at 0x14050be20, their shape in the
+// The picture of the gun on the ground, or the grenade to throw back, under the prompt (0x14004f...: icons by weapon at 0x14050be20, their shape in the
 // weapon's data: 0 square, 1 two to one, 2 four to one).
 void draw_pickup_picture(uintptr_t ps, float cx, float top, float k) {
   const int ent = at<int>(ps + 0x1bc);
@@ -2336,7 +2336,7 @@ void draw_pickup_picture(uintptr_t ps, float cx, float top, float k) {
   const uint32_t w = at<uint32_t>(cent + 0x158);
   const uintptr_t def = w & 0xff ? at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) : 0;
   void* icon = def ? at<void*>(0x14050be20 + ((w & 0xff) + 4) * 8) : nullptr;
-  if (!icon || at<uint8_t>(cent + 0xdc) == 3) return;
+  if (!icon) return;
   const int shape = at<uintptr_t>(def + 0x328) ? at<int>(def + 0x330) : at<uintptr_t>(def + 0x318) ? at<int>(def + 0x320) : 0;
   const float width = (shape ? 64.f : 32.f) * k, height = (shape == 2 ? 16.f : 32.f) * k;
   const float white[4] = {1, 1, 1, 0.9f};
@@ -2580,12 +2580,12 @@ void paint_p2_hud_menus() {
                                       "unlock_hint", "armory_unlock_hint",
                                       "vehiclehud",       // boxes around targets (drone, missile)
                                       "missilecam_hud"};  // the missile's crosshair
-  // "Player 1 is flying a missile", which shows that crosshair: here for player 2
-  const uint8_t missileWas = at<uint8_t>(0x140547921);
-  at<uint8_t>(0x140547921) = (at<uint32_t>(0x14052a084 + 0x10) & 2) != 0;
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
   if (count < 1 || count > 640) return;
+  // "Player 1 is flying a missile", which shows that crosshair: here for player 2
+  const uint8_t missileWas = at<uint8_t>(0x140547921);
+  at<uint8_t>(0x140547921) = (at<uint32_t>(0x14052a084 + 0x10) & 2) != 0;
   // the parts of the client state that tell the map who and where "we" are
   float* angles = reinterpret_cast<float*>(va(0x140539d60));
   float savedAngles[3];
