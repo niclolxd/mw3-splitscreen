@@ -5024,6 +5024,20 @@ void lobby_menus() {  // every frame at the menus
   l.ready[1] = false;
 }
 
+// At the menus IW-Pad's setting (p1_on_pad) is not there yet: player 1 has a controller when one is connected that is not
+// player 2's.
+bool p1_pad_connected() {
+  static DWORD at = 0;
+  static bool found = false;
+  if (g_xget && (!at || GetTickCount() - at > 1000)) {
+    at = GetTickCount();
+    found = false;
+    XPad p;
+    for (int i = 0; i < 4 && !found; i++) found = i != g_p2.index && g_xget(DWORD(i), &p) == ERROR_SUCCESS;
+  }
+  return found;
+}
+
 void lobby_draw() {  // under the picture of the map
   Lobby& l = g_lobby;
   const float k = hud_k(), left = (float(vid_w()) - 1280 * k) / 2;
@@ -5033,7 +5047,7 @@ void lobby_draw() {  // under the picture of the map
   auto box = [&](float x, float y, float w, float h, const float* c) { hud_rect(left + x * k, y * k, w * k, h * k, c); };
   auto text = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, left + x * k, y * k, size * k, c); };
   auto right = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, left + x * k - hud_width(s, size * k), y * k, size * k, c); };
-  const bool pad1 = p1_on_pad(), ps2 = g_p2.index < 0 && !g_p2.fake;
+  const bool pad1 = p1_pad_connected(), ps2 = g_p2.index < 0 && !g_p2.fake;
   char s[200];
   float y = 438;
   // the two players
