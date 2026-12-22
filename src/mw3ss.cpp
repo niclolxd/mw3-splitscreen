@@ -1732,6 +1732,101 @@ float p2_ads();
 extern DWORD g_svThread;
 extern bool g_camMove;
 extern float g_camAxis[9], g_camPos[3];
+// Effects a mission sends to player 2 alone (or to everybody) as text commands, which only player 1's client carries out.
+constexpr uintptr_t kBroadcast = 0x14026c428;  // return address of the "to all clients" call
+struct P2Fx {
+  bool hideGun = false, hideHud = false;
+  float fov = 0.f, fovFrom = 0.f, fovNow = 0.f;  // own field of view after set_lerp_fov; 0: the game's
+  int fovStart = 0, fovMs = 0;
+  int blurPrio = 0, blurStart = 0, blurMs = 0;
+  bool blurReal = false;
+  float blurFrom = 0.f, blurTo = 0.f, blur = 0.f;
+  bool ownVision[5] = {};  // picture settings of its own: normal, night, missile, thermal, pain
+  char vision[4][200] = {};  // commands to carry out while drawing
+  int visionN = 0;
+} g_fx;
+int g_fxTime = 0;
+void p2_fx_command(const char* text, bool all) {  // server thread
+  int ms = 0;
+  float a = 0.f;
+  if (!strncmp(text, "hideViewModel", 13)) g_fx.hideGun = true;
+  else if (!strncmp(text, "showViewModel", 13)) g_fx.hideGun = false;
+  else if (!strncmp(text, "clear_blur", 10)) {
+    g_fx.blur = g_fx.blurTo = 0.f;
+    g_fx.blurMs = g_fx.blurPrio = 0;
+  } else if (!strncmp(text, "scr_blur ", 9)) {
+    int real = 0, prio = 0;
+    if (sscanf(text + 9, "%d %f %d %d", &ms, &a, &real, &prio) < 2 || (g_fx.blurMs && prio < g_fx.blurPrio)) return;
+    g_fx.blurFrom = g_fx.blur;
+    g_fx.blurTo = a;
+    g_fx.blurReal = real == 1;
+    g_fx.blurStart = g_fx.blurReal ? int(GetTickCount()) : at<int>(0x14052a074);
+    g_fx.blurMs = ms > 0 ? ms : 1;
+    g_fx.blurPrio = prio;
+  } else if (!all && !strncmp(text, "set_lerp_fov ", 13)) {
+    if (sscanf(text + 13, "%f %d", &a, &ms) < 1 || a < 1.f) return;
+    g_fx.fovFrom = g_fx.fovNow > 1.f ? g_fx.fovNow : at<float>(at<uintptr_t>(0x14062ce60) + 0x10);
+    g_fx.fov = a;
+    g_fx.fovStart = at<int>(0x14052a074);
+    g_fx.fovMs = ms;
+  } else if (!all && !strncmp(text, "setclientdvar", 13)) {
+    if (strstr(text, "hud_drawHUD")) g_fx.hideHud = strstr(text, "\"0\"") || strstr(text, " 0");
+  } else if (!strncmp(text, "visionset_", 10)) {
+    if (g_fx.visionN < 4) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
+  } else {
+    return;
+  }
+  logf("p2 effect%s: %.120s", all ? " (all)" : "", text);
+}
+void p2_fx_frame() {
+  const int now = at<int>(0x14052a074);
+  if (now < g_fxTime) g_fx = P2Fx{};  // new level or restart
+  g_fxTime = now;
+  if (g_fx.blurMs) {
+    const float k = float((g_fx.blurReal ? int(GetTickCount()) : now) - g_fx.blurStart) / float(g_fx.blurMs);
+    g_fx.blur = k >= 1.f ? g_fx.blurTo : g_fx.blurFrom + (g_fx.blurTo - g_fx.blurFrom) * (k > 0.f ? k : 0.f);
+    if (k >= 1.f) g_fx.blurMs = g_fx.blurPrio = 0;
+  }
+}
+// Player 2's picture settings (colour grading, "vision sets"): player 1's, except those the mission gave player 2 alone.
+void p2_vision() {
+  constexpr uintptr_t kMine = 0x14054cee0, kTheirs = 0x140546ae8;
+  uint8_t* mine = reinterpret_cast<uint8_t*>(va(kMine));
+  static const struct { int at, step, size; } parts[] = {{0x370, 0x9c, 0x9c}, {0x67c, 0x9c, 0x9c}, {0x988, 0x9c, 0x9c}, {0xc94, 0x14, 0x14}};
+  static uint8_t keep[5][4][0x9c];
+  // not while player 1 is hurt, so that player 1's damage and bleed-out effects do not show in player 2's half
+  if (at<int>(0x14052a084 + 0x160) >= at<int>(0x14052a084 + 0x168)) {
+    for (int i = 0; i < 5; i++)
+      for (int p = 0; g_fx.ownVision[i] && p < 4; p++) memcpy(keep[i][p], mine + parts[p].at + i * parts[p].step, parts[p].size);
+    memcpy(mine, reinterpret_cast<void*>(va(kTheirs)), 0xe38);
+    for (int i = 0; i < 5; i++)
+      for (int p = 0; g_fx.ownVision[i] && p < 4; p++) memcpy(mine + parts[p].at + i * parts[p].step, keep[i][p], parts[p].size);
+  }
+  for (int n = 0; n < g_fx.visionN; n++) {
+    static const char* const kinds[5] = {"naked ", "night ", "missilecam ", "thermal ", "pain "};
+    const bool all = g_fx.vision[n][0] == '*';
+    const char* cmd = g_fx.vision[n] + 1;
+    for (int i = 0; i < 5; i++) {
+      const size_t k = strlen(kinds[i]);
+      if (strncmp(cmd, kinds[i], k)) continue;
+      char name[64] = "";
+      int ms = 0;
+      if (cmd[k] == '"') {
+        if (cmd[k + 1] != '"') sscanf(cmd + k, "\"%63[^\"]\" %d", name, &ms);
+      } else {
+        sscanf(cmd + k, "%63s %d", name, &ms);
+      }
+      if (!name[0]) g_fx.ownVision[i] = false;
+      else if (!all || g_fx.ownVision[i]) {
+        g_fx.ownVision[i] = true;
+        reinterpret_cast<uint64_t(__fastcall*)(uintptr_t, uint64_t, int, const char*, int, int)>(va(0x14006c960))(
+            va(kMine), uint64_t(i), 3, name, ms, at<int>(0x14052a074));
+      }
+    }
+  }
+  g_fx.visionN = 0;
+}
+
 void pip_setup() {
   float eye[3], ang[3], axis[9];
   if (!p2_eye(eye, ang)) {
@@ -1764,12 +1859,11 @@ void pip_setup() {
     f[9 + i] = axis[6 + i];                                 // ce90 up
   }
   at<float>(0x14054ceb8) = at<float>(0x140534e48 + 0x48);   // zNear
-  at<float>(0x14054cebc) = 0.f;                             // extra blur
+  p2_fx_frame();
+  at<float>(0x14054cebc) = g_fx.blur;                       // extra blur
   at<float>(0x14054cec0) = 1.f;                             // scale
   memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
-  // Same colour grading (vision set) as player 1: copy player 1's vision block 0x140546ae8 over the extra camera's, but
-  // only while player 1 is at full health, so player 1's damage and bleed-out effects do not show in player 2's half.
-  if (at<int>(0x14052a084 + 0x160) >= at<int>(0x14052a084 + 0x168)) memcpy(reinterpret_cast<void*>(va(0x14054cee0)), reinterpret_cast<void*>(va(0x140546ae8)), 0xe38);
+  p2_vision();  // colour grading
   // Thermal picture: the drone and missile cameras (0x14006a0f0), and thermal scopes.
   const uintptr_t tps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   const uint32_t tw = at<uint32_t>(tps + 0x330);
@@ -1801,8 +1895,14 @@ using CalcFovTan_t = void (*)(float fov, float aspect, float* tx, float* ty);
 // and aiming state. The server's ADS fraction changes at 20 Hz, so it is interpolated between updates.
 float g_aspect = 16.f / 9.f;  // player 1's full-screen aspect, captured in hook_calc_fov
 float p2_ads() { return g_local && at<uintptr_t>(0x141140c30) ? g_adsNow : 0.f; }  // smoothed with the eye
+float p2_base_fov() {
+  const float game = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov
+  if (g_fx.fov < 1.f) return game;
+  const float k = g_fx.fovMs > 0 ? float(at<int>(0x14052a074) - g_fx.fovStart) / float(g_fx.fovMs) : 1.f;
+  return k >= 1.f ? g_fx.fov : g_fx.fovFrom + (g_fx.fov - g_fx.fovFrom) * (k > 0.f ? k : 0.f);
+}
 float p2_fov() {
-  float fov = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov
+  float fov = g_fx.fovNow = p2_base_fov();
   if (g_p2Remote) {  // the missile camera uses the zoom of the control unit in hand
     const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const uint32_t rw = at<uint32_t>(rps + 0x330);
@@ -2127,7 +2227,7 @@ void p2_add_weapon() {
   }
   g_p2.gunOff[0] = g_p2.gunOff[1] = 0.f;
   g_camMove = false;
-  if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
+  if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30) || g_fx.hideGun) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   const int now = at<int>(0x14052a074);
   if (now < g_p2LastTime) {  // new level: the engine dropped its model memory; forget ours without freeing
@@ -2527,10 +2627,17 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
   const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f}, dim[4] = {1, 1, 1, 0.28f};
   uint32_t weapon[4] = {};
   uint8_t mode[4] = {};  // 1: the second mode (grenade launcher, underbarrel shotgun) of the gun in hand
+  void* special[4] = {};  // a picture the mission puts on a slot instead, e.g. while a bought squad is on its way
   bool any = false;
   const uint32_t held = at<uint32_t>(ps + 0x330);
   const bool altOn = at<uint32_t>(ps + 0x334) & 0x8000;
   for (int i = 0; i < 4; i++) {
+    char name[64];
+    if (at<int>(ps + 0x504 + i * 4) &&
+        reinterpret_cast<uint64_t(__fastcall*)(int, int, char*, int)>(va(0x140053cf0))(0, at<int>(ps + 0x504 + i * 4), name, sizeof name)) {
+      special[i] = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(name, 7);
+      any |= special[i] != nullptr;
+    }
     if (at<int>(ps + 0x4dc + i * 4) == 2 && (held & 0xff) && weapon_def(int(held)) &&
         reinterpret_cast<uint8_t(__fastcall*)(uint64_t)>(va(0x1400271d0))(held)) {
       weapon[i] = held;
@@ -2551,7 +2658,13 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
     const uint32_t w = weapon[i];
     const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, mode[i]) : 0;
     const float* c = !w ? dim : ammo <= 0 ? none : held == w && (!mode[i] || altOn) ? sel : normal;
-    hud_rect(cx - s / 2 + dx[i] * gap, cy - s / 2 + dy[i] * gap, s, s, c);
+    hud_rect(cx - s / 2 + dx[i] * gap, cy - s / 2 + dy[i] * gap, s, s, special[i] ? normal : c);
+    if (special[i]) {
+      const float p = 29.f * f, off = 13.f * f;
+      const float x = dx[i] < 0 ? cx - off - p : dx[i] > 0 ? cx + off : cx - p / 2, y = dy[i] < 0 ? cy - off - p : dy[i] > 0 ? cy + off : cy - p / 2;
+      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, p, p, 0, 0, 1, 1, normal, special[i]);
+      continue;
+    }
     if (!w) continue;
     void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, mode[i]);
     // The missile control's own picture is not loaded in Survival (it draws as dots), and its count means nothing.
@@ -3091,6 +3204,7 @@ void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
       g_svCmdLogged++;
       logf("p2 server cmd: %.200s", text);
     }
+    p2_fx_command(text, uintptr_t(__builtin_return_address(0)) == va(kBroadcast));
     shop_server_cmd(text);
     if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
       const int w = atoi(text + 3);
@@ -3675,8 +3789,8 @@ void p1_share_button() {
   static DWORD pressedAt = 0;
   XPad p{};
   const bool shop = g_local && game_menu_up() && strstr(raw_top_menu(), "armory") && p1_on_pad() && g_xget;
-  const bool x = shop && g_p2.index != 0 && g_xget(0, &p) == ERROR_SUCCESS && (p.buttons & X_X);
-  if (x && !was) pressedAt = GetTickCount();
+  const bool x = g_local && g_xget && g_p2.index != 0 && g_xget(0, &p) == ERROR_SUCCESS && (p.buttons & X_X);
+  if (shop && x && !was) pressedAt = GetTickCount();  // not when it is still held from opening the shop
   was = x;
   if (!shop) pressedAt = 0;
   if (!pressedAt || GetTickCount() - pressedAt < 60) return;
@@ -3778,6 +3892,7 @@ void shop_frame(bool inGame) {
       at<int>(0x142615b20) = 9;  // a mission's popup (0x14029ce80, without moving the mouse)
       reinterpret_cast<void(__fastcall*)(uintptr_t, const char*)>(va(0x1402ad950))(va(kUi), name);
     }
+    g_p2.heldMask |= g_p2.pad.buttons;  // the button that opened it must be let go first
     logf("p2 menu open: %s", name);
   }
 }
