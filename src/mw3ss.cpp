@@ -443,8 +443,10 @@ float hud_k();
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
-bool g_smear = true;  // "!smear 0|1"
+bool g_smear = false;  // "!smear 1": not usable yet, it turns player 1.s half black
+#ifdef MW3SS_TEST
 bool g_testThermal = false;
+#endif
 float p2_stun(uintptr_t ps, float sway[2], int* fade);
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
