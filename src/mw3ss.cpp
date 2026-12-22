@@ -1408,11 +1408,15 @@ void set_split(int mode) {
 // server's part of the view (delta angles: scripted turns, recoil) is interpolated.
 struct P2Sample {
   int time;  // of the last movement in it, on the game's clock
-  float pos[3], ang[3], delta[3], ads, vel[3], spread;
+  int step, stepTime;  // server frame: angles are turned by the mission at its steady 50 ms
+  float pos[3], ang[3], delta[3], link[3], ads, vel[3], spread;
   int bob;
 };
 P2Sample g_sm[6]{};  // newest first
 int g_smN = 0;
+extern int g_p2Tick;
+float g_smWant = 0.f;    // the time the picture shows
+float g_linkNow[3] = {};  // angles of what player 2 is fixed to (+0x184)
 bool g_smHave = false;
 int g_frame = 0;  // rendered frames
 float g_adsNow = 0.f;
@@ -1441,11 +1445,18 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   s.pos[2] += at<float>(ps + 0x11c);
   memcpy(s.ang, reinterpret_cast<void*>(ps + 0x10c), 12);
   memcpy(s.delta, reinterpret_cast<void*>(ps + 0x60), 12);
+  memcpy(s.link, reinterpret_cast<void*>(ps + 0x184), 12);
   s.ads = at<float>(ps + 0x338);
   memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
   s.bob = at<uint8_t>(ps + 0x18);
   s.spread = at<float>(ps + 0x33c);
   s.time = at<int>(ps);
+  s.step = g_p2Tick;
+  s.stepTime = s.time / 50 * 50;
+  if (g_smN > 0) {
+    const int steady = g_sm[0].stepTime + (s.step - g_sm[0].step) * 50;
+    if (steady - s.stepTime <= 50 && s.stepTime - steady <= 50) s.stepTime = steady;
+  }
   const int cg = at<int>(0x14052a074);
   static float step = 0.f;  // stairs: the eye follows a step over 100 ms (player 1: 0x140056ac0, 0x14006af30)
   static int stepAt = 0;
@@ -1488,16 +1499,23 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   if (behind < room) behind += 0.1f;
   else if (late <= behind) behind -= float(ft) * 0.001f;
   const float want = float(cg) - behind;
+  const float wantTurn = g_smWant = want - 30.f;  // the steady times are up to a frame earlier than the movement's
   int newer = 0;
   while (newer + 1 < g_smN && float(g_sm[newer + 1].time) > want) newer++;
   const P2Sample &b = g_sm[newer], &a = g_sm[newer + 1 < g_smN ? newer + 1 : newer];
   float f = b.time > a.time ? (want - float(a.time)) / float(b.time - a.time) : 1.f;
   f = f < 0.f ? 0.f : f > 1.f ? 1.f : f;
+  int turn = 0;
+  while (turn + 1 < g_smN && float(g_sm[turn + 1].stepTime) > wantTurn) turn++;
+  const P2Sample &tb = g_sm[turn], &ta = g_sm[turn + 1 < g_smN ? turn + 1 : turn];
+  float tf = tb.stepTime > ta.stepTime ? (wantTurn - float(ta.stepTime)) / float(tb.stepTime - ta.stepTime) : 1.f;
+  tf = tf < 0.f ? 0.f : tf > 1.f ? 1.f : tf;
   float delta[3];
   for (int i = 0; i < 3; i++) {
     eye[i] = a.pos[i] + (b.pos[i] - a.pos[i]) * f;
-    angles[i] = a.ang[i] + norm180(b.ang[i] - a.ang[i]) * f;
-    delta[i] = a.delta[i] + norm180(b.delta[i] - a.delta[i]) * f;
+    angles[i] = ta.ang[i] + norm180(tb.ang[i] - ta.ang[i]) * tf;
+    delta[i] = ta.delta[i] + norm180(tb.delta[i] - ta.delta[i]) * tf;
+    g_linkNow[i] = ta.link[i] + norm180(tb.link[i] - ta.link[i]) * tf;
   }
 #ifdef MW3SS_TEST
   if (g_walkLog > 0) {  // "!walklog": how far the eye moves per ms in each frame
@@ -1796,7 +1814,7 @@ bool p2_remote_view(uintptr_t ps, float eye[3], float ang[3]) {
     if (!origin(va(cent), obj, at<uint16_t>(0x1413b8360), org) && !matrix(va(cent), obj, at<uint16_t>(0x1413b835c), axis, org))
       return false;
     if (!(at<uint32_t>(ps + 0xac) & 0x200000) && (!(at<uint32_t>(ps + 0xac) & 0x1800) || (at<uint32_t>(ps + 0x14) & 0x10)))
-      reinterpret_cast<void(__fastcall*)(uintptr_t, float*)>(va(0x14000b890))(va(ps + 0x184), ang);
+      reinterpret_cast<void(__fastcall*)(uintptr_t, float*)>(va(0x14000b890))(reinterpret_cast<uintptr_t>(g_linkNow), ang);
   } else {
     const char* name = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(at<int>(ps + 0x48) + 0x125f);
     const uint32_t tag = name ? reinterpret_cast<uint32_t(__fastcall*)(const char*)>(va(0x140255cc0))(name) : 0;
@@ -2215,6 +2233,33 @@ void pip_follow() {
   float e[3], axis[9], body[9];
   reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(reinterpret_cast<const float*>(va(cent + 0x24)), body);
   memcpy(axis, g_ear2.axis, sizeof axis);
+  if (!g_mount.turns) {
+    // The drone turns the view with it, but the player's angles come 20 times a second and from a moment ago: turn them on
+    // by as much as the drone, which moves every frame, has turned since.
+    static struct { int ent; float time, ang[3]; } was[24];
+    static int n = 0;
+    const float now = float(at<int>(0x14052a074));
+    if (n && (was[0].ent != g_mount.ent || now < was[0].time)) n = 0;
+    if (!n || now > was[0].time) {
+      memmove(was + 1, was, sizeof was - sizeof was[0]);
+      if (n < 24) n++;
+      was[0].ent = g_mount.ent;
+      was[0].time = now;
+      memcpy(was[0].ang, reinterpret_cast<const void*>(va(cent + 0x24)), 12);
+    }
+    int k = 0;
+    while (k + 1 < n && was[k].time > g_smWant) k++;
+    if (k > 0 && was[k].time <= g_smWant) {
+      float then[3], old[9], rel[9];
+      const float f = (g_smWant - was[k].time) / (was[k - 1].time - was[k].time);
+      for (int i = 0; i < 3; i++) then[i] = was[k].ang[i] + norm180(was[k - 1].ang[i] - was[k].ang[i]) * f;
+      reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(then, old);
+      for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) rel[r * 3 + c] = axis[r * 3] * old[c * 3] + axis[r * 3 + 1] * old[c * 3 + 1] + axis[r * 3 + 2] * old[c * 3 + 2];
+      for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) axis[r * 3 + c] = rel[r * 3] * body[c] + rel[r * 3 + 1] * body[3 + c] + rel[r * 3 + 2] * body[6 + c];
+    }
+  }
   for (int c = 0; c < 3; c++) {
     e[c] = at<float>(cent + 0x18 + c * 4);
     for (int r = 0; r < 3; r++) {
@@ -2789,11 +2834,15 @@ void p2_add_weapon() {
 
 // The camera sits inside the missile player 2 steers: its model is left out (of both views; its trail stays).
 using AddDObj_t = void(__fastcall*)(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale);
+// The missile or drone player 2 looks out of.
+bool p2_inside(uint32_t ent) {
+  if (!g_local || !g_split || !at<uintptr_t>(0x141140c30)) return false;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  ent &= 0xffff;
+  return ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == ent) || ((at<uint32_t>(ps + 0x14) & 4) && at<uint32_t>(ps + 0x19c) == ent);
+}
 void __fastcall hook_missile_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140040b40
-  if (g_local && g_split && at<uintptr_t>(0x141140c30)) {
-    const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-    if ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == (ent & 0xffff)) return;
-  }
+  if (p2_inside(ent)) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
 
@@ -2808,7 +2857,7 @@ int p2_camera_turret() {
   return def && (at<int>(def + 0x580) == 2 || (at<uint32_t>(ps + 0x10) & 8)) ? int(ent) : -1;  // 8: thermal camera
 }
 void __fastcall hook_turret_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140041836
-  if (int(ent & 0xffff) == p2_camera_turret()) return;
+  if (int(ent & 0xffff) == p2_camera_turret() || p2_inside(ent)) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
 
@@ -3936,8 +3985,47 @@ void __fastcall hook_pip_thermal_colors(int index, uintptr_t scene) {  // 0x1401
 }
 
 void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
+#ifdef MW3SS_TEST
+int g_camLog = 0;  // "!camlog PLAYER": turn (1/100 degree) and way of a camera per ms, frame by frame
+int g_camLogOf = 2;
+void cam_log() {
+  static float dir[9], pos[3];
+  static int time = 0, n = 0;
+  static char line[1900];
+  if (g_camLog <= 0) return;
+  const float* e = g_camLogOf == 2 ? g_ear2.pos : reinterpret_cast<float*>(va(0x140534e60));
+  const float* f = g_camLogOf == 2 ? g_ear2.axis : reinterpret_cast<float*>(va(0x140534e6c));
+  const int now = at<int>(0x14052a074), ms = now - time;
+  if (g_camLog == 60) n = 0;
+  else if (ms > 0) {
+    float a = 0, b = 0;
+    for (int i = 3; i < 9; i++) a += (f[i] - dir[i]) * (f[i] - dir[i]) * 0.5f;
+    for (int i = 0; i < 3; i++) b += (e[i] - pos[i]) * (e[i] - pos[i]);
+    n += snprintf(line + n, sizeof line - n, "%.1f/%.2f ", sqrtf(a) * 5730.f / float(ms), sqrtf(b) / float(ms));
+  }
+  memcpy(dir, f, 36);
+  memcpy(pos, e, 12);
+  time = now;
+  if (!--g_camLog) logf("camera p%d: %s", g_camLogOf, line);
+}
+#endif
 void draw_p2_hud() {
 #ifdef MW3SS_TEST
+  cam_log();
+  if (g_local && at<uintptr_t>(0x141140c30) && g_camLog > 0) {
+    static int seen[2];
+    for (int p = 0; p < 2; p++) {
+      const uintptr_t s = at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8;
+      if (!(at<uint32_t>(s + 0x14) & 4) || at<int>(s) == seen[p]) continue;
+      seen[p] = at<int>(s);
+      const int ent = at<int>(s + 0x19c);
+      const uintptr_t c = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
+      auto F = [&](uintptr_t a) { return at<float>(a); };
+      logf("raw p%d t %d cg %d ang %.2f %.2f %.2f delta %.2f %.2f link %.2f %.2f %.2f drone %.2f %.2f %.2f clamp %.1f %.1f", p + 1, at<int>(s), at<int>(0x14052a074), F(s + 0x10c),
+           F(s + 0x110), F(s + 0x114), F(s + 0x60), F(s + 0x64), F(s + 0x184), F(s + 0x188), F(s + 0x18c), F(c + 0x24), F(c + 0x28), F(c + 0x2c), F(s + 0x12c), F(s + 0x130));
+      if (p == 0) logf("client p1 ang %.2f %.2f %.2f link %.2f %.2f %.2f view %.2f %.2f %.2f", F(0x14052a190), F(0x14052a194), F(0x14052a198), F(0x14052a208), F(0x14052a20c), F(0x14052a210), F(0x140539d60), F(0x140539d64), F(0x140539d68));
+    }
+  }
   if (g_local && at<uintptr_t>(0x141140c30)) {  // in flight: where the cameras are against their missile, once everything has moved
     static DWORD said = 0;
     for (int p = 0; p < 2 && GetTickCount() - said > 250; p++) {
@@ -5611,6 +5699,9 @@ void mod_command(char* line) {
     g_p1Key = atoi(arg);
   } else if (!strcmp(line, "!p1sel") && arg) {  // player 1 takes out a weapon they have
     reinterpret_cast<void(__fastcall*)(int, uint32_t, int)>(va(0x140072c60))(0, uint32_t(strtoul(arg, nullptr, 16)), 0);
+  } else if (!strcmp(line, "!camlog") && arg) {
+    g_camLogOf = atoi(arg);
+    g_camLog = 60;
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
@@ -5787,6 +5878,8 @@ DWORD WINAPI init(void*) {
   logf("thermal colors: %s", patch_call(0x1401d8038, 0x1401d8910, reinterpret_cast<void*>(hook_pip_thermal_colors)) ? "ok" : "FAILED");
   logf("menu cursor: %s", patch_call(0x14029d60a, 0x14028c2b0, reinterpret_cast<void*>(hook_menu_cursor)) ? "ok" : "FAILED");
   logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
+  for (const uintptr_t site : {0x140041915, 0x1400419d9, 0x140041b0b})  // vehicles and moving things of the mission
+    if (!patch_call(site, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model))) logf("drone model: FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
   static const uint8_t raw[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}, wide[] = {0x48, 0x89, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08};
