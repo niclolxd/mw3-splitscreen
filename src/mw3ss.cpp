@@ -608,6 +608,7 @@ struct AimTarget {
   float yaw, pitch;    // from the view direction, degrees
   float sizeYaw, sizePitch;  // half the target's size as seen, degrees
   float dist;
+  float at[3];               // the point aimed at, in the world
 };
 
 bool p2_best_target(AimTarget& best) {
@@ -642,6 +643,7 @@ bool p2_best_target(AimTarget& best) {
     a.sizeYaw = atan2f(16.f, flat) * 57.29578f;
     a.sizePitch = atan2f(tall * 0.45f, flat) * 57.29578f;
     a.dist = dist;
+    memcpy(a.at, chest, sizeof a.at);
     const float score = fabsf(a.yaw) / (a.sizeYaw + 2.f) + 0.5f * fabsf(a.pitch) / (a.sizePitch + 2.f);
     if (score < bestScore) {
       bestScore = score;
@@ -2720,6 +2722,24 @@ void draw_partner_tags(uintptr_t ps2, float top) {
   }
 }
 
+#ifdef MW3SS_TEST
+// Test builds only: a dot where player 2's aim assist aims, and how strong it is there (green: on the target).
+void draw_aim_dot(float top) {
+  AimTarget t;
+  if (!g_aimAssist || g_p2Remote || !g_ear2Valid || !p2_best_target(t)) return;
+  float d[3], v[3] = {};
+  for (int i = 0; i < 3; i++) d[i] = t.at[i] - g_ear2.pos[i];
+  for (int r = 0; r < 3; r++)
+    for (int i = 0; i < 3; i++) v[r] += d[i] * g_ear2.axis[r * 3 + i];
+  if (v[0] < 10) return;
+  const float w = float(vid_w()), h = float(vid_h() / 2);
+  const float x = (1 - v[1] / v[0] / g_p2TanX) * 0.5f * w, y = (1 - v[2] / v[0] / g_p2TanY) * 0.5f * h;
+  if (x < 0 || x > w || y < 0 || y > h) return;
+  const float on[4] = {0.2f, 1, 0.2f, 1}, off[4] = {1, 0.2f, 1, 1};
+  hud_rect(x - 3, top + y - 3, 6, 6, fabsf(t.yaw) < t.sizeYaw && fabsf(t.pitch) < t.sizePitch ? on : off);
+}
+#endif
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -2730,6 +2750,9 @@ void draw_p2_hud() {
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
   if (!g_menu.open) draw_partner_tags(ps, y0);
+#ifdef MW3SS_TEST
+  draw_aim_dot(y0);
+#endif
   if (g_survivalMap && !g_menu.open) {
     if (!game_menu_up())
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
