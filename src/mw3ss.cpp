@@ -2676,7 +2676,7 @@ int p2_camera_turret() {
   if (!(at<uint32_t>(ps + 0xac) & 0x1800) || !at<int>(ps + 0x17c) || ent >= 0x7ff) return -1;
   const uint8_t w = at<uint8_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8);
   const uintptr_t def = w ? at<uintptr_t>(0x1404e8e60 + uintptr_t(w) * 8) : 0;
-  return def && at<int>(def + 0x580) == 2 ? int(ent) : -1;
+  return def && (at<int>(def + 0x580) == 2 || (at<uint32_t>(ps + 0x10) & 8)) ? int(ent) : -1;  // 8: thermal camera
 }
 void __fastcall hook_turret_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140041836
   if (int(ent & 0xffff) == p2_camera_turret()) return;
@@ -3725,6 +3725,19 @@ void p2_thermal_smear() {
 void hook_pip_2d_begin() {  // inside 0x1401d81e0: the start of the extra camera's own 2D steps
   reinterpret_cast<Void_t>(va(0x1401d2930))();
   if (g_split && g_local) p2_thermal_smear();
+}
+
+// The colours of people in a thermal picture (r_thermalColorOffset, Scale, DetailScale): the game sets them for its main
+// view (0x1401d7480) but not for the extra camera, where people came out black.
+void __fastcall hook_pip_thermal_colors(int index, uintptr_t scene) {  // 0x1401d8038
+  if (g_split) {
+    float* c = reinterpret_cast<float*>(scene + 0x740);
+    c[0] = at<float>(at<uintptr_t>(0x1418850d0) + 0x10);
+    c[1] = at<float>(at<uintptr_t>(0x1418850c8) + 0x10);
+    c[2] = at<float>(at<uintptr_t>(0x1418850d8) + 0x10);
+    c[3] = 0.f;
+  }
+  reinterpret_cast<void(__fastcall*)(int, uintptr_t)>(va(0x1401d8910))(index, scene);
 }
 
 void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
@@ -5434,6 +5447,7 @@ DWORD WINAPI init(void*) {
   logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
+  logf("thermal colors: %s", patch_call(0x1401d8038, 0x1401d8910, reinterpret_cast<void*>(hook_pip_thermal_colors)) ? "ok" : "FAILED");
   logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
