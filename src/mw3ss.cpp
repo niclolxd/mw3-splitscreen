@@ -803,8 +803,24 @@ void pad_poll() {
     lookYaw *= speed;
     lookPitch *= speed;
   }
+  const uintptr_t lookPs = at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0;
+  const bool drone = lookPs && (at<uint32_t>(lookPs + 0x14) & 4);
+  if (drone) {
+    lookYaw *= 0.35f;
+    lookPitch *= 0.35f;
+  }
   g_p2.yaw += lookYaw;
   g_p2.pitch += lookPitch;
+  if (drone) {  // the drone only lets the player look a little around where it points: middle +0x12c, limits +0x134
+    float* mine[2] = {&g_p2.pitch, &g_p2.yaw};
+    for (int i = 0; i < 2; i++) {
+      const float limit = at<float>(lookPs + 0x134 + i * 4);
+      if (!(limit > 0.f && limit < 180.f)) continue;
+      const float off = norm180(*mine[i] + at<float>(lookPs + 0x60 + i * 4) - at<float>(lookPs + 0x12c + i * 4));
+      if (off > limit) *mine[i] -= off - limit;
+      if (off < -limit) *mine[i] -= off + limit;
+    }
+  }
 
   // Stance on B: tap = crouch/stand, hold 300 ms = prone (or stand from prone). A stands up when not standing.
   if (pressed & X_B) {
