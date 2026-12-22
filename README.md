@@ -10,7 +10,7 @@ via Proton).
 - player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
   picture-in-picture camera)
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
-- player 2 HUD: the game's reactive crosshair, weapon and ammo, grenades, D-pad equipment, damage flash, "down" notice;
+- player 2 HUD: the game's own minimap, crosshair and script messages; both players: weapon and ammo, grenades, equipment,
   a health bar for both players
 - Survival: player 2 has their own cash, wave, challenges and wave summary, can ready up (BACK / Create) and use the
   armories (the shop opens in their half while player 1 plays on)

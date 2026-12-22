@@ -1776,11 +1776,15 @@ void p2_read_camera_bone(const float gunPos[3], const float gunAxis[9]) {
 // plays it for player 1 only, on player 1's gun (0x14006e040).
 int g_p2Shots = 0;  // shots since the gun was last drawn (counted in hook_flash_sound)
 bool g_logFlash = false;
+int g_flashKind = 1;  // "!flash KIND [MASK]": 0 off, 1 first-person effect, 2 world effect
+int g_flashMask = 4;  // cameras that see it, one bit each: the extra camera (player 2) is number 2 (0x14050bde4)
 void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
   if (!g_p2Shots) return;
   g_p2Shots = 0;
+  if (!g_flashKind) return;
   const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
-  void* fx = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x14002ab60))(w, alt);
+  // the weapon's first-person flash, or the one other characters show
+  void* fx = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(g_flashKind == 1 ? 0x14002ab60 : 0x14002bdb0))(w, alt);
   const uint32_t tag = reinterpret_cast<uint16_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140026f00))(w, alt);
   float axis[9], org[3];
   using TagMatrix_t = int(__fastcall*)(void* pose, void* obj, uint32_t tag, float* axis, float* origin);
@@ -1788,7 +1792,7 @@ void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
   if (g_logFlash) logf("p2 flash: effect %s, muzzle %s", fx ? "yes" : "none", found ? "found" : "missing");
   if (!found) return;
   using PlayFx_t = void(__fastcall*)(int clientMask, void* fx, int time, const float* origin, const float* axis);
-  reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(1, fx, at<int>(0x14062ca40), org, axis);
+  reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(g_flashMask, fx, at<int>(0x14062ca40), org, axis);
 }
 
 void p2_add_weapon() {
@@ -1935,6 +1939,32 @@ void show_revive_icon(int* list, int partner, uintptr_t partnerPs) {
     if (list[0] == 13 && list[4] == partner) list[12] |= int(0xff000000);  // alpha
 }
 
+// Pieces of player 1's HUD replaced in split screen by draw_ammo_corner.
+struct HiddenMenus {
+  uint32_t* flags[8];
+  int n = 0;
+  HiddenMenus() {
+    static const char* const kReplaced[] = {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"};
+    const uintptr_t dc = 0x14062d000;
+    const int count = at<int>(dc + 0x1438);
+    for (int i = 0; i < count && i < 640 && n < 8; i++) {
+      const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
+      const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
+      if (!name) continue;
+      for (const char* r : kReplaced) {
+        uint32_t* f = reinterpret_cast<uint32_t*>(menu + 0x58);
+        if (strcmp(name, r) || !(*f & 4)) continue;
+        *f &= ~4u;  // not visible, for this frame
+        flags[n++] = f;
+        break;
+      }
+    }
+  }
+  ~HiddenMenus() {
+    for (int i = 0; i < n; i++) *flags[i] |= 4;
+  }
+};
+
 void hook_draw_2d(int lc, float* org, float* axis) {
   auto orig = reinterpret_cast<CgDraw2D_t>(va(0x140039f40));
   if (!g_split) {
@@ -1951,7 +1981,10 @@ void hook_draw_2d(int lc, float* org, float* axis) {
     memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), top, 0x70);
   }
-  orig(lc, org, axis);
+  {
+    HiddenMenus hide;
+    orig(lc, org, axis);
+  }
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
@@ -2108,7 +2141,7 @@ void draw_p2_crosshair(uintptr_t ps) {
 }
 
 // Grenades: the game's icon and count for the lethal (RB) and tactical (LB) kind, bottom right above the weapon name.
-void draw_p2_grenades(uintptr_t ps, float right, float bottom) {
+void draw_grenades(uintptr_t ps, float right, float bottom) {
   using ByClass_t = uint32_t(__fastcall*)(uintptr_t ps, int cls);
   using Count_t = int(__fastcall*)(uintptr_t ps, int cls);
   const float size = 30.f, step = 58.f;
@@ -2133,7 +2166,7 @@ void draw_p2_grenades(uintptr_t ps, float right, float bottom) {
 }
 
 // Equipment on the D-pad (claymores, C4, air support, ...): icon, count and direction, left of the grenades.
-void draw_p2_slots(uintptr_t ps, float right, float bottom) {
+void draw_slots(uintptr_t ps, float right, float bottom) {
   static const char* const names[4] = {"UP", "DOWN", "LEFT", "RIGHT"};
   float x = right;
   for (int i = 3; i >= 0; i--) {
@@ -2161,6 +2194,7 @@ void draw_p2_slots(uintptr_t ps, float right, float bottom) {
 
 // Prompts in player 2's half name player 2's buttons, not player 1's keys. Called where the game turns "[{+binding}]"
 // into a key name.
+extern float g_halfTop;
 bool g_p2Text = false;  // player 2's script HUD is being drawn
 using KeyName_t = int(__fastcall*)(int lc, const char* binding, char* out, int size);
 int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
@@ -2183,6 +2217,41 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
     }
   if (!strcmp(out, "F5")) snprintf(out, size_t(size), "%s", ps ? "CREATE" : "BACK");  // Survival: ready up
   return r;
+}
+
+// Player 2's minimap, cash, challenges and so on: pieces of the game's own HUD, which are menus painted by name
+// (0x1402abb70) from the HUD's menu list 0x14062d000. Called while player 2's state, area and camera are in place.
+void paint_p2_hud_menus() {
+  static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
+                                      "unlock_hint", "armory_unlock_hint"};
+  const uintptr_t dc = 0x14062d000;
+  const int count = at<int>(dc + 0x1438);
+  if (count < 1 || count > 640) return;
+  // the parts of the client state that tell the map who and where "we" are
+  float* angles = reinterpret_cast<float*>(va(0x140539d60));
+  float savedAngles[3];
+  memcpy(savedAngles, angles, 12);
+  memcpy(angles, g_rawAng, 12);
+  const int savedClient = at<int>(0x140514584), savedFade = at<int>(0x14053b084);
+  at<int>(0x140514584) = 1;
+  at<int>(0x14053b084) = at<int>(0x14052a074);  // the map does not fade out
+  static uint8_t savedData[0x1ffc];             // player data: see ShopData
+  uint8_t* data = reinterpret_cast<uint8_t*>(va(0x141f09989));
+  memcpy(savedData, data, sizeof savedData);
+  memcpy(data, reinterpret_cast<void*>(va(0x14252d06c + 16000)), sizeof savedData);
+  g_halfTop = float(vid_h() / 2);
+  for (int i = 0; i < count; i++) {
+    const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
+    const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
+    if (!name) continue;
+    for (const char* want : names)
+      if (!strcmp(name, want)) reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
+  }
+  g_halfTop = 0.f;
+  memcpy(data, savedData, sizeof savedData);
+  at<int>(0x14053b084) = savedFade;
+  at<int>(0x140514584) = savedClient;
+  memcpy(angles, savedAngles, 12);
 }
 
 // Player 2's script HUD: money, armour, perks, wave and revive messages, objective markers, ... The server keeps a list
@@ -2237,6 +2306,7 @@ void draw_p2_script_hud(uintptr_t ps) {
 
   g_p2Text = true;
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
+  paint_p2_hud_menus();
   g_p2Text = false;
 
   memcpy(view, savedView, sizeof savedView);
@@ -2244,114 +2314,6 @@ void draw_p2_script_hud(uintptr_t ps) {
   memcpy(cgPs, savedPs, kPsSize);
 }
 
-// Survival: cash, wave and the two running challenges. Player 1 sees them through menus that read the "player data" of
-// this PC's player; player 2's values are in the server's copy for client 1 (0x14252d06c + 16000), by field name.
-int pdata_offset(const char* name) {
-  const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(const char*, unsigned)>(va(0x1402c0770))("sp/playerdata.def", 0x1ffc);
-  if (!def) return -1;
-  struct { uintptr_t def, type; int offset, error; } ref{};
-  reinterpret_cast<void(__fastcall*)(uintptr_t, void*)>(va(0x1402c0e60))(def, &ref);
-  reinterpret_cast<void(__fastcall*)(void*, const char*)>(va(0x1402c0f30))(&ref, name);
-  return ref.error ? -1 : ref.offset;
-}
-
-// "Combat performance" after each wave. The three tables (own, teammate, credits earned) are arrays of 16 numbers:
-// 0 time in ms, 1 headshots, 2 kills, 3 accuracy, 4 damage taken, 13 wave. Player 1's menu shows them when the script
-// announces new results and hides them by itself; here new numbers start a 12 second display.
-void draw_p2_performance(const uint8_t* d) {
-  static int session = -1, own, mate, credit, bonusAt;
-  static uint8_t last[64];
-  static DWORD until = 0;
-  if (session != g_session) {
-    session = g_session;
-    own = pdata_offset("surHUD_performance");
-    mate = pdata_offset("surHUD_performance_p2");
-    credit = pdata_offset("surHUD_performance_credit");
-    bonusAt = own >= 4 ? own - 4 : -1;  // the wave bonus is the field just before the first table
-    until = 0;
-    if (own >= 0) memcpy(last, d + own, sizeof last);
-  }
-  if (own < 0 || mate < 0 || credit < 0 || bonusAt < 0) return;
-  auto num = [&](int o, int i) { int v; memcpy(&v, d + o + i * 4, 4); return v; };
-  if (memcmp(last, d + own, sizeof last)) {
-    memcpy(last, d + own, sizeof last);
-    if (num(own, 13) > 0) until = GetTickCount() + 12000;
-  }
-  if (!until || int(until - GetTickCount()) <= 0) return;
-  const float top = float(vid_h() / 2) + 44, x = 24, s = 0.26f, line = 15;
-  const float back[4] = {0, 0, 0, 0.6f}, bar[4] = {0.5f, 0.5f, 0.5f, 0.45f}, white[4] = {1, 1, 1, 1};
-  const float gold[4] = {0.95f, 0.85f, 0.45f, 1}, green[4] = {0.6f, 0.95f, 0.6f, 1};
-  hud_rect(x, top, 250, 16, bar);
-  hud_rect(x, top + 16, 250, line * 7 + 4, back);
-  hud_text("COMBAT PERFORMANCE", x + 4, top + 13, s, white);
-  float y = top + 16 + line - 2;
-  hud_text("YOU", x + 104, y, s, gold);
-  hud_text("TEAMMATE", x + 184, y, s, gold);
-  static const struct { const char* name; int i; } rows[] = {{"TIME", 0}, {"WAVE", 13}, {"KILLS", 2}, {"HEADSHOTS", 1}, {"ACCURACY", 3}, {"DAMAGE TAKEN", 4}};
-  for (const auto& r : rows) {
-    y += line;
-    char v[3][24];
-    for (int k = 0; k < 2; k++) {
-      const int n = num(k ? mate : own, r.i);
-      if (r.i == 0 && n >= 60000) snprintf(v[k], sizeof v[k], "%d:%04.1f", n / 60000, (n % 60000) / 1000.f);
-      else if (r.i == 0) snprintf(v[k], sizeof v[k], "%.1f", n / 1000.f);
-      else snprintf(v[k], sizeof v[k], r.i == 3 ? "%d%%" : "%d", n);
-    }
-    snprintf(v[2], sizeof v[2], "+$%d", num(credit, r.i));
-    hud_text(r.name, x + 98 - hud_width(r.name, s), y, s, white);
-    hud_text(v[0], x + 104, y, s, gold);
-    if (num(credit, r.i) > 0) hud_text(v[2], x + 142, y, s, green);
-    hud_text(v[1], x + 184, y, s, gold);
-  }
-  char b[40];
-  snprintf(b, sizeof b, "WAVE BONUS: $%d", num(bonusAt, 0));
-  hud_rect(x, top + 20 + line * 7, 250, 16, bar);
-  hud_text(b, x + 4, top + 33 + line * 7, s, green);
-}
-
-void draw_p2_survival(float bottom) {
-  if (!g_survival) return;
-  static int session = -1, credits, wave, label, progress, reward;
-  if (session != g_session) {
-    session = g_session;
-    credits = pdata_offset("surHUD_credits");
-    wave = pdata_offset("surHUD_wave");
-    label = pdata_offset("surHUD_challenge_label");
-    progress = pdata_offset("surHUD_challenge_progress");
-    reward = pdata_offset("surHUD_challenge_reward");
-    logf("survival data: credits %d wave %d challenge %d %d %d", credits, wave, label, progress, reward);
-  }
-  if (credits < 0 || wave < 0 || label < 0 || progress < 0 || reward < 0) return;
-  const uint8_t* d = reinterpret_cast<const uint8_t*>(va(0x14252d06c)) + 16000;
-  auto num = [&](int o) { int v; memcpy(&v, d + o, 4); return v; };
-  if (num(wave) <= 0) return;
-  draw_p2_performance(d);
-  const float white[4] = {1, 1, 1, 0.9f}, back[4] = {0, 0, 0, 0.5f};
-  const float x = 24;
-  char s[64];
-  snprintf(s, sizeof s, "$ %d", num(credits));
-  hud_text(s, x, bottom - 16, 0.42f, white);
-  float y = bottom - 44;
-  for (int i = 1; i >= 0; i--) {
-    char key[34];
-    memcpy(key, d + label + i * 33, 33);  // text of up to 32 characters: a localized string's name
-    key[33] = 0;
-    if (!key[0]) continue;
-    const char* text = reinterpret_cast<const char*(__fastcall*)(const char*)>(va(0x14029f120))(key);
-    float f;
-    memcpy(&f, d + progress + i * 4, 4);
-    if (!(f >= 0)) f = 0;
-    if (f > 1) f = 1;
-    hud_text(text ? text : key, x, y, 0.27f, white);
-    hud_rect(x, y + 3, 90, 4, back);
-    hud_rect(x, y + 3, 90 * f + 1, 4, white);
-    snprintf(s, sizeof s, "$ %d", num(reward + i * 4));
-    hud_text(s, x + 98, y + 9, 0.27f, white);
-    y -= 28;
-  }
-  snprintf(s, sizeof s, "WAVE %d", num(wave));
-  hud_text(s, x, float(vid_h() / 2) + 30, 0.32f, white);
-}
 
 // Health bar in the bottom left corner of a player's half.
 void draw_health_bar(uintptr_t ps, float bottom) {
@@ -2366,14 +2328,49 @@ void draw_health_bar(uintptr_t ps, float bottom) {
   hud_rect(x, y, w * frac, h, fill);
 }
 
+// Bottom right corner of a player's half: grenades and equipment, weapon name, ammo. Same for both players; player 1's
+// own (hidden in split screen, see kReplaced) is laid out for a full screen.
+void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
+  draw_grenades(ps, right, bottom - 74);
+  draw_slots(ps, right - 146, bottom - 74);
+  const int w = at<int>(ps + 0x330);
+  if (!(w & 0xff) || !weapon_def(w)) return;
+  const float white[4] = {1, 1, 1, 0.85f};
+  const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
+  const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
+  const unsigned ammoKey = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f5a0))(unsigned(w), alt));
+  int clip = 0, reserve = 0;  // {clip key, left hand, right hand} at +0x3cc, {ammo key, count} at +0x354
+  for (int i = 0; i < 15; i++) {
+    if (at<int>(ps + 0x3cc + i * 0xc) == int(key)) clip = at<int>(ps + 0x3cc + i * 0xc + 4);
+    if (at<int>(ps + 0x354 + i * 8) == int(ammoKey)) reserve = at<int>(ps + 0x354 + i * 8 + 4);
+  }
+  char label[256] = "", ammo[32];
+  reinterpret_cast<char*(__fastcall*)(uint32_t, char, char*, int)>(va(0x140071790))(uint32_t(w), alt, label, sizeof label);
+  if (!label[0]) weapon_label(w, label, 48);
+  snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
+  hud_text(ammo, right - hud_width(ammo, 0.5f), bottom - 22, 0.5f, white);
+  hud_text(label, right - hud_width(label, 0.35f), bottom - 50, 0.35f, white);
+}
+
+// During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
+// frames while the server still has the old HUD lists: drawing player 2's then reads null names.
+bool client_strings_ready() {
+  if (at<int>(0x1406e2558) != 6 || !at<uint16_t>(0x1406dff62 + 0x91 * 2)) return false;
+  const int* e = reinterpret_cast<const int*>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x548);
+  for (int i = 0; i < 256 && e[0]; i++, e += 0xa8 / 4)
+    if (e[0x13] > 0 && e[0x13] < 0x80 && !at<uint16_t>(0x1406dff62 + uintptr_t(0x11df + e[0x13]) * 2)) return false;
+  return true;
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-  if (!at<uintptr_t>(0x141140c30)) return;
+  if (!at<uintptr_t>(0x141140c30) || !client_strings_ready()) return;
   const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
   const float white[4] = {1, 1, 1, 0.85f};
 
   draw_health_bar(0x14052a084, y0);  // player 1
+  if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
   if (!g_menu.open) draw_p2_script_hud(ps);
 
   // Damage flash: red over the half when health drops, fading over ~0.6 s.
@@ -2414,30 +2411,8 @@ void draw_p2_hud() {
   }
 
   draw_health_bar(ps, H);
-  draw_p2_survival(H);
 
-  draw_p2_grenades(ps, W - 24, H - 74);
-  draw_p2_slots(ps, W - 170, H - 74);
-
-  // Weapon and ammo, bottom right.
-  const int w = at<int>(ps + 0x330);
-  if (w & 0xff) {
-    const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
-    const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
-    int clip = 0;
-    for (int i = 0; i < 15; i++)
-      if (at<int>(ps + 0x3cc + i * 0xc) == int(key)) clip = at<int>(ps + 0x3cc + i * 0xc + 4);
-    const unsigned ammoKey = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f5a0))(unsigned(w), alt));
-    int reserve = 0;  // ammo not in the clip: {ammo key, count} pairs at ps+0x354
-    for (int i = 0; i < 15; i++)
-      if (at<int>(ps + 0x354 + i * 8) == int(ammoKey)) reserve = at<int>(ps + 0x354 + i * 8 + 4);
-    char label[48], ammo[32];
-    weapon_label(w, label, sizeof label);
-    snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
-    hud_text(ammo, W - 24, H - 22, 0.5f, white, true);
-    hud_text(label, W - 24, H - 50, 0.35f, white, true);
-  }
-
+  draw_ammo_corner(ps, W - 24, H);
   // Divider between the halves.
   const float line[4] = {0, 0, 0, 1};
   hud_rect(0, y0 - 1, W, 2, line);
@@ -3036,6 +3011,8 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!shop")) {  // test: open a menu for player 2
     snprintf(g_shopWant, sizeof g_shopWant, "%s", arg ? arg : "survival_armory_weapon");
     g_shopPopup = true;
+  } else if (!strcmp(line, "!flash")) {
+    if (arg) sscanf(arg, "%d %d", &g_flashKind, &g_flashMask);
   } else if (!strcmp(line, "!sway")) {
     g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {
