@@ -439,6 +439,14 @@ bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) 
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 void p2_script_key(int command);
+DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
+bool ready_shown(int player) { return g_readyShown[player] && GetTickCount() - g_readyShown[player] < 250; }
+bool g_p1Ready = false;      // player 1 readied up with B: told to the mission in the server frame
+// Player 1 plays on a controller: IW-Pad sets this hold time for controllers, and 0 for the keyboard.
+bool p1_on_pad() {
+  const uintptr_t dvar = at<uintptr_t>(0x14114a9d0);
+  return dvar && *reinterpret_cast<int*>(dvar + 0x10) > 0;
+}
 void draw_p2_shop();
 bool shop_on_top();
 void shop_input(const XPad& p, WORD pressed);
@@ -755,6 +763,12 @@ void pad_poll() {
   if (g_pauseOurs) {  // player 1 paused: do not turn or act until the game runs again
     g_p2.latched = 0;
     g_inqN = 0;
+    return;
+  }
+
+  if ((pressed & X_B) && ready_shown(1)) {  // ready for the next wave, without crouching
+    p2_script_key(80);
+    g_p2.heldMask |= X_B;
     return;
   }
 
@@ -2517,7 +2531,14 @@ bool g_p2Text = false;  // player 2's script HUD is being drawn
 using KeyName_t = int(__fastcall*)(int lc, const char* binding, char* out, int size);
 int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   const int r = reinterpret_cast<KeyName_t>(va(0x1402adb00))(lc, binding, out, size);
-  if (!g_p2Text || GetCurrentThreadId() != g_mainThread || !binding) return r;
+  if (GetCurrentThreadId() != g_mainThread || !binding) return r;
+  if (g_local && !strcmp(out, "F5")) {  // Survival's "ready up": B / Circle
+    g_readyShown[g_p2Text] = GetTickCount();
+    if (g_p2Text) snprintf(out, size_t(size), "%s", g_p2.index < 0 && !g_p2.fake ? "CIRCLE" : "B");
+    else if (p1_on_pad()) snprintf(out, size_t(size), "B");
+    return r;
+  }
+  if (!g_p2Text) return r;
   const bool ps = g_p2.index < 0 && !g_p2.fake;
   static const struct { const char *start, *ps, *xbox; } names[] = {
       {"+activate", "SQUARE", "X"},      {"+usereload", "SQUARE", "X"},     {"+reload", "SQUARE", "X"},
@@ -2533,7 +2554,6 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
       snprintf(out, size_t(size), "%s", ps ? n.ps : n.xbox);
       return r;
     }
-  if (!strcmp(out, "F5")) snprintf(out, size_t(size), "%s", ps ? "CREATE" : "BACK");  // Survival: ready up
   return r;
 }
 
@@ -3062,6 +3082,20 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
     if (GetTickCount() - closedAt < 500) now = stance;
     else stance = -1;
   }
+  // B readies up while the prompt shows, without crouching
+  static bool stanceWas = false, readying = false;
+  static int readyStance = 0, lastStance = 0;
+  const bool stanceKey = at<uint8_t>(0x1406e26f8) != 0;
+  if (stanceKey && !stanceWas && !menu && stance < 0 && g_local && ready_shown(0) && p1_on_pad()) {
+    readying = true;
+    readyStance = lastStance;
+    g_p1Ready = true;
+    logf("p1 ready up");
+  }
+  if (readying) now = readyStance;
+  if (!stanceKey) readying = false;
+  stanceWas = stanceKey;
+  lastStance = now;
   UserCmd* c = reinterpret_cast<CreateCmd_t>(va(0x14007e1e0))(out, lc);
   if (held && c) {
     const uint32_t raw = uint32_t(c->buttons);
@@ -3432,6 +3466,10 @@ void p2_script_key(int command) {
 }
 
 void shop_send_replies() {  // from the server frame
+  if (g_p1Ready) {
+    g_p1Ready = false;
+    reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, "n 80");
+  }
   for (int i = 0; i < g_shopReplies; i++)
     reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(1, g_shopReply[i]);
   g_shopReplies = 0;
