@@ -442,6 +442,8 @@ extern bool g_shopOpen;
 extern int g_shopText;
 float hud_k();
 const char* button_mark(const char* name, bool ps);
+bool g_reloadHint = false;  // the "Reload" hint is being drawn
+extern bool g_p2Text;
 struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
@@ -2504,7 +2506,11 @@ char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
     for (const char* r : {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"})
       if (name && !strcmp(name, r)) return 0;
   }
-  return g_origMenuPaint(dc, menu);
+  const char* menuName = *reinterpret_cast<const char* const*>(menu + 8);
+  g_reloadHint = g_local && dc == va(0x14062d000) && menuName && !strcmp(menuName, "reload");
+  const char r = g_origMenuPaint(dc, menu);
+  g_reloadHint = false;
+  return r;
 }
 
 
@@ -2930,7 +2936,21 @@ void capital_place(void* font, float* middle, float* height) {
 }
 float button_room(char id, void* font) { return button_height(font) * (button_aspect(id) + 0.12f); }
 
+// "Reload" becomes "Press X to reload" with the player's button, as on consoles.
+const char* reload_hint(const char* s) {
+  if (!g_reloadHint || !s || GetCurrentThreadId() != g_mainThread || (!g_p2Text && !p1_on_pad())) return s;
+  using Localize_t = const char* (*)(const char*);
+  const char* word = reinterpret_cast<Localize_t>(va(0x14029f120))("PLATFORM_RELOAD");
+  if (!word || _stricmp(s, word)) return s;
+  static char out[128];
+  const char* key = button_mark("X", g_p2Text && g_p2.index < 0 && !g_p2.fake);
+  if (!_stricmp(word, "Reload")) snprintf(out, sizeof out, "Press %s to reload", key);
+  else snprintf(out, sizeof out, "%s %s", key, word);
+  return out;
+}
+
 int __fastcall hook_text_width(const char* s, int max, void* font, int style) {  // 0x1401b80f0
+  s = reload_hint(s);
   if (!s || !strchr(s, '\x01')) return g_origWidth(s, max, font, style);
   char part[512];
   float w = 0;
@@ -2947,6 +2967,7 @@ int __fastcall hook_text_width(const char* s, int max, void* font, int style) { 
 }
 void* __fastcall hook_text(const char* s, int max, void* font, float x, float y, float sx, float sy, float rot, const float* rgba,
                            int style, int cursor, char cursorChar) {  // 0x1401d1790
+  s = reload_hint(s);
   if (!s || !strchr(s, '\x01') || GetCurrentThreadId() != g_mainThread)
     return g_origText(s, max, font, x, y, sx, sy, rot, rgba, style, cursor, cursorChar);
   void* cmd = nullptr;
