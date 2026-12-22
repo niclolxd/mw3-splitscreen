@@ -32,7 +32,6 @@ PLAYER 2 CONTROLS
   L3          sprint            R3           melee
 
 KNOWN LIMITS
-- Player 2 sees no gun model in their view (crosshair, health, weapon name and ammo only).
 - START opens a pause menu for either player and pauses the game for both. Player 2's look settings are kept in
   mw3ss.cfg.
 - A level that uses its own picture-in-picture camera has it turned off while split screen is on.
