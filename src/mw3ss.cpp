@@ -2756,7 +2756,7 @@ void draw_p2_crosshair(uintptr_t ps) {
 void draw_grenades(uintptr_t ps, float right, float bottom) {
   using ByClass_t = uint32_t(__fastcall*)(uintptr_t ps, int cls);
   using Count_t = int(__fastcall*)(uintptr_t ps, int cls);
-  const float k = hud_k(), size = 30.f * k, step = 58.f * k;
+  const float k = hud_k(), size = 26.f * k, step = 54.f * k;
   float x = right - size - 18 * k;  // the last digit ends at the margin
   for (const uintptr_t slot : {0x328, 0x32c}) {
     const int cls = at<int>(ps + slot);
@@ -4419,7 +4419,7 @@ void menu_frame() {
 
 void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "player 2" line on top when not in a game
   reinterpret_cast<Void_t>(va(0x1401d2930))();
-  if (at<int>(0x1406e2558) == 6 || !g_xget) return;
+  if (at<int>(0x1406e2558) > 1 || !g_xget) return;  // in a mission or loading one
   const char* msg = nullptr;
   char line[160];
   const char* start = button_mark("START", g_p2.index < 0 && !g_p2.fake);
