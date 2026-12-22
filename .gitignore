@@ -1,0 +1,7 @@
+# Game files and analysis output never go in the repo (copyrighted)
+work/
+*.exe
+*.ff
+*.iwd
+*.xex
+*.iso
