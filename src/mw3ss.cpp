@@ -440,7 +440,7 @@ bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) 
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
-constexpr float kMapScale = 1.15f;  // the minimaps, in split screen
+constexpr float kMapScale = 1.35f;  // the minimaps, in split screen
 int g_hudPart = 0;                  // being painted: 1 the minimap, 2 the texts under it
 float hud_k();
 const char* button_mark(const char* name, bool ps);
