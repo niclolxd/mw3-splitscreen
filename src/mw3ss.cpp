@@ -440,6 +440,7 @@ bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
 float hud_k();
+float p2_stun(uintptr_t ps, float sway[2], int* fade);
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
 bool ready_shown(int player) { return g_readyShown[player] && GetTickCount() - g_readyShown[player] < 250; }
@@ -782,6 +783,11 @@ void pad_poll() {
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
   p2_aim_assist(p, lookYaw, lookPitch, step);
   if (g_p2Remote) lookYaw = lookPitch = 0;  // the stick steers the missile instead
+  if (at<uintptr_t>(0x141140c30)) {
+    const float speed = p2_stun(at<uintptr_t>(0x141140c30) + 0xb0d8, nullptr, nullptr);
+    lookYaw *= speed;
+    lookPitch *= speed;
+  }
   g_p2.yaw += lookYaw;
   g_p2.pitch += lookPitch;
 
@@ -1449,6 +1455,33 @@ void p2_flinch(uintptr_t ps, const float ang[3]) {
 
 // Walking bob of the camera, and the sway of overlay scopes: what CG_OffsetFirstPersonView 0x14006a640 does for
 // player 1, with the game's own functions.
+// Stunned (flashbang, close explosion): the view sways and turning is slower, as for player 1 (0x14005fb70). Returns the
+// look speed, 1 = normal. The effect's settings: +0x14 fade time, +0x18 speed, +0x1c size, +0x250 slows turning,
+// +0x254 fade time, +0x258 look speed.
+float p2_stun(uintptr_t ps, float sway[2], int* fade) {
+  if (sway) sway[0] = sway[1] = 0.f;
+  const int start = at<int>(ps + 0x51c), length = at<int>(ps + 0x520);
+  const int gone = at<int>(0x14052a074) - start, left = length - gone;
+  if (!start || length < 1 || gone < 0 || left < 1) return 1.f;
+  const uintptr_t def = reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518));
+  if (!def) return 1.f;
+  if (fade && at<int>(def + 0x14) > 0) *fade = at<int>(def + 0x14);
+  if (sway) {
+    const float f = left < at<int>(def + 0x14) ? float(left) / float(at<int>(def + 0x14)) : 1.f;
+    const float size = (3.f - 2.f * f) * f * f * at<float>(def + 0x1c), t = float(gone) * at<float>(def + 0x18);
+    const float whole = floorf(t), k = t - whole;
+    const float* p = reinterpret_cast<const float*>(va(0x1403f10d0)) + ((length * 0x3d + int(whole)) & 0x7f) * 2;
+    for (int i = 0; i < 2; i++) {  // a smooth curve through four points of the game's table
+      const float a = p[i], b = p[2 + i], c = p[4 + i], d = p[6 + i], e = d - c + b - a;
+      sway[i] = (((a - b - e + e * k) * k + c - a) * k + b) * size;
+    }
+  }
+  if (!at<uint8_t>(def + 0x250)) return 1.f;
+  const int slow = at<int>(def + 0x254);
+  const float f = left < slow ? float(left) / float(slow) : 1.f;
+  return 1.f + (at<float>(def + 0x258) - 1.f) * f;
+}
+
 void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   memcpy(g_rawAng, ang, sizeof g_rawAng);
   memset(g_viewBob, 0, sizeof g_viewBob);
@@ -1475,6 +1508,10 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   p2_kick_frame(cps);
   float shake[3];
   p2_shake(eye, shake);
+  float stun[2];
+  p2_stun(ps, stun, nullptr);
+  shake[0] += stun[0];
+  shake[1] += stun[1];
   for (int i = 0; i < 3; i++) {
     g_viewBob[i] += g_kick[3 + i];
     ang[i] += g_viewBob[i] + shake[i];  // shots follow the recoil but not the shake
@@ -2014,6 +2051,7 @@ void p2_weapon_motion(uintptr_t ps, uint32_t w, const float eye[3], const float 
   m.time = at<int>(0x14052a074);
   m.speed = reinterpret_cast<float(__fastcall*)(uintptr_t, int)>(va(0x1400106d0))(cps, m.time);
   m.shockFade = 3000;
+  p2_stun(ps, nullptr, &m.shockFade);
   m.damageTime = g_hitTime;
   m.damage[0] = g_hitPitch;
   m.damage[1] = g_hitRoll;
@@ -2289,8 +2327,8 @@ using DrawText_t = void (*)(const char* text, int maxChars, void* font, float x,
 using ClipKey_t = unsigned long long (*)(unsigned weapon, char alt);
 using FindAsset_t = void* (*)(int type, const char* name, int allowDefault);
 
-// Sizes of this mod's own HUD are for a 1080 lines high picture; this makes them fit any other.
-float hud_k() { return float(vid_h()) / 1080.f; }
+// Sizes of this mod's own HUD are for a 720 lines high picture; this makes them fit any other.
+float hud_k() { return float(vid_h()) / 720.f; }
 
 void hud_rect(float x, float y, float w, float h, const float* rgba) {
   reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
