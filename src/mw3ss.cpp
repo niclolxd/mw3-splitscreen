@@ -98,6 +98,8 @@ bool patch_call(uintptr_t site, uintptr_t expected, void* hook) {
   return true;
 }
 
+DWORD g_mainThread = 0;  // the game thread that draws frames
+
 // ---- function detours ----
 // Copies the first `n` bytes of the function (whole instructions, no RIP-relative ones: checked per hook against
 // `expect`) to a trampoline that jumps back, and puts a 5-byte jmp to `hook` at the function start.
@@ -791,6 +793,78 @@ bool p2_eye(float eye[3], float angles[3]) {
 // add a second one (reports/08-m3-second-view-crash.md). SCR_DrawScreenField runs it after player 1's view when
 // 0x14054ce60 is set.
 
+// ---- Two pairs of ears ----
+// The engine has one listener (0x1425be4b8: origin, then axis at +0xc), always player 1. While a sound is being
+// placed, the listener is switched to player 2's ears if player 2 is closer to it, then put back. The engine's own
+// "which listener for this position" step (0x140009eb0, always 0 in this build) is the hook point for playing sounds.
+struct Ear {
+  float pos[3], axis[9];
+};
+Ear g_ear2{};
+bool g_ear2Valid = false;  // set every frame with player 2's camera
+int g_earDepth = 0;
+Ear g_ear1{};              // player 1's listener while a swap is possible
+
+struct EarScope {
+  Ear saved;
+  bool active;
+  EarScope() : active(g_local && g_split && g_ear2Valid && GetCurrentThreadId() == g_mainThread) {
+    if (!active) return;
+    memcpy(&saved, reinterpret_cast<void*>(va(0x1425be4b8)), sizeof saved);
+    if (g_earDepth++ == 0) g_ear1 = saved;
+  }
+  ~EarScope() {
+    if (!active) return;
+    memcpy(reinterpret_cast<void*>(va(0x1425be4b8)), &saved, sizeof saved);
+    g_earDepth--;
+  }
+};
+void ear_select(const float* p) {
+  if (!g_earDepth || !p || GetCurrentThreadId() != g_mainThread) return;
+  if (reinterpret_cast<uintptr_t>(p) == va(0x1425be4b8)) return;  // played at the listener itself
+  float d1 = 0, d2 = 0;
+  for (int i = 0; i < 3; i++) {
+    d1 += (p[i] - g_ear1.pos[i]) * (p[i] - g_ear1.pos[i]);
+    d2 += (p[i] - g_ear2.pos[i]) * (p[i] - g_ear2.pos[i]);
+  }
+  memcpy(reinterpret_cast<void*>(va(0x1425be4b8)), d2 < d1 ? &g_ear2 : &g_ear1, sizeof(Ear));
+}
+typedef uint32_t(__fastcall* SndPlay_t)(void*, void*, float, float, float, uint32_t, float*, void*, uint32_t, char, float, uint32_t, int);
+SndPlay_t g_origSndPlay = nullptr;
+uint32_t __fastcall hook_snd_play(void* a, void* b, float c, float d, float e, uint32_t ent, float* org, void* h, uint32_t i, char j,
+                                  float k, uint32_t l, int m) {  // 0x140274100: start a sound (distance cut-off)
+  EarScope s;
+  ear_select(org);
+  return g_origSndPlay(a, b, c, d, e, ent, org, h, i, j, k, l, m);
+}
+typedef void(__fastcall* SndPlace_t)(int);
+SndPlace_t g_origSndPlace = nullptr;
+void __fastcall hook_snd_place(int ch) {  // 0x14030e740: per-update 3D placement of a playing sound
+  EarScope s;
+  g_origSndPlace(ch);
+}
+uintptr_t __fastcall hook_snd_listener(const float* p) {  // 0x14030e8e8: which listener? (index stays 0)
+  ear_select(p);
+  return 0;
+}
+typedef uintptr_t(__fastcall* SndAtten_t)(const float*, void*, float, float);
+SndAtten_t g_origSndAtten = nullptr;
+uintptr_t __fastcall hook_snd_atten(const float* p, void* curve, float mn, float mx) {  // 0x140270870: volume by distance
+  EarScope s;
+  ear_select(p);
+  return g_origSndAtten(p, curve, mn, mx);
+}
+bool install_ears() {
+  static const uint8_t play[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08};
+  static const uint8_t place[] = {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18};
+  static const uint8_t atten[] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x40};
+  g_origSndPlay = reinterpret_cast<SndPlay_t>(detour(0x140274100, play, sizeof play, reinterpret_cast<void*>(hook_snd_play)));
+  g_origSndPlace = reinterpret_cast<SndPlace_t>(detour(0x14030e740, place, sizeof place, reinterpret_cast<void*>(hook_snd_place)));
+  g_origSndAtten = reinterpret_cast<SndAtten_t>(detour(0x140270870, atten, sizeof atten, reinterpret_cast<void*>(hook_snd_atten)));
+  const bool ok = patch_call(0x14030e8e8, 0x140009eb0, reinterpret_cast<void*>(hook_snd_listener));
+  return ok && g_origSndPlay && g_origSndPlace && g_origSndAtten;
+}
+
 void pip_setup() {
   float eye[3], ang[3], axis[9];
   if (!p2_eye(eye, ang)) {
@@ -798,6 +872,9 @@ void pip_setup() {
     return;
   }
   reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, axis);
+  memcpy(g_ear2.pos, eye, sizeof eye);
+  memcpy(g_ear2.axis, axis, sizeof axis);
+  g_ear2Valid = at<uintptr_t>(0x141140c30) && at<int>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 4) < 6;
   at<uint8_t>(0x14054ce60) = 1;  // extra camera on
   at<uint8_t>(0x14054ce61) = 1;  // own refdef (0x140547f48), not player 1's
   at<uint8_t>(0x14054ce62) = 0;  // no blend
@@ -1095,6 +1172,14 @@ void hook_scr_2d_begin() {  // 0x1400837fb: SCR_DrawScreenField's 2D setup after
 // The main camera converts its viewport between the two (0x1401d83a0); the extra camera (0x1401d81e0) uses display
 // pixels for both, so at a lower render size its picture is too wide and its centre is right of the crosshair.
 typedef void(__fastcall* DrawScene_t)(uintptr_t a1, uintptr_t parms, uintptr_t a3, uintptr_t a4);
+int g_viewLog = 0;  // "!viewlog": log the next frame of both cameras
+void log_view(const char* who, uintptr_t parms, uintptr_t v) {
+  const float* f = reinterpret_cast<const float*>(v);
+  const int* r = reinterpret_cast<const int*>(parms + 0x148);
+  logf("%s org %.3f %.3f %.3f fwd %.4f %.4f %.4f tan %.5f %.5f proj %.5f %.5f %.5f %.5f", who, f[64], f[65], f[66], f[67], f[68], f[69], f[80], f[81],
+       f[16], f[21], f[24], f[25]);
+  logf("%s render %d %d %d %d display %d %d %d %d scissor %d %d %d %d", who, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
+}
 void __fastcall hook_pip_scene(uintptr_t a1, uintptr_t parms, uintptr_t a3, uintptr_t a4) {  // 0x1401d831e
   const uint32_t rw = at<uint32_t>(0x141888670), rh = at<uint32_t>(0x141888674);
   const uint32_t dw = at<uint32_t>(0x141888678), dh = at<uint32_t>(0x14188867c);
@@ -1105,7 +1190,13 @@ void __fastcall hook_pip_scene(uintptr_t a1, uintptr_t parms, uintptr_t a3, uint
     memcpy(reinterpret_cast<void*>(parms + 0x148), r, sizeof r);  // render rect
     memcpy(reinterpret_cast<void*>(parms + 0x168), r, sizeof r);  // scissor
   }
+  if (g_viewLog & 2) { g_viewLog &= ~2; log_view("P2", parms, a3); }
   reinterpret_cast<DrawScene_t>(va(0x1401d7f70))(a1, parms, a3, a4);
+}
+typedef void(__fastcall* DrawMain_t)(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5);
+void __fastcall hook_main_scene(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5) {  // 0x1401d86a3: log only
+  if (g_viewLog & 1) { g_viewLog &= ~1; log_view("P1", parms, a4); }
+  reinterpret_cast<DrawMain_t>(va(0x1401d7480))(a1, view, parms, a4, a5);
 }
 
 bool install_m3() {
@@ -1114,9 +1205,45 @@ bool install_m3() {
   ok = patch_call(0x1401d772f, 0x140039f40, reinterpret_cast<void*>(hook_draw_2d)) && ok;
   ok = patch_call(0x14005437e, 0x140054a00, reinterpret_cast<void*>(hook_pip_viewport)) && ok;
   ok = patch_call(0x1400546a6, 0x1402bbf30, reinterpret_cast<void*>(hook_pip_fov)) && ok;
+  ok = patch_call(0x1401d86a3, 0x1401d7480, reinterpret_cast<void*>(hook_main_scene)) && ok;
   ok = patch_call(0x1401d831e, 0x1401d7f70, reinterpret_cast<void*>(hook_pip_scene)) && ok;
   ok = patch_call(0x140054835, 0x140054de0, reinterpret_cast<void*>(hook_pip_bodies)) && ok;
   ok = patch_call(0x1400837fb, 0x1401d2930, reinterpret_cast<void*>(hook_scr_2d_begin)) && ok;
+  return ok;
+}
+
+// ---- Player 2's gunshots ----
+// The client treats player 2 as another character and picks the quieter NPC fire sound (WeaponDef+0xb8). For player 2
+// use the player's own fire sounds instead (report 10 section 4). Only the sound choice changes, not its position.
+uint8_t* g_flashCent = nullptr;
+int g_flashHand = 0;
+bool is_p2_cent(const uint8_t* c) {
+  return c && g_local && at<int>(0x142530ac8) == 4 && *reinterpret_cast<const uint16_t*>(c + 0x160) == 1 && c[0xdc] == 1;
+}
+typedef void(__fastcall* FlashSound_t)(int, uint8_t*, int, uint16_t, void*, uint32_t, uint8_t, uint8_t, int);
+void __fastcall hook_flash_sound(int lc, uint8_t* cent, int ev, uint16_t tag, void* dobj, uint32_t w, uint8_t alt, uint8_t pl, int hand) {
+  g_flashCent = cent;
+  g_flashHand = hand;
+  reinterpret_cast<FlashSound_t>(va(0x140071130))(lc, cent, ev, tag, dobj, w, alt, pl, hand);
+  g_flashCent = nullptr;
+}
+typedef void*(__fastcall* FireAlias_t)(uint32_t, uint8_t);
+void* __fastcall hook_fire_alias(uint32_t w, uint8_t alt) {
+  if (is_p2_cent(g_flashCent)) {
+    void* a = g_flashHand == 1 ? reinterpret_cast<FireAlias_t>(va(0x140023f10))(w, alt) : nullptr;
+    if (!a) a = reinterpret_cast<FireAlias_t>(va(0x140023e90))(w, alt);
+    if (a) return a;
+  }
+  return reinterpret_cast<FireAlias_t>(va(0x140023d70))(w, alt);
+}
+typedef void*(__fastcall* LastAlias_t)(uint8_t, uint32_t, uint8_t);
+void* __fastcall hook_last_alias(uint8_t pl, uint32_t w, uint8_t alt) {
+  return reinterpret_cast<LastAlias_t>(va(0x140023df0))(pl || is_p2_cent(g_flashCent), w, alt);
+}
+bool install_sound() {
+  bool ok = patch_call(0x140070edc, 0x140071130, reinterpret_cast<void*>(hook_flash_sound));
+  ok = patch_call(0x140071166, 0x140023d70, reinterpret_cast<void*>(hook_fire_alias)) && ok;
+  ok = patch_call(0x1400711d6, 0x140023df0, reinterpret_cast<void*>(hook_last_alias)) && ok;
   return ok;
 }
 
@@ -1287,6 +1414,8 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!gunpos")) {
     if (arg) sscanf(arg, "%f %f %f %f %f %f", &g_gunF, &g_gunR, &g_gunU, &g_gunAdsF, &g_gunAdsU, &g_gunAdsR);
     logf("gun pos %.1f %.1f %.1f ads %.1f %.1f", g_gunF, g_gunR, g_gunU, g_gunAdsF, g_gunAdsU);
+  } else if (!strcmp(line, "!viewlog")) {
+    g_viewLog = 3;
   } else if (!strcmp(line, "!camtest")) {
     g_camTest = arg && *arg == '1';
   } else if (!strcmp(line, "!svcmdlog")) {
@@ -1333,7 +1462,7 @@ void run_mailbox() {
   if (game[0]) reinterpret_cast<Cbuf_AddText_t>(va(kCbufAddText))(0, game);
 }
 
-DWORD g_mainThread = 0;
+
 
 // ---- hooks ----
 void hook_draw_screen_field() {
@@ -1401,6 +1530,8 @@ DWORD WINAPI init(void*) {
   logf("player 2 hooks: %s", install_m1() ? "ok" : "FAILED");
   logf("split-screen hooks: %s", install_m3() ? "ok" : "FAILED");
   logf("menu hooks: %s", install_m5() ? "ok" : "FAILED");
+  logf("sound hooks: %s", install_sound() ? "ok" : "FAILED");
+  logf("listener hooks: %s", install_ears() ? "ok" : "FAILED");
   logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
