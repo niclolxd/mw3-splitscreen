@@ -600,6 +600,7 @@ bool p2_trigger(BYTE rt) {
 // while the player moves, and a short pull onto it when starting to aim down sights.
 bool g_aimAssist = true;  // player 2's pause menu; kept in mw3ss.cfg
 extern float g_rawAng[3];
+extern bool g_p2Remote;
 bool p2_eye_now(float out[3]);
 
 struct AimTarget {
@@ -754,6 +755,7 @@ void pad_poll() {
   float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
   p2_aim_assist(p, lookYaw, lookPitch, step);
+  if (g_p2Remote) lookYaw = lookPitch = 0;  // the stick steers the missile instead
   g_p2.yaw += lookYaw;
   g_p2.pitch += lookPitch;
 
@@ -925,6 +927,12 @@ void p2_build_cmd(UserCmd& c, const P2Input& in, bool pick) {
   c.angles[1] = int(in.yaw * (65536.f / 360.f)) & 0xffff;
   c.gunPitch = view + g_p2.gunOff[0];
   c.gunYaw = norm180(in.yaw + delta[1] + g_p2.gunOff[1]);
+  if (at<uint32_t>(ps + 0x14) & 4) {  // steering a missile or looking through the drone (0x14007de20)
+    c.buttons = (c.buttons & ~0x1000) | 0x100000;
+    auto s8 = [](float v) { return uint8_t(int8_t(v > 1 ? 127.f : v < -1 ? -127.f : v * 127.f)); };
+    c.rest[0x3e - 0x2c] = s8((g_p2Invert ? 1.f : -1.f) * stick(g_p2.pad.ry, 0.2f));
+    c.rest[0x3f - 0x2c] = s8(-stick(g_p2.pad.rx, 0.2f));
+  }
   if (g_p2.connected) {
     c.forward = in.forward;
     c.right = in.right;
@@ -1191,6 +1199,7 @@ int g_bobNow = 0;  // walking bob cycle, 0..255
 float g_spreadNow = 0.f;  // aim spread scale, 0..255
 float g_p2TanY = 0.5f;    // tangent of half player 2's vertical view
 extern float g_p2TanX;
+extern bool g_p2Remote;
 
 double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   static LARGE_INTEGER f{};
@@ -1235,7 +1244,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   for (int i = 0; i < 3; i++) g_velNow[i] = a.vel[i] + (b.vel[i] - a.vel[i]) * f;
   g_spreadNow = a.spread + (b.spread - a.spread) * f;
   g_bobNow = (a.bob + int(float((b.bob - a.bob) & 255) * f)) & 255;
-  if (!g_p2.angInit || at<int>(ps + 4) >= 6) return;
+  if (!g_p2.angInit || at<int>(ps + 4) >= 6 || (at<uint32_t>(ps + 0x14) & 4)) return;
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
   const float dy = norm180(g_p2.yaw + b.delta[1] - b.ang[1]), dp = norm180(g_p2.pitch + b.delta[0] - b.ang[0]);
   if (dy <= -45.f || dy >= 45.f || dp <= -45.f || dp >= 45.f) return;
@@ -1443,6 +1452,40 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   for (int i = 0; i < 3; i++) eye[i] -= ax[3 + i] * side;  // to the right
 }
 
+// Player 2 looking through something else: the drone and the missile of the Survival air support, mounted cameras. Two
+// ways, as in CG_CalcViewValues (0x14006b300...): playerState +0x14 bit 4: the eye is a tag of entity +0x19c and the
+// angles are the player's; +0x10 bit 2: eye and angles are the tag named by config string 0x125f + (+0x48) of entity
+// +0x44.
+bool g_p2Remote = false;
+bool p2_remote_view(uintptr_t ps, float eye[3], float ang[3]) {
+  using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
+  using TagMatrix_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* axis, float* origin);
+  const bool eyeOnly = at<uint32_t>(ps + 0x14) & 4, linked = at<uint32_t>(ps + 0x10) & 2;
+  if (!eyeOnly && !linked) return false;
+  const int ent = at<int>(ps + (eyeOnly ? 0x19c : 0x44));
+  if (ent < 0 || ent >= 0x7fe) return false;
+  const uintptr_t cent = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
+  if (!(at<uint8_t>(cent + 0x18c) & 1)) return false;
+  const uintptr_t obj = reinterpret_cast<uintptr_t(__fastcall*)(int, int)>(va(0x140246870))(at<uint16_t>(cent + 0x160), 0);
+  if (!obj) return false;
+  auto origin = reinterpret_cast<TagOrigin_t>(va(0x1400403f0));
+  auto matrix = reinterpret_cast<TagMatrix_t>(va(0x140040200));
+  float axis[9], org[3];
+  if (eyeOnly) {
+    if (!origin(va(cent), obj, at<uint16_t>(0x1413b8360), org) && !matrix(va(cent), obj, at<uint16_t>(0x1413b835c), axis, org))
+      return false;
+    if (!(at<uint32_t>(ps + 0xac) & 0x200000) && (!(at<uint32_t>(ps + 0xac) & 0x1800) || (at<uint32_t>(ps + 0x14) & 0x10)))
+      reinterpret_cast<void(__fastcall*)(uintptr_t, float*)>(va(0x14000b890))(va(ps + 0x184), ang);
+  } else {
+    const char* name = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(at<int>(ps + 0x48) + 0x125f);
+    const uint32_t tag = name ? reinterpret_cast<uint32_t(__fastcall*)(const char*)>(va(0x140255cc0))(name) : 0;
+    if (!(tag && matrix(va(cent), obj, tag, axis, org)) && !matrix(va(cent), obj, at<uint16_t>(0x1413b835c), axis, org)) return false;
+    reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(axis, ang);
+  }
+  memcpy(eye, org, 12);
+  return true;
+}
+
 bool p2_eye(float eye[3], float angles[3]) {
   if (g_camTest) {
     const float* org = reinterpret_cast<const float*>(va(0x140534e48 + 0x18));
@@ -1457,7 +1500,11 @@ bool p2_eye(float eye[3], float angles[3]) {
     if (frame != g_frame) {
       frame = g_frame;
       p2_smooth(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
-      p2_view_bob(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+      const bool was = g_p2Remote;
+      g_p2Remote = p2_remote_view(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+      if (g_p2Remote != was) logf("p2 remote view %s", g_p2Remote ? "on" : "off");
+      if (!g_p2Remote) p2_view_bob(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+      else memcpy(g_rawAng, a, 12);
     }
     memcpy(eye, e, sizeof e);
     memcpy(angles, a, sizeof a);
@@ -1674,6 +1721,13 @@ float g_aspect = 16.f / 9.f;  // player 1's full-screen aspect, captured in hook
 float p2_ads() { return g_local && at<uintptr_t>(0x141140c30) ? g_adsNow : 0.f; }  // smoothed with the eye
 float p2_fov() {
   float fov = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov
+  if (g_p2Remote) {  // the missile camera uses the zoom of the control unit in hand
+    const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    const uint32_t rw = at<uint32_t>(rps + 0x330);
+    const float z = (rw & 0xff) && (at<uint32_t>(rps + 0x14) & 4)
+                        ? reinterpret_cast<float(__fastcall*)(uint64_t, uint8_t)>(va(0x140022630))(rw, 0) : 0.f;
+    return (z > 1.f ? z : fov) * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce88) + 0x10);
+  }
   if (g_local && at<int>(0x142530ac8) == 4 && at<uintptr_t>(0x141140c30)) {
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
@@ -1984,6 +2038,10 @@ void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
 }
 
 void p2_add_weapon() {
+  if (g_p2Remote) {
+    g_camMove = false;
+    return;
+  }
   g_p2.gunOff[0] = g_p2.gunOff[1] = 0.f;
   g_camMove = false;
   if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
@@ -2067,7 +2125,7 @@ void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, 
     return;
   }
   const uint8_t b = at<uint8_t>(0x14054ed34);
-  at<uint8_t>(0x14054ed34) = b & ~1;
+  if (!g_p2Remote) at<uint8_t>(0x14054ed34) = b & ~1;  // seen from outside through a drone or missile
   orig(lc, flag);
   at<uint8_t>(0x14054ed34) = b;
   if (g_showGun) p2_add_weapon();
@@ -2690,7 +2748,7 @@ void draw_p2_hud() {
   }
 
   const float cx = W / 2;
-  if (!g_menu.open) draw_p2_crosshair(ps);
+  if (!g_menu.open && !g_p2Remote) draw_p2_crosshair(ps);
 
   char prompt[320];
   if (!g_menu.open && p2_prompt(ps, prompt, sizeof prompt)) {
