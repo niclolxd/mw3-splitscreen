@@ -440,6 +440,9 @@ bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
 float hud_k();
+struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messages
+extern P2Hint g_p2Hint;
+float g_stepUp = 0.f;
 float p2_stun(uintptr_t ps, float sway[2], int* fade);
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
@@ -1077,6 +1080,75 @@ void rush_waves() {  // from the server frame
 #endif
 
 // Pulls local input each server frame; afterwards feed player 2 (client 1) one usercmd.
+// Out of ammo: the next gun with some (0x140071cf0 and 0x140074570 do it for player 1).
+void p2_out_of_ammo(uintptr_t ps) {
+  const int cur = at<int>(ps + 0x330);
+  const uintptr_t d = cur & 0xff ? weapon_def(cur) : 0;
+  if (!d || at<int>(ps + 4) >= 6 || at<uint8_t>(d + 0x991)) return;
+  auto ammo = [&](int w, uint8_t alt) { return reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, uint32_t(w), alt); };
+  const bool alt = at<uint32_t>(ps + 0x334) & 0x8000;
+  if (ammo(cur, alt)) return;
+  int to = 0;
+  if (alt) {
+    to = cur;
+  } else {
+    const int type = at<int>(d + 0x60), want = type == 4 ? 4 : 0;
+    int at0 = 0;
+    for (int k = 0; k < 15; k++) {
+      const int w = at<int>(ps + 0x234 + k * 4);
+      if (w == cur) at0 = k;
+      if (type != 0 && type != 4 && (g_p2.back & 0xff) && w == g_p2.back) to = w;  // equipment used up: back to the gun
+    }
+    for (int n = 1; !to && n < 15; n++) {
+      const int w = at<int>(ps + 0x234 + ((at0 + n) % 15) * 4);
+      const uintptr_t wd = w & 0xff ? weapon_def(w) : 0;
+      if (wd && w != cur && at<int>(wd + 0x60) == want && ammo(w, 0)) to = w;
+    }
+  }
+  if (!to) return;
+  g_p2.sel = to;
+  g_p2.alt = false;
+  g_p2.weapNext = false;
+  g_p2.lastSwitch = GetTickCount();
+  logf("p2 out of ammo: %x -> %x", cur, to);
+}
+
+// Events of the player's own movement and weapon code, which the game leaves out for everybody but the player: read
+// from the two rings in player 2's state. Called after every command; g_inq entries from "next" on are still to come.
+P2Hint g_p2Hint;
+void p2_events(int next) {
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  static const struct { int seq, events, params; } rings[] = {{0xb0, 0xb4, 0xc4}, {0xdc, 0xe4, 0xf4}};
+  static int seen[2] = {};
+  for (int r = 0; r < 2; r++) {
+    const int seq = at<int>(ps + rings[r].seq);
+    if (seq < seen[r] || seq > seen[r] + 64) seen[r] = seq;  // new level
+    if (seq > seen[r] + 4) seen[r] = seq - 4;
+    for (; seen[r] < seq; seen[r]++) {
+      const int e = at<int>(ps + rings[r].events + (seen[r] & 3) * 4), param = at<int>(ps + rings[r].params + (seen[r] & 3) * 4);
+      if (e >= 0xc && e <= 0xe) {  // the game changed the stance: sprinting stands up, a low ceiling keeps crouched
+        g_p2.stance = e - 0xc;
+        const uint32_t bits = g_p2.stance == 1 ? 0x200 : g_p2.stance == 2 ? 0x100 : 0;
+        for (int i = next; i < g_inqN; i++) g_inq[i].buttons = (g_inq[i].buttons & ~0x300u) | bits;
+        g_inLast.buttons = (g_inLast.buttons & ~0x300u) | bits;
+      }
+      if (e >= 0xd && e <= 0xf && param >= 1 && param <= 3 && !(at<uint32_t>(ps + 0xc) & 4))
+        g_p2Hint = {2 + param, at<int>(ps + 0x330), at<int>(0x14052a074)};  // no room to stand, to crouch, to lie down
+      if (e == 0x12) p2_out_of_ammo(ps);
+      if (e == 0x63 || e == 0x64)
+        g_p2Hint = {2, reinterpret_cast<int(__fastcall*)(uintptr_t, int)>(va(0x140025490))(ps, at<int>(ps + (e == 0x63 ? 0x328 : 0x32c))),
+                    at<int>(0x14052a074)};
+      if (e >= 0x65 && e <= 0x67) g_p2Hint = {e == 0x65 ? 6 : e == 0x66 ? 8 : 7, 0, at<int>(0x14052a074)};
+    }
+  }
+}
+
+// Steps and kerbs: how far the movement code lifted player 2 at once, for the camera to follow smoothly (p2_step).
+void __fastcall hook_server_pmove(uintptr_t pm) {  // 0x14011facf
+  reinterpret_cast<void(__fastcall*)(uintptr_t)>(va(0x140016620))(pm);
+  if (g_local && at<uintptr_t>(0x141140c30) && at<uintptr_t>(pm) == at<uintptr_t>(0x141140c30) + 0xb0d8) g_stepUp += at<float>(pm + 0x134);
+}
+
 void hook_pull_input() {
   g_origPullInput();
   if (!g_local) return;
@@ -1101,6 +1173,7 @@ void hook_pull_input() {
     c.serverTime = last + int((long long)(now - last) * (i + 1) / n);
     p2_build_cmd(c, g_inq[g_inqN - n + i], i == 0);
     reinterpret_cast<ClientUsercmd_t>(va(0x140263750))(1, &c);
+    p2_events(g_inqN - n + i + 1);
     if (g_logCmds) {
       const uintptr_t p = at<uintptr_t>(0x141140c30) + 0xb0d8;
       logf("cmd %d t %d btn %x state %d time %d cmdtime %d", i, c.serverTime, c.buttons, at<int>(p + 0x20c), at<int>(p + 0x200), at<int>(p));
@@ -1269,8 +1342,22 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   float before = 0;
   for (int i = 0; i < 3; i++) before += (g_smCur.pos[i] - g_smPrev.pos[i]) * (g_smCur.pos[i] - g_smPrev.pos[i]);
   const bool teleport = d2 > 1000.f * 1000.f && d2 > 9.f * before;
-  if (!g_smHave || tick < g_smTick || tick > g_smTick + 4 || teleport) g_smPrev = s;
-  else if (tick != g_smTick) g_smPrev = g_smCur;
+  static float step = 0.f;  // stairs: the eye follows a step over 100 ms (player 1: 0x140056ac0, 0x14006af30)
+  static int stepAt = 0;
+  if (!g_smHave || tick < g_smTick || tick > g_smTick + 4 || teleport) {
+    g_smPrev = s;
+    step = g_stepUp = 0.f;
+  } else if (tick != g_smTick) {
+    g_smPrev = g_smCur;
+    if (g_stepUp >= 1.f || g_stepUp <= -1.f) {
+      const float left = cg - stepAt < 100 && cg >= stepAt ? step * (1.f - float(cg - stepAt) / 100.f) : 0.f;
+      step = left + g_stepUp;
+      step = step > 16.f ? 16.f : step < -16.f ? -16.f : step;
+      stepAt = cg;
+      g_smPrev.pos[2] += g_stepUp;
+    }
+    g_stepUp = 0.f;
+  }
   g_smCur = s;
   g_smHave = true;
   g_smTick = tick;
@@ -1282,6 +1369,8 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
     angles[i] = a.ang[i] + norm180(b.ang[i] - a.ang[i]) * f;
     delta[i] = a.delta[i] + norm180(b.delta[i] - a.delta[i]) * f;
   }
+  const int pmType = at<int>(ps + 4);
+  if (cg >= stepAt && cg - stepAt < 100 && (pmType == 0 || pmType == 2 || pmType == 3)) eye[2] -= (1.f - float(cg - stepAt) / 100.f) * step;
   g_adsNow = a.ads + (b.ads - a.ads) * f;
   for (int i = 0; i < 3; i++) g_velNow[i] = a.vel[i] + (b.vel[i] - a.vel[i]) * f;
   g_spreadNow = a.spread + (b.spread - a.spread) * f;
@@ -2882,7 +2971,11 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
     const float a = hud_width(ammo, 0.5f * k), l = hud_width(label, 0.35f * k);
-    hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, white);
+    // red when the clip is nearly empty, by the gun's own limit (0x14004f730)
+    const int full = reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140024c40))(ps, uint32_t(w), uint8_t(alt));
+    const bool low = at<int>(weapon_def(w) + 0x60) == 0 && full > 0 && float(clip) <= float(full) * at<float>(weapon_def(w) + 0x6bc);
+    const float red[4] = {1, 0.3f, 0.25f, 0.95f};
+    hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, low ? red : white);
     hud_text(label, right - l, bottom - 50 * k, 0.35f * k, white);
   }
   draw_equipment(ps, right - 172 * k, bottom - 62 * k);
@@ -4233,6 +4326,7 @@ DWORD WINAPI init(void*) {
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
+  logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
   settings_load();
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
