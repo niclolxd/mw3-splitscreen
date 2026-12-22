@@ -2107,6 +2107,7 @@ void pip_setup() {
   thermal |= g_testThermal;
 #endif
   at<uint8_t>(0x14054dd18) = thermal;
+  at<uintptr_t>(0x14054ced0) = at<uintptr_t>(0x140547f30);  // how bodies look in it: chosen by the map
 }
 
 // Patched calls inside CG_DrawExtraCam:
@@ -2664,6 +2665,21 @@ void __fastcall hook_missile_model(uintptr_t obj, uintptr_t pose, uint32_t ent, 
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     if ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == (ent & 0xffff)) return;
   }
+  reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
+}
+
+// The gun player 2 sits at and looks out of, when it is one without a first-person model (cameras with a gun, 0x140072360).
+int p2_camera_turret() {
+  if (!g_local || !g_split || !at<uintptr_t>(0x141140c30)) return -1;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  const uint32_t ent = at<uint32_t>(ps + 0x180);
+  if (!(at<uint32_t>(ps + 0xac) & 0x1800) || !at<int>(ps + 0x17c) || ent >= 0x7ff) return -1;
+  const uint8_t w = at<uint8_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8);
+  const uintptr_t def = w ? at<uintptr_t>(0x1404e8e60 + uintptr_t(w) * 8) : 0;
+  return def && at<int>(def + 0x580) == 2 ? int(ent) : -1;
+}
+void __fastcall hook_turret_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140041836
+  if (int(ent & 0xffff) == p2_camera_turret()) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
 
@@ -3434,6 +3450,21 @@ constexpr size_t kPsSize = 0xad54, kHudOffset = 0x548, kHudSize = 0xa8;
 bool g_scriptHud = true;  // "!scripthud 0|1"
 float g_p2TanX = 1.f;
 
+// Some HUD pictures (the visor of the bomb suit) are lit by the light where the player stands (0x140039240). The game
+// sets it once per frame for player 1; what follows in the drawing order uses the new one.
+void hud_light(const float* eye, const float* angles, uint32_t* seen) {
+  float diffuse[3], v[4][3];
+  uint8_t was[0x3c];
+  uint8_t* state = reinterpret_cast<uint8_t*>(va(0x14054ddf4));  // light last seen and the fade to the next one; other fades
+  memcpy(was, state, sizeof was);
+  if (seen) memcpy(state, seen, 16);
+  reinterpret_cast<void(__fastcall*)(uintptr_t, const float*, const float*, float*, float*, float*, float*, float*)>(va(0x140039240))(
+      va(0x140514580), eye, angles, diffuse, v[0], v[1], v[2], v[3]);
+  if (seen) memcpy(seen, state, 16);
+  memcpy(state, was, sizeof was);
+  reinterpret_cast<void(__fastcall*)(const float*, const float*, const float*, const float*, const float*)>(va(0x1401d1980))(diffuse, v[0], v[1], v[2], v[3]);
+}
+
 void draw_p2_script_hud(uintptr_t ps) {
   if (!g_scriptHud) return;
   static uint8_t savedPs[kPsSize], savedPlace[3][0x70], half[0x70], savedView[0x48];
@@ -3482,6 +3513,8 @@ void draw_p2_script_hud(uintptr_t ps) {
   g_p2Text = true;
   const uintptr_t self = at<uintptr_t>(0x140534dd8);  // our own entity: no marker is drawn for it
   at<uintptr_t>(0x140534dd8) = va(0x14054ea00 + 0x1a8);
+  static uint32_t lightSeen[4] = {};
+  hud_light(g_ear2.pos, g_rawAng, lightSeen);
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
   paint_p2_hud_menus();
   if (at<uint32_t>(ps + 0x10) & 2) reinterpret_cast<IntFn_t>(va(0x1400707e0))(0);  // the missile's readouts
@@ -3491,6 +3524,7 @@ void draw_p2_script_hud(uintptr_t ps) {
   g_p2Text = false;
 
   memcpy(view, savedView, sizeof savedView);
+  hud_light(reinterpret_cast<float*>(va(0x140534e60)), reinterpret_cast<float*>(va(0x140539d60)), nullptr);
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), savedPlace[i], 0x70);
   memcpy(cgPs, savedPs, kPsSize);
 }
@@ -3512,7 +3546,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 // Bottom right corner of a player's half: grenades and equipment, weapon name, ammo. Same for both players; player 1's
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
-  if (ps == at<uintptr_t>(0x141140c30) + 0xb0d8 && (g_p2Remote || g_fx.hideAmmo)) return;  // looking through the drone or missile
+  if (ps == at<uintptr_t>(0x141140c30) + 0xb0d8 && (g_p2Remote || g_fx.hideAmmo || p2_camera_turret() >= 0)) return;  // looking through the drone or missile
   const float k = hud_k();
   draw_grenades(ps, right, bottom - 74 * k);
   const int w = at<int>(ps + 0x330);
@@ -5227,6 +5261,22 @@ void mod_command(char* line) {
       for (int i = 0; i < 2; i++) at<uint8_t>(0x140f57cf0 + uintptr_t(i) * 0x2a0 + 0x141) = 1;
   } else if (!strcmp(line, "!p2fx") && arg) {  // a command as the mission would send it to player 2
     p2_fx_command(arg, false);
+  } else if (!strcmp(line, "!hudlist")) {  // both players' script HUD items, as numbers
+    for (int p = 0; p < 2 && at<uintptr_t>(0x141140c30); p++)
+      for (int i = 0; i < 256; i++) {
+        const int* e = reinterpret_cast<const int*>(at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8 + 0x548 + uintptr_t(i) * 0xa8);
+        if (!e[0]) break;
+        char s[600] = "";
+        for (int k = 0, n = 0; k < 42; k++) n += snprintf(s + n, sizeof s - n, "%d:%x ", k, e[k]);
+        logf("hud p%d #%d %s", p + 1, i, s);
+        if (e[0] == 4) {
+          const char* n = at<uint16_t>(0x1406dff62 + uintptr_t(0x11df + e[0x13]) * 2) ? reinterpret_cast<const char*(*)(int)>(va(0x140078c20))(0x11df + e[0x13]) : nullptr;
+          const uintptr_t m = n && *n ? reinterpret_cast<uintptr_t(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(n, 7) : 0;
+          char b[400] = "";
+          for (int k = 0, q = 0; m && k < 0x80; k += 8) q += snprintf(b + q, sizeof b - q, "%llx ", (unsigned long long)*reinterpret_cast<uint64_t*>(m + k));
+          logf("hud picture %s: %s", n ? n : "?", b);
+        }
+      }
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
@@ -5384,6 +5434,7 @@ DWORD WINAPI init(void*) {
   logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
+  logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
   static const uint8_t raw[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}, wide[] = {0x48, 0x89, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08};
