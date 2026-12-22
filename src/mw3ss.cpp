@@ -2,6 +2,7 @@
 // Milestone 0: logging, call-site hooks, and a command mailbox (mw3ss_cmd.txt next to the exe is executed as
 // console commands once per frame, then deleted) for driving tests from outside the game.
 #include <windows.h>
+#include <math.h>
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -842,7 +843,86 @@ void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546
   *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
 }
 
+// ---- Milestone 6: player 2's gun (static model, report 09 option A) ----
+// The gun's own model is created as a private DObj (our memory, not the engine's pool) and added to the extra camera's
+// scene as a view model after the scene was cut to player 2's view, so only player 2's half draws it.
+struct DObjModel {
+  void* model;
+  uint16_t boneName;
+  uint8_t ignoreCollision;
+  uint8_t pad[5];
+};
+typedef void(__fastcall* DObjCreate_t)(const DObjModel* models, uint32_t count, void* animTree, void* objOut, uint16_t entnumPlus1);
+typedef void(__fastcall* DObjFree_t)(void* obj);
+typedef void(__fastcall* AddViewDObj_t)(void* obj, void* pose, uint32_t key, uint32_t fx, const float* light, float t, int mark);
+alignas(16) uint8_t g_p2Obj[0xb0];
+alignas(16) uint8_t g_p2Pose[0x70];
+void* g_p2Model = nullptr;
+int g_p2LastTime = 0;
+float g_gunF = 27.f, g_gunR = 10.f, g_gunU = -6.f, g_gunAdsF = 14.f, g_gunAdsU = -4.1f, g_gunAdsR = 0.f;  // tune with "!gunpos F R U adsF adsU adsR"
+float g_bobPhase = 0.f;
+bool g_showGun = true;  // "!gun 0|1"
+LARGE_INTEGER g_bobLast{};
+
+void p2_add_weapon() {
+  if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  const int now = at<int>(0x14052a074);
+  if (now < g_p2LastTime) {  // new level: the engine dropped its model memory; forget ours without freeing
+    memset(g_p2Obj, 0, sizeof g_p2Obj);
+    g_p2Model = nullptr;
+  }
+  g_p2LastTime = now;
+  const int pm = at<int>(ps + 4);
+  if (pm == 2 || pm == 3 || pm >= 6 || at<int>(ps + 0x160) <= 0 || (at<uint32_t>(ps + 0xac) & 0x201800)) return;
+  const uint32_t w = at<uint32_t>(ps + 0x330);
+  if (!(w & 0xff)) return;
+  const uintptr_t wd = at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8);
+  if (!wd) return;
+  void* model = nullptr;
+  if (uintptr_t a = at<uintptr_t>(wd + 0x08)) model = at<void*>(a + ((w >> 8) & 0xf) * 8);
+  if (!model)
+    if (uintptr_t a = at<uintptr_t>(wd + 0x2f0)) model = at<void*>(a + ((w >> 8) & 0xf) * 8);
+  if (!model) return;
+  if (model != g_p2Model) {  // weapon change: rebuild
+    if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
+    memset(g_p2Obj, 0, sizeof g_p2Obj);
+    DObjModel m{model, 0, 0, {}};
+    reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(&m, 1, nullptr, g_p2Obj, 0);
+    g_p2Model = model;
+    logf("p2 gun model: weapon %x", w);
+  }
+  float eye[3], ang[3], ax[9];
+  if (!p2_eye(eye, ang)) return;
+  // a small walking bob from the horizontal speed
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  const float dt = g_bobLast.QuadPart ? float(seconds_between(g_bobLast, t)) : 0.f;
+  g_bobLast = t;
+  const float vx = at<float>(ps + 0x28), vy = at<float>(ps + 0x2c);
+  float k = sqrtf(vx * vx + vy * vy) / 190.f;
+  if (k > 1.f) k = 1.f;
+  g_bobPhase += (dt < 0.1f ? dt : 0.1f) * (6.f + 4.f * k);
+  const float s = sinf(g_bobPhase);
+  const float ads = at<float>(ps + 0x338);
+  const float bobR = s * 0.35f * k * (1.f - ads), bobU = -fabsf(s) * 0.3f * k * (1.f - ads);
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, ax);  // forward, left, up
+  const float F = g_gunF + (g_gunAdsF - g_gunF) * ads;
+  const float R = g_gunR + (g_gunAdsR - g_gunR) * ads + bobR;
+  const float U = g_gunU + (g_gunAdsU - g_gunU) * ads + bobU;
+  memcpy(g_p2Pose, reinterpret_cast<void*>(va(0x140546a08)), 0x70);
+  float* o = reinterpret_cast<float*>(g_p2Pose + 0x18);
+  float* pa = reinterpret_cast<float*>(g_p2Pose + 0x24);
+  for (int i = 0; i < 3; i++) o[i] = eye[i] + ax[i] * F - ax[3 + i] * R + ax[6 + i] * U;
+  pa[0] = ang[0] + 0.4f * k * fabsf(s) * (1.f - ads);
+  pa[1] = ang[1];
+  pa[2] = ang[2];
+  const uint32_t fx = at<uint8_t>(at<uintptr_t>(0x1406402f8) + 0x10) ? 3u : 0u;
+  reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_p2Obj, g_p2Pose, 0x7ff, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
+}
+
 void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, but not player 2's own
+  if (g_camTest) return;  // clean comparison: no bodies, no gun
   auto orig = reinterpret_cast<IntIntFn_t>(va(0x140054de0));
   if (!g_split) {
     orig(lc, flag);
@@ -852,6 +932,7 @@ void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, 
   at<uint8_t>(0x14054ed34) = b & ~1;
   orig(lc, flag);
   at<uint8_t>(0x14054ed34) = b;
+  if (g_showGun) p2_add_weapon();
 }
 
 void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
@@ -1010,12 +1091,30 @@ void hook_scr_2d_begin() {  // 0x1400837fb: SCR_DrawScreenField's 2D setup after
   draw_p2_hud();
 }
 
+// The 3D scene is rendered at the render size (0x141888670/74) and stretched to the display size (0x141888678/7c).
+// The main camera converts its viewport between the two (0x1401d83a0); the extra camera (0x1401d81e0) uses display
+// pixels for both, so at a lower render size its picture is too wide and its centre is right of the crosshair.
+typedef void(__fastcall* DrawScene_t)(uintptr_t a1, uintptr_t parms, uintptr_t a3, uintptr_t a4);
+void __fastcall hook_pip_scene(uintptr_t a1, uintptr_t parms, uintptr_t a3, uintptr_t a4) {  // 0x1401d831e
+  const uint32_t rw = at<uint32_t>(0x141888670), rh = at<uint32_t>(0x141888674);
+  const uint32_t dw = at<uint32_t>(0x141888678), dh = at<uint32_t>(0x14188867c);
+  if (g_split && dw && dh) {
+    const uint32_t* d = reinterpret_cast<const uint32_t*>(parms + 0x158);  // display rect: x, y, w, h (kept)
+    const uint32_t x = d[0] * rw / dw, y = d[1] * rh / dh;
+    const uint32_t r[4] = {x, y, (d[0] + d[2]) * rw / dw - x, (d[1] + d[3]) * rh / dh - y};
+    memcpy(reinterpret_cast<void*>(parms + 0x148), r, sizeof r);  // render rect
+    memcpy(reinterpret_cast<void*>(parms + 0x168), r, sizeof r);  // scissor
+  }
+  reinterpret_cast<DrawScene_t>(va(0x1401d7f70))(a1, parms, a3, a4);
+}
+
 bool install_m3() {
   bool ok = patch_call(0x140083793, 0x140068ed0, reinterpret_cast<void*>(hook_draw_active_frame));
   ok = patch_call(0x14006b83f, 0x140068a80, reinterpret_cast<void*>(hook_calc_fov)) && ok;
   ok = patch_call(0x1401d772f, 0x140039f40, reinterpret_cast<void*>(hook_draw_2d)) && ok;
   ok = patch_call(0x14005437e, 0x140054a00, reinterpret_cast<void*>(hook_pip_viewport)) && ok;
   ok = patch_call(0x1400546a6, 0x1402bbf30, reinterpret_cast<void*>(hook_pip_fov)) && ok;
+  ok = patch_call(0x1401d831e, 0x1401d7f70, reinterpret_cast<void*>(hook_pip_scene)) && ok;
   ok = patch_call(0x140054835, 0x140054de0, reinterpret_cast<void*>(hook_pip_bodies)) && ok;
   ok = patch_call(0x1400837fb, 0x1401d2930, reinterpret_cast<void*>(hook_scr_2d_begin)) && ok;
   return ok;
@@ -1183,6 +1282,11 @@ void mod_command(char* line) {
     logf("fake pad %s: %04x %d %d %d %d %d %d", g_p2.fake ? "on" : "off", bt, lx, ly, rx, ry, lt, rt);
   } else if (!strcmp(line, "!cbuflog")) {
     g_logCbuf = arg && *arg == '1';
+  } else if (!strcmp(line, "!gun")) {
+    g_showGun = !arg || *arg != '0';
+  } else if (!strcmp(line, "!gunpos")) {
+    if (arg) sscanf(arg, "%f %f %f %f %f %f", &g_gunF, &g_gunR, &g_gunU, &g_gunAdsF, &g_gunAdsU, &g_gunAdsR);
+    logf("gun pos %.1f %.1f %.1f ads %.1f %.1f", g_gunF, g_gunR, g_gunU, g_gunAdsF, g_gunAdsU);
   } else if (!strcmp(line, "!camtest")) {
     g_camTest = arg && *arg == '1';
   } else if (!strcmp(line, "!svcmdlog")) {
