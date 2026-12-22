@@ -440,6 +440,8 @@ bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) 
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
+constexpr float kMapScale = 1.15f;  // the minimaps, in split screen
+int g_hudPart = 0;                  // being painted: 1 the minimap, 2 the texts under it
 float hud_k();
 const char* button_mark(const char* name, bool ps);
 bool g_reloadHint = false;  // the "Reload" hint is being drawn
@@ -2524,7 +2526,10 @@ char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
   }
   const char* menuName = *reinterpret_cast<const char* const*>(menu + 8);
   g_reloadHint = g_local && dc == va(0x14062d000) && menuName && !strcmp(menuName, "reload");
+  g_hudPart = !g_split || dc != va(0x14062d000) || !menuName ? 0 : !strcmp(menuName, "minimap") ? 1
+              : !strcmp(menuName, "waves") || !strcmp(menuName, "enemies") ? 2 : 0;
   const char r = g_origMenuPaint(dc, menu);
+  g_hudPart = 0;
   g_reloadHint = false;
   return r;
 }
@@ -3340,7 +3345,7 @@ struct DataRef { uintptr_t def, type; uint32_t offset, error; };  // a field of 
 // The markers of the Survival shops on a player's minimap (the game shows them in the world only). Same picture as the
 // marker, placed as the game places things on the turning map (0x140037a90), at the rim when out of range.
 void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
-  const float s = float(vid_h() / 2) / 480.f, size = 100.f * s, half = size / 2;
+  const float s = float(vid_h() / 2) / 480.f * kMapScale, size = 100.f * s, half = size / 2;
   const float k = hud_k(), cx = 24 * k + 2 * s + half, cy = top + 24 * k + 2 * s + half;
   const float scale = size / at<float>(at<uintptr_t>(0x1404f7938) + 0x10);
   const float c = cosf(yaw / 57.29578f), n = sinf(yaw / 57.29578f);
@@ -4121,6 +4126,16 @@ using ApplyRect_t = void(__fastcall*)(float* place, float* x, float* y, float* w
 ApplyRect_t g_origApplyRect = nullptr;
 void __fastcall hook_apply_rect(float* place, float* x, float* y, float* w, float* h, int hAlign, int vAlign) {  // 0x14008d020
   g_origApplyRect(place, x, y, w, h, hAlign, vAlign);
+  if (g_hudPart && hAlign == 8 && vAlign == 8 && GetCurrentThreadId() == g_mainThread) {  // from the top left corner
+    if (g_hudPart == 1) {  // the map and all on it: larger
+      *x = place[0x16] + (*x - place[0x16]) * kMapScale;
+      *y = place[0x17] + (*y - place[0x17]) * kMapScale;
+      *w *= kMapScale;
+      *h *= kMapScale;
+    } else {  // the texts under it: further down
+      *y += 102.f * (kMapScale - 1.f) * place[1];
+    }
+  }
   // items anchored to an edge or the centre are moved by the placement itself; the rest (raw, full-screen) here
   const bool anchored = (vAlign >= 1 && vAlign <= 3) || (vAlign >= 7 && vAlign <= 10);
   if (g_halfTop <= 0.f || GetCurrentThreadId() != g_mainThread) return;
