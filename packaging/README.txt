@@ -33,6 +33,7 @@ PLAYER 2 CONTROLS
   D-pad       equipment (claymores, air support, underbarrel)
 
 KNOWN LIMITS
+- Player 1's controller settings (sensitivity, invert, deadzone, aim assist): pause, Options, Look.
 - START opens a pause menu for either player and pauses the game for both. Player 2's look settings are kept in
   mw3ss.cfg.
 - A level that uses its own picture-in-picture camera has it turned off while split screen is on.
