@@ -9,7 +9,7 @@ INSTALL
    Steam: right-click the game > Manage > Browse local files.
 2. Start the game with mw3ss.exe instead of the normal launcher.
    - Windows: the desktop shortcut, or double-click mw3ss.exe (Steam must be running).
-   - Steam Machine / Steam Deck / Linux (Proton, not tested yet): set the launch option to
+   - Steam Machine / Steam Deck / Linux (Proton): set the launch option to
        bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%
      and in Steam Input use a gamepad layout for each controller.
    Starting iw5sp.exe directly runs the game without the mod.

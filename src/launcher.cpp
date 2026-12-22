@@ -3,6 +3,7 @@
 // Steam: set the MW3 launch option to   bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%   (SteamOS/Proton)
 // or start mw3ss.exe directly on Windows while Steam runs.
 #include <windows.h>
+#include <tlhelp32.h>
 #include <string>
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -27,6 +28,16 @@ static bool inject(HANDLE proc, const std::wstring& dll) {
   return code != 0;
 }
 
+static bool game_running() {
+  HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  PROCESSENTRY32W e{};
+  e.dwSize = sizeof e;
+  bool on = false;
+  for (BOOL ok = Process32FirstW(s, &e); ok && !on; ok = Process32NextW(s, &e)) on = !_wcsicmp(e.szExeFile, L"iw5sp.exe");
+  CloseHandle(s);
+  return on;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -36,6 +47,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   // iw5sp.exe deletes steam_appid.txt at startup and only rewrites it when this file exists; without it, a game
   // started outside Steam restarts itself through Steam, without our DLL.
   CloseHandle(CreateFileW((dir + L"noship_create_steam_appid.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
+
+  // The game leaves this file behind when it did not close by itself, and then asks about "safe mode" in a window that a
+  // controller cannot answer.
+  if (!game_running()) DeleteFileW((dir + L"__iw5sp").c_str());
 
   const wchar_t* args = GetCommandLineW();
   const bool quoted = *args == L'"';

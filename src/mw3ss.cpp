@@ -79,7 +79,7 @@ void* make_stub(void* target) {
 // when the bytes are not what this build should have.
 bool patch_call(uintptr_t site, uintptr_t expected, void* hook) {
   auto p = reinterpret_cast<uint8_t*>(va(site));
-  if (p[0] != 0xE8) {
+  if (p[0] != 0xE8 && p[0] != 0xE9) {  // or a jump at the end of a function
     logf("patch_call %llx: not a call (%02x)", (unsigned long long)site, p[0]);
     return false;
   }
@@ -1404,12 +1404,13 @@ void set_split(int mode) {
 // rendered frame, so the camera and the gun always agree. Player 2's own stick input is added every frame; only the
 // server's part of the view (delta angles: scripted turns, recoil) is interpolated.
 struct P2Sample {
+  int time;  // of the last movement in it, on the game's clock
   float pos[3], ang[3], delta[3], ads, vel[3], spread;
   int bob;
 };
-P2Sample g_smPrev{}, g_smCur{};
+P2Sample g_sm[6]{};  // newest first
+int g_smN = 0;
 bool g_smHave = false;
-int g_smTick = 0;
 int g_frame = 0;  // rendered frames
 float g_adsNow = 0.f;
 float g_gunOffAll[3] = {};  // gun angles minus view angles
@@ -1426,6 +1427,9 @@ double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   return double(b.QuadPart - a.QuadPart) / double(f.QuadPart);
 }
 
+#ifdef MW3SS_TEST
+int g_walkLog = 0;
+#endif
 bool g_camTest = false;  // "!camtest 1": draw player 2.s half from player 1.s exact eye and angles (checks the projection)
 
 void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
@@ -1438,41 +1442,72 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
   s.bob = at<uint8_t>(ps + 0x18);
   s.spread = at<float>(ps + 0x33c);
-  const int cg = at<int>(0x14052a074), tick = cg / 50;
-  float d2 = 0;
-  for (int i = 0; i < 3; i++) d2 += (s.pos[i] - g_smCur.pos[i]) * (s.pos[i] - g_smCur.pos[i]);
-  // A jump is a teleport (no smoothing) only when it is large and out of line with the step before it; the dive from the
-  // sky at the start of a Survival map moves over 400 units per update.
-  float before = 0;
-  for (int i = 0; i < 3; i++) before += (g_smCur.pos[i] - g_smPrev.pos[i]) * (g_smCur.pos[i] - g_smPrev.pos[i]);
-  const bool teleport = d2 > 1000.f * 1000.f && d2 > 9.f * before;
+  s.time = at<int>(ps);
+  const int cg = at<int>(0x14052a074);
   static float step = 0.f;  // stairs: the eye follows a step over 100 ms (player 1: 0x140056ac0, 0x14006af30)
   static int stepAt = 0;
-  if (!g_smHave || tick < g_smTick || tick > g_smTick + 4 || teleport) {
-    g_smPrev = s;
+  // The updates come 50 ms apart by their own time, but are seen up to a frame later. The picture is drawn as far in the
+  // past as the latest of them needs, so there is always an update on either side.
+  static float behind = 70.f, frameMs = 16.f;
+  P2Sample& newest = g_sm[0];
+  float d2 = 0, before = 0;
+  for (int i = 0; i < 3; i++) d2 += (s.pos[i] - newest.pos[i]) * (s.pos[i] - newest.pos[i]);
+  // A jump is a teleport (no smoothing) only when it is large and out of line with the step before it; the dive from the
+  // sky at the start of a Survival map moves over 400 units per update.
+  if (g_smN > 1)
+    for (int i = 0; i < 3; i++) before += (newest.pos[i] - g_sm[1].pos[i]) * (newest.pos[i] - g_sm[1].pos[i]);
+  const bool teleport = d2 > 1000.f * 1000.f && d2 > 9.f * before;
+  if (!g_smHave || g_smN < 1 || s.time < newest.time || s.time > newest.time + 1000 || teleport) {
+    g_sm[0] = s;
+    g_smN = 1;
     step = g_stepUp = 0.f;
-  } else if (tick != g_smTick) {
-    g_smPrev = g_smCur;
+  } else if (s.time > newest.time) {
+    memmove(g_sm + 1, g_sm, sizeof g_sm - sizeof g_sm[0]);
+    if (g_smN < 6) g_smN++;
+    g_sm[0] = s;
     if (g_stepUp >= 1.f || g_stepUp <= -1.f) {
       const float left = cg - stepAt < 100 && cg >= stepAt ? step * (1.f - float(cg - stepAt) / 100.f) : 0.f;
       step = left + g_stepUp;
       step = step > 16.f ? 16.f : step < -16.f ? -16.f : step;
       stepAt = cg;
-      g_smPrev.pos[2] += g_stepUp;
+      for (int i = 1; i < g_smN; i++) g_sm[i].pos[2] += g_stepUp;
     }
     g_stepUp = 0.f;
+  } else {
+    g_sm[0] = s;  // moved without playing on: by the mission
   }
-  g_smCur = s;
   g_smHave = true;
-  g_smTick = tick;
-  const float f = float(cg % 50) / 50.f;
-  const P2Sample &a = g_smPrev, &b = g_smCur;
+  const float late = float(cg - g_sm[0].time);
+  if (late > behind && late < 150.f) behind += late - behind > 4.f ? 4.f : late - behind;  // changes are too small to see
+  const int ft = at<int>(0x14052a070);
+  if (ft > 0 && ft < 60) frameMs += (float(ft) - frameMs) * 0.02f;
+  const float room = 51.f + frameMs * 1.5f;  // an update apart, a frame, and some for uneven ones
+  if (behind < room) behind += 0.1f;
+  else if (late <= behind) behind -= float(ft) * 0.001f;
+  const float want = float(cg) - behind;
+  int newer = 0;
+  while (newer + 1 < g_smN && float(g_sm[newer + 1].time) > want) newer++;
+  const P2Sample &b = g_sm[newer], &a = g_sm[newer + 1 < g_smN ? newer + 1 : newer];
+  float f = b.time > a.time ? (want - float(a.time)) / float(b.time - a.time) : 1.f;
+  f = f < 0.f ? 0.f : f > 1.f ? 1.f : f;
   float delta[3];
   for (int i = 0; i < 3; i++) {
     eye[i] = a.pos[i] + (b.pos[i] - a.pos[i]) * f;
     angles[i] = a.ang[i] + norm180(b.ang[i] - a.ang[i]) * f;
     delta[i] = a.delta[i] + norm180(b.delta[i] - a.delta[i]) * f;
   }
+#ifdef MW3SS_TEST
+  if (g_walkLog > 0) {  // "!walklog": how far the eye moves per ms in each frame
+    static float was[3] = {};
+    static int wasCg = 0, n = 0;
+    static char line[1600];
+    if (g_walkLog == 80) n = 0;
+    else if (cg > wasCg) n += snprintf(line + n, sizeof line - n, "%d:%.2f@%d ", cg - wasCg, sqrtf((eye[0] - was[0]) * (eye[0] - was[0]) + (eye[1] - was[1]) * (eye[1] - was[1])) / float(cg - wasCg) * 10.f, at<int>(ps) - cg);
+    memcpy(was, eye, 12);
+    wasCg = cg;
+    if (!--g_walkLog) logf("walk per frame: %s", line);
+  }
+#endif
   const int pmType = at<int>(ps + 4);
   if (cg >= stepAt && cg - stepAt < 100 && (pmType == 0 || pmType == 2 || pmType == 3)) eye[2] -= (1.f - float(cg - stepAt) / 100.f) * step;
   g_adsNow = a.ads + (b.ads - a.ads) * f;
@@ -1481,7 +1516,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   g_bobNow = (a.bob + int(float((b.bob - a.bob) & 255) * f)) & 255;
   if (!g_p2.angInit || at<int>(ps + 4) >= 6 || (at<uint32_t>(ps + 0x14) & 4)) return;
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
-  const float dy = norm180(g_p2.yaw + b.delta[1] - b.ang[1]), dp = norm180(g_p2.pitch + b.delta[0] - b.ang[0]);
+  const float dy = norm180(g_p2.yaw + g_sm[0].delta[1] - g_sm[0].ang[1]), dp = norm180(g_p2.pitch + g_sm[0].delta[0] - g_sm[0].ang[0]);
   if (dy <= -45.f || dy >= 45.f || dp <= -45.f || dp >= 45.f) return;
   float pitch = norm180(g_p2.pitch + delta[0]);
   if (pitch > 85.f) pitch = 85.f;
@@ -5281,7 +5316,31 @@ void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "playe
   hud_text(msg, 20 * k, H - 11 * k, 0.32f * k, c);
 }
 
+// The game checks its online login (0x1401f2a50) and ends the match when that failed, also one that never leaves this PC.
+void __fastcall hook_online_check(int state) {  // 0x1401f2010
+  if (!g_local) reinterpret_cast<void(__fastcall*)(int)>(va(0x1401f2a50))(state);
+}
+
+// The game's own errors (0x14023c700): written to the log, which tells why a match ended. Losing the online service is no
+// reason to end a match that never leaves this PC.
+using GameError_t = void(__fastcall*)(int kind, const char* text, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f);
+GameError_t g_origError = nullptr;
+void __fastcall hook_game_error(int kind, const char* text, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
+  const uintptr_t from = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - va(0);
+  const bool skip = g_local && text && strstr(text, "DEMONWARE");
+  static DWORD said = 0;
+  if (!skip || GetTickCount() - said > 5000) {
+    said = GetTickCount();
+    logf("game error %d from +%llx%s: %.200s", kind, (unsigned long long)from, skip ? " (skipped)" : "", text ? text : "-");
+  }
+  if (!skip) g_origError(kind, text, a, b, c, d, e, f);
+}
+
 bool install_m5() {
+  static const uint8_t error[] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20};
+  g_origError = reinterpret_cast<GameError_t>(detour(0x14023c700, error, sizeof error, reinterpret_cast<void*>(hook_game_error)));
+  logf("game errors: %s", g_origError ? "ok" : "FAILED");
+  logf("online check: %s", patch_call(0x1401f2010, 0x1401f2a50, reinterpret_cast<void*>(hook_online_check)) ? "ok" : "FAILED");
   for (const uintptr_t site : {0x1400837a8, 0x1400838c1, 0x140083917})
     if (!patch_call(site, 0x14029d170, reinterpret_cast<void*>(hook_ui_refresh))) return false;
   static const uint8_t key[] = {0x48, 0x89, 0x6c, 0x24, 0x10};
@@ -5448,6 +5507,8 @@ void mod_command(char* line) {
           logf("hud picture %s: %s", n ? n : "?", b);
         }
       }
+  } else if (!strcmp(line, "!walklog")) {
+    g_walkLog = 80;
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade

@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- Player 2 walks smoothly: the position is now even on every frame (it stopped and jumped several times a second, most
+  visible at 60 fps).
+- A match no longer ends with "server is not available" when the game cannot reach its online service.
+- The question about "safe mode", which a controller cannot answer, no longer comes up.
+- Runs on SteamOS through Proton (Survival tried, 1440p at 60 fps).
+- The log says why a match ended.
+
 ## v0.2.0 (2026-12-22)
 
 **Setup program.** One file that finds the game, installs the mod and controller support, and can uninstall them.

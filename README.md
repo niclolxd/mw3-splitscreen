@@ -18,7 +18,7 @@ via Proton).
 - player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
   restart and quit; either player's menu pauses the game for both
 
-Not yet: testing on Steam Machine.
+Also runs on SteamOS through Proton (tried with Survival).
 
 Play offline: the 64-bit MW3 still has remote code execution bugs in Special Ops.
 
