@@ -220,6 +220,8 @@ struct P2Pad {
   bool stanceHeld = false;
   DWORD stanceT0 = 0;
   bool weapNext = false;
+  int slot = -1;           // D-pad equipment slot pressed (0 up, 1 down, 2 left, 3 right)
+  int back = 0;            // gun to return to when that slot is pressed again
   float gunOff[2] = {};    // aiming down sights: gun angles minus view angles (sway)
   int sel = 0;
   bool alt = false;
@@ -241,6 +243,7 @@ struct P2Input {
 P2Input g_inq[40];
 int g_inqN = 0;
 P2Input g_inLast{};
+bool g_logCmds = false;  // "!cmdlog 0|1"
 
 // PlayStation controllers read directly over HID (DualSense / DualSense Edge / DualShock 4, USB or Bluetooth), for
 // player 2 when Windows offers no second XInput pad (Steam Input does not always present them as XInput).
@@ -640,6 +643,10 @@ void pad_poll() {
   if ((pressed & X_A) && g_p2.stance != 0) g_p2.stance = 0;
   else if (b & X_A && g_p2.stance == 0) g_p2.latched |= 0x400;
   if (pressed & X_Y) g_p2.weapNext = true;
+  if (pressed & X_UP) g_p2.slot = 0;
+  if (pressed & X_DOWN) g_p2.slot = 1;
+  if (pressed & X_LEFT) g_p2.slot = 2;
+  if (pressed & X_RIGHT) g_p2.slot = 3;
 
   uint32_t bits = 0;
   if (p2_trigger(p.rt)) bits |= 0x1;
@@ -689,6 +696,50 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
     } else {
       g_p2.weapNext = true;  // no class info: take the first weapon
     }
+  }
+  // D-pad: equipment slots (CG_ActionSlotDown 0x14006dee0): 1 = weapon or equipment, 2 = underbarrel, 3 = night vision.
+  if (g_p2.slot >= 0) {
+    const int slot = g_p2.slot, type = at<int>(ps + 0x4dc + slot * 4), state = at<int>(ps + 0x20c);
+    g_p2.slot = -1;
+    const int cur = at<int>(ps + 0x330);
+    const uintptr_t curDef = cur & 0xff ? weapon_def(cur) : 0;
+    const bool blocked = at<int>(ps + 4) >= 6 || (state >= 1 && state <= 5) || (state >= 13 && state <= 15) ||
+                         (at<int>(ps + 0xc) & 0xc00) || (at<int>(ps + 0x334) & 0x880) || (at<int>(ps + 0xac) & 0x200000) ||
+                         (type != 3 && ((at<int>(ps + 0xc) & 8) || (at<int>(ps + 0xac) & 0x1800)));
+    const bool locked = curDef && at<int>(curDef + 0x60) == 4;
+    if (blocked) {
+    } else if (type == 1 && !locked) {
+      const int w = at<int>(ps + 0x4ec + slot * 4);
+      bool held = false;
+      for (int k = 0; k < 15; k++) held |= (w & 0xff) && at<int>(ps + 0x234 + k * 4) == w;
+      if (held && w != cur) {
+        const uintptr_t d = weapon_def(cur);
+        if (d && at<int>(d + 0x60) == 0) g_p2.back = cur;
+        g_p2.sel = w;
+        g_p2.alt = false;
+        g_p2.lastSwitch = now;
+      } else if (held) {  // pressed again: back to the gun
+        bool have = false;
+        for (int k = 0; k < 15; k++) have |= (g_p2.back & 0xff) && at<int>(ps + 0x234 + k * 4) == g_p2.back;
+        if (have) {
+          g_p2.sel = g_p2.back;
+          g_p2.alt = false;
+          g_p2.lastSwitch = now;
+        } else {
+          g_p2.weapNext = true;
+        }
+      }
+    } else if (type == 2 && !locked && (cur & 0xff)) {
+      const bool isAlt = at<int>(ps + 0x334) & 0x8000;
+      if (isAlt || reinterpret_cast<char(__fastcall*)(uint32_t)>(va(0x140022840))(uint32_t(cur))) {
+        g_p2.sel = cur;
+        g_p2.alt = !isAlt;
+        g_p2.lastSwitch = now;
+      }
+    } else if (type == 3) {
+      c.buttons |= 0x40000;
+    }
+    logf("p2 d-pad slot %d: type %d weapon %x%s", slot + 1, type, at<int>(ps + 0x4ec + slot * 4), blocked ? " (blocked)" : "");
   }
   if (g_p2.weapNext) {
     g_p2.weapNext = false;
@@ -835,6 +886,10 @@ void hook_pull_input() {
     c.serverTime = last + int((long long)(now - last) * (i + 1) / n);
     p2_build_cmd(c, g_inq[g_inqN - n + i], i == 0);
     reinterpret_cast<ClientUsercmd_t>(va(0x140263750))(1, &c);
+    if (g_logCmds) {
+      const uintptr_t p = at<uintptr_t>(0x141140c30) + 0xb0d8;
+      logf("cmd %d t %d btn %x state %d time %d cmdtime %d", i, c.serverTime, c.buttons, at<int>(p + 0x20c), at<int>(p + 0x200), at<int>(p));
+    }
   }
   g_inqN = 0;
   at<uint8_t>(ent1 + 0xb2) |= 2;
@@ -952,7 +1007,7 @@ void set_split(int mode) {
 // rendered frame, so the camera and the gun always agree. Player 2's own stick input is added every frame; only the
 // server's part of the view (delta angles: scripted turns, recoil) is interpolated.
 struct P2Sample {
-  float pos[3], ang[3], delta[3], ads, vel[3];
+  float pos[3], ang[3], delta[3], ads, vel[3], spread;
   int bob;
 };
 P2Sample g_smPrev{}, g_smCur{};
@@ -963,6 +1018,8 @@ float g_adsNow = 0.f;
 float g_gunOffAll[3] = {};  // gun angles minus view angles
 float g_velNow[3] = {};
 int g_bobNow = 0;  // walking bob cycle, 0..255
+float g_spreadNow = 0.f;  // aim spread scale, 0..255
+float g_p2TanY = 0.5f;    // tangent of half player 2's vertical view
 
 double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   static LARGE_INTEGER f{};
@@ -981,6 +1038,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   s.ads = at<float>(ps + 0x338);
   memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
   s.bob = at<uint8_t>(ps + 0x18);
+  s.spread = at<float>(ps + 0x33c);
   const int cg = at<int>(0x14052a074), tick = cg / 50;
   float d2 = 0;
   for (int i = 0; i < 3; i++) d2 += (s.pos[i] - g_smCur.pos[i]) * (s.pos[i] - g_smCur.pos[i]);
@@ -999,6 +1057,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   }
   g_adsNow = a.ads + (b.ads - a.ads) * f;
   for (int i = 0; i < 3; i++) g_velNow[i] = a.vel[i] + (b.vel[i] - a.vel[i]) * f;
+  g_spreadNow = a.spread + (b.spread - a.spread) * f;
   g_bobNow = (a.bob + int(float((b.bob - a.bob) & 255) * f)) & 255;
   if (!g_p2.angInit || at<int>(ps + 4) >= 6) return;
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
@@ -1333,6 +1392,7 @@ void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546
     reinterpret_cast<CalcFovTan_t>(va(0x1402bbf30))(p2_fov(), g_aspect, tx, &unused);
   }
   *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
+  g_p2TanY = *ty;
 }
 
 // ---- Milestone 6: player 2's gun (static model, report 09 option A) ----
@@ -1798,17 +1858,129 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   return k > 0;
 }
 
+// Player 2's crosshair, by the game's own code (CG_DrawCrosshair 0x14003dc80): four thin arms whose gap follows the
+// weapon's current spread, plus the scope picture of scoped weapons. The functions read player 1's state, so player
+// 2's is put in its place for the call, with a 2D area covering the bottom half.
+void draw_p2_crosshair(uintptr_t ps) {
+  const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
+  if (!(w & 0xff) || !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) || (at<uint32_t>(ps + 0xac) & 0x201800)) return;
+  const int state = at<int>(ps + 0x20c);  // hidden while changing weapons and in some special states
+  const bool arms = !(state >= 1 && state <= 5) && !(state >= 13 && state <= 15);
+  const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+  static uint8_t savedPs[0x600], savedPlace[3][0x70], half[0x70];
+  const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  const uintptr_t mine = p2_smooth_ps(ps);
+  memcpy(savedPs, cgPs, sizeof savedPs);
+  memcpy(cgPs, reinterpret_cast<void*>(mine), sizeof savedPs);
+  *reinterpret_cast<float*>(cgPs + 0x33c) = g_spreadNow;
+  const float savedTan = at<float>(0x140534e5c);
+  at<float>(0x140534e5c) = g_p2TanY;
+  const float top = float(vid_h() / 2);
+  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(half, 0.f, top, float(vid_w()), float(vid_h()) - top, vid_w(), vid_h(), 0);
+  // centred items sit at height field (+0x24) / 2 and ignore the area's own top: make that the middle of the bottom half
+  reinterpret_cast<float*>(half)[9] = 2.f * top + float(vid_h()) - top;
+  for (int i = 0; i < 3; i++) {
+    memcpy(savedPlace[i], reinterpret_cast<void*>(va(places[i])), 0x70);
+    memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
+  }
+  const float ads = p2_ads();
+  if (ads >= 1.f || !arms) {
+    reinterpret_cast<float(__fastcall*)(int)>(va(0x14003eb50))(0);  // the scope picture only
+  } else {
+    float scale = 1.f, in = 1.f, out = 1.f;
+    if (ads > 0.f) {  // the arms close in while the gun comes up
+      reinterpret_cast<void(__fastcall*)(uint32_t, uint8_t, float*, float*)>(va(0x140024010))(w, alt, &in, &out);
+      const float part = in > 0.f ? in : 1.f, k = ads - (1.f - part);
+      if (k > 0.f) scale = 1.f - k / part * 0.5f;
+    }
+    const float white[4] = {1, 1, 1, 1};
+    using Arms_t = void(__fastcall*)(int lc, uint32_t w, uint8_t alt, const float* rgba, float x, float y, float spread, float size);
+    reinterpret_cast<Arms_t>(va(0x14003e760))(0, w, alt, white, 0.f, 0.f, scale, scale);
+  }
+  for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), savedPlace[i], 0x70);
+  at<float>(0x140534e5c) = savedTan;
+  memcpy(cgPs, savedPs, sizeof savedPs);
+}
+
+// Grenades: the game's icon and count for the lethal (RB) and tactical (LB) kind, bottom right above the weapon name.
+void draw_p2_grenades(uintptr_t ps, float right, float bottom) {
+  using ByClass_t = uint32_t(__fastcall*)(uintptr_t ps, int cls);
+  using Count_t = int(__fastcall*)(uintptr_t ps, int cls);
+  const float size = 30.f, step = 66.f;
+  float x = right - step;
+  for (const uintptr_t slot : {0x328, 0x32c}) {
+    const int cls = at<int>(ps + slot);
+    if (!cls) continue;
+    uint32_t w = reinterpret_cast<ByClass_t>(va(0x140025480))(ps, cls);          // one with ammo
+    if (!(w & 0xff)) w = reinterpret_cast<ByClass_t>(va(0x140025490))(ps, cls);  // or an empty one
+    const uintptr_t d = w & 0xff ? weapon_def(w) : 0;
+    if (!d) continue;
+    const int count = reinterpret_cast<Count_t>(va(0x140078070))(ps, cls);
+    const float on[4] = {1, 1, 1, 0.9f}, empty[4] = {1, 0.35f, 0.3f, 0.5f};
+    const float* c = count > 0 ? on : empty;
+    if (void* icon = *reinterpret_cast<void**>(d + 0x318))
+      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - size, size, size, 0, 0, 1, 1, c, icon);
+    char n[16];
+    snprintf(n, sizeof n, "%d", count);
+    hud_text(n, x + size + 4, bottom - 6, 0.4f, c);
+    x -= step;
+  }
+}
+
+// Equipment on the D-pad (claymores, C4, air support, ...): icon, count and direction, left of the grenades.
+void draw_p2_slots(uintptr_t ps, float right, float bottom) {
+  static const char* const names[4] = {"UP", "DOWN", "LEFT", "RIGHT"};
+  float x = right;
+  for (int i = 3; i >= 0; i--) {
+    if (at<int>(ps + 0x4dc + i * 4) != 1) continue;
+    const uint32_t w = at<uint32_t>(ps + 0x4ec + i * 4);
+    if (!(w & 0xff) || !weapon_def(int(w))) continue;
+    bool held = false;
+    for (int k = 0; k < 15; k++) held |= at<uint32_t>(ps + 0x234 + k * 4) == w;
+    if (!held) continue;
+    void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, 0);
+    const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, 0) != 0;
+    const int ammo = reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, 0);
+    const bool active = at<uint32_t>(ps + 0x330) == w;
+    const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f};
+    const float* c = ammo <= 0 ? none : active ? sel : normal;
+    const float width = wide ? 60.f : 30.f;
+    x -= width + 36.f;
+    if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - 30.f, width, 30.f, 0, 0, 1, 1, c, icon);
+    char n[16];
+    snprintf(n, sizeof n, "%d", ammo);
+    hud_text(n, x + width + 4, bottom - 6, 0.4f, c);
+    hud_text(names[i], x, bottom + 14, 0.22f, c);
+  }
+}
+
+// Health bar in the bottom left corner of a player's half.
+void draw_health_bar(uintptr_t ps, float bottom) {
+  const int health = at<int>(ps + 0x160), full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
+  if (health <= 0) return;
+  const float w = 180, h = 7, x = 24, y = bottom - 28;
+  float frac = float(health) / float(full);
+  if (frac > 1) frac = 1;
+  const bool low = frac < 0.35f;
+  const float back[4] = {0, 0, 0, 0.5f}, fill[4] = {low ? 0.9f : 0.85f, low ? 0.2f : 0.85f, low ? 0.2f : 0.85f, 0.85f};
+  hud_rect(x - 1, y - 1, w + 2, h + 2, back);
+  hud_rect(x, y, w * frac, h, fill);
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   if (!at<uintptr_t>(0x141140c30)) return;
   const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
-  const float white[4] = {1, 1, 1, 0.85f}, shadow[4] = {0, 0, 0, 0.5f};
+  const float white[4] = {1, 1, 1, 0.85f};
+
+  draw_health_bar(0x14052a084, y0);  // player 1
 
   // Damage flash: red over the half when health drops, fading over ~0.6 s.
   static int lastHealth = 0;
   static DWORD flashAt = 0;
-  const int health = at<int>(ps + 0x160), maxHealth = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
+  const int health = at<int>(ps + 0x160);
   if (health < lastHealth) flashAt = GetTickCount();
   lastHealth = health;
   const DWORD since = GetTickCount() - flashAt;
@@ -1823,16 +1995,8 @@ void draw_p2_hud() {
     return;
   }
 
-  // Crosshair: four short bars around the centre of the half (wider while not aiming).
-  const float cx = W / 2, cy = y0 + h / 2;
-  const float ads = at<float>(ps + 0x338);
-  if (ads < 0.5f && !g_menu.open) {
-    const float gap = 8.f, len = 7.f, t = 2.f;
-    hud_rect(cx - t / 2, cy - gap - len, t, len, white);
-    hud_rect(cx - t / 2, cy + gap, t, len, white);
-    hud_rect(cx - gap - len, cy - t / 2, len, t, white);
-    hud_rect(cx + gap, cy - t / 2, len, t, white);
-  }
+  const float cx = W / 2;
+  if (!g_menu.open) draw_p2_crosshair(ps);
 
   char prompt[320];
   if (!g_menu.open && p2_prompt(ps, prompt, sizeof prompt)) {
@@ -1840,13 +2004,10 @@ void draw_p2_hud() {
     hud_text(prompt, cx - hud_width(prompt, s) / 2, y0 + h * 0.68f, s, white);
   }
 
-  // Health bar, bottom left.
-  const float bw = 180, bh = 7, bx = 24, by = H - 28;
-  float frac = float(health) / float(maxHealth);
-  if (frac > 1) frac = 1;
-  const float fill[4] = {frac < 0.35f ? 0.9f : 0.85f, frac < 0.35f ? 0.2f : 0.85f, frac < 0.35f ? 0.2f : 0.85f, 0.85f};
-  hud_rect(bx - 1, by - 1, bw + 2, bh + 2, shadow);
-  hud_rect(bx, by, bw * frac, bh, fill);
+  draw_health_bar(ps, H);
+
+  draw_p2_grenades(ps, W - 24, H - 74);
+  draw_p2_slots(ps, W - 170, H - 74);
 
   // Weapon and ammo, bottom right.
   const int w = at<int>(ps + 0x330);
@@ -2208,6 +2369,8 @@ void mod_command(char* line) {
     g_logCbuf = arg && *arg == '1';
   } else if (!strcmp(line, "!gun")) {
     g_showGun = !arg || *arg != '0';
+  } else if (!strcmp(line, "!cmdlog")) {
+    g_logCmds = arg && *arg == '1';
   } else if (!strcmp(line, "!faketap")) {
     g_p2.fakeTap = arg ? atoi(arg) : 0;
   } else if (!strcmp(line, "!sway")) {

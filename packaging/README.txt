@@ -30,6 +30,7 @@ PLAYER 2 CONTROLS
   X           reload / use / revive (hold)
   Y           next weapon       LB / RB      tactical / frag grenade
   L3          sprint            R3           melee
+  D-pad       equipment (claymores, air support, underbarrel)
 
 KNOWN LIMITS
 - START opens a pause menu for either player and pauses the game for both. Player 2's look settings are kept in
