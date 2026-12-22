@@ -5,8 +5,8 @@ Local 2-player split-screen Spec Ops and Survival for the PC version of Call of 
 via Proton).
 
 **Status: early test version (0.1).** Working on PC:
-- player 2 joins at the menus with START; any Spec Ops mission or Survival map started from the normal menus runs
-  as a 2-player game
+- a lobby behind Special Ops: solo or split screen, map, difficulty, roles, both controllers and "ready" for both players;
+  also for the missions that need two players
 - player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
   picture-in-picture camera)
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)

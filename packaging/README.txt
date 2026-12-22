@@ -17,11 +17,12 @@ PLAY
 1. Connect two controllers. Player 1 uses the first Xbox-style one (IW-Pad), or mouse and keyboard if only one
    controller is connected; player 2 uses the other one. A PS5 or PS4 controller works for player 2 directly
    (USB or Bluetooth), even when Steam does not present it as an Xbox controller.
-2. At the menus, player 2 presses START. "PLAYER 2 JOINED" shows at the bottom of the screen
-   (START again leaves).
-3. Pick any Special Ops mission or Survival map the normal way: Special Ops > Solo Play.
-   It starts as a 2-player game with player 1 on the top half and player 2 on the bottom half.
-4. When the mission ends you are back at the menus and player 2 stays joined for the next one.
+2. Open Special Ops in the main menu and choose SPLIT SCREEN (or press START on player 2's controller at any menu).
+3. In the lobby player 1 picks Survival or a Spec Ops mission, the difficulty and, in missions with two roles, who plays
+   which. The two cards at the bottom show both controllers.
+4. Both players press ready. After a short countdown the mission starts: player 1 on the top half, player 2 on the
+   bottom half. Firewall and Fire Mission, which need two players, work too.
+5. When the mission ends you are back in the lobby.
 
 PLAYER 2 CONTROLS
   Left stick  move              Right stick  look
