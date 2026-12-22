@@ -1020,6 +1020,7 @@ float g_velNow[3] = {};
 int g_bobNow = 0;  // walking bob cycle, 0..255
 float g_spreadNow = 0.f;  // aim spread scale, 0..255
 float g_p2TanY = 0.5f;    // tangent of half player 2's vertical view
+extern float g_p2TanX;
 
 double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   static LARGE_INTEGER f{};
@@ -1042,7 +1043,12 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   const int cg = at<int>(0x14052a074), tick = cg / 50;
   float d2 = 0;
   for (int i = 0; i < 3; i++) d2 += (s.pos[i] - g_smCur.pos[i]) * (s.pos[i] - g_smCur.pos[i]);
-  if (!g_smHave || tick < g_smTick || tick > g_smTick + 4 || d2 > 256.f * 256.f) g_smPrev = s;  // start or teleport
+  // A jump is a teleport (no smoothing) only when it is large and out of line with the step before it; the dive from the
+  // sky at the start of a Survival map moves over 400 units per update.
+  float before = 0;
+  for (int i = 0; i < 3; i++) before += (g_smCur.pos[i] - g_smPrev.pos[i]) * (g_smCur.pos[i] - g_smPrev.pos[i]);
+  const bool teleport = d2 > 1000.f * 1000.f && d2 > 9.f * before;
+  if (!g_smHave || tick < g_smTick || tick > g_smTick + 4 || teleport) g_smPrev = s;
   else if (tick != g_smTick) g_smPrev = g_smCur;
   g_smCur = s;
   g_smHave = true;
@@ -1074,6 +1080,7 @@ float p2_ads();
 extern float g_motionIdle;
 extern int g_idleTime;
 extern bool g_sway;
+extern int g_hitTime;
 float g_rawAng[3] = {};   // view angles before the walking bob
 float g_viewBob[3] = {};  // what the bob adds to them
 
@@ -1097,6 +1104,82 @@ uintptr_t p2_smooth_ps(uintptr_t ps) {
   return reinterpret_cast<uintptr_t>(copy);
 }
 
+// Recoil: the game keeps {kick speed[3], kick angles[3]} for player 1 at 0x14053afd8, starts it per shot in 0x14002b330
+// and moves it every frame in 0x14006a130. Player 2 has their own block, swapped in for the call.
+float g_kick[6] = {};
+extern float* const g_gunKickVel;
+extern bool g_motionOn;
+
+void p2_kick_shot(uintptr_t ps, int hand) {
+  if (!g_sway || !g_motionOn) return;
+  using Kick_t = void(__fastcall*)(uintptr_t ps, float* gunVel, float* viewKick, void* seed, int hand);
+  reinterpret_cast<Kick_t>(va(0x14002b330))(p2_smooth_ps(ps), g_gunKickVel, g_kick,
+                                           reinterpret_cast<void*(__fastcall*)()>(va(0x1402b8d90))(), hand);
+}
+
+void p2_kick_frame(uintptr_t smoothPs) {
+  static uint8_t savedPs[0x600];
+  float saved[6];
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  float* block = reinterpret_cast<float*>(va(0x14053afd8));
+  memcpy(savedPs, cgPs, sizeof savedPs);
+  memcpy(saved, block, sizeof saved);
+  memcpy(cgPs, reinterpret_cast<void*>(smoothPs), sizeof savedPs);
+  memcpy(block, g_kick, sizeof saved);
+  reinterpret_cast<void(__fastcall*)(uintptr_t)>(va(0x14006a130))(va(0x140514580));
+  memcpy(g_kick, block, sizeof saved);
+  memcpy(block, saved, sizeof saved);
+  memcpy(cgPs, savedPs, sizeof savedPs);
+}
+
+// Shake from explosions and the like (0x140032980), as felt at player 2's eye.
+void p2_shake(const float eye[3], float out[3]) {
+  float* org = reinterpret_cast<float*>(va(0x140534e60));
+  float* ang = reinterpret_cast<float*>(va(0x140539d60));
+  float savedOrg[3], savedAng[3];
+  memcpy(savedOrg, org, 12);
+  memcpy(savedAng, ang, 12);
+  memcpy(org, eye, 12);
+  memset(ang, 0, 12);
+  reinterpret_cast<void(__fastcall*)(int)>(va(0x140032980))(0);
+  memcpy(out, ang, 12);
+  memcpy(org, savedOrg, 12);
+  memcpy(ang, savedAng, 12);
+}
+
+// Flinch when hit: the same view kick the game computes for player 1 in 0x140055060, from the damage event in player
+// 2's state (+0x14c event, +0x150 yaw, +0x154 pitch, +0x158 amount).
+int g_hitTime = 0;
+float g_hitPitch = 0.f, g_hitRoll = 0.f;
+void p2_flinch(uintptr_t ps, const float ang[3]) {
+  static int lastEvent = 0;
+  const int event = at<int>(ps + 0x14c), amount = at<int>(ps + 0x158);
+  if (event == lastEvent) return;
+  lastEvent = event;
+  if (!amount) return;
+  auto dvar = [](uintptr_t a) { return at<float>(at<uintptr_t>(a) + 0x10); };
+  float kick = float(amount) * dvar(0x1404e7fc8);
+  const float lo = dvar(0x1404e7fd8), hi = dvar(0x1404e7fd0);
+  kick = (kick < lo ? lo : kick > hi ? hi : kick) * at<float>(ps + 0x524);
+  const int yaw = at<int>(ps + 0x150), pitch = at<int>(ps + 0x154);
+  if (yaw == 255 && pitch == 255) {  // no direction
+    g_hitPitch = -kick;
+    g_hitRoll = 0.f;
+  } else {
+    auto axis = reinterpret_cast<void (*)(const float*, float*)>(va(0x1402bd1d0));
+    auto random = reinterpret_cast<float (*)()>(va(0x1402bcac0));
+    const float from[3] = {pitch / 255.f * 360.f, yaw / 255.f * 360.f, 0.f};
+    float dir[9], view[9];
+    axis(from, dir);
+    axis(ang, view);
+    const float left = dir[0] * view[3] + dir[1] * view[4] + dir[2] * view[5];
+    const float front = (dir[0] * view[0] + dir[1] * view[1] + dir[2] * view[2]) * kick;
+    g_hitRoll = -kick * left + random() * front;
+    g_hitPitch = front + random() * left * kick;
+  }
+  g_hitTime = at<int>(0x14052a074);
+}
+
 // Walking bob of the camera, and the sway of overlay scopes: what CG_OffsetFirstPersonView 0x14006a640 does for
 // player 1, with the game's own functions.
 void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
@@ -1114,11 +1197,21 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
   } v{};
   v.ps = cps;
   v.time = at<int>(0x14052a074);
+  p2_flinch(ps, g_rawAng);
+  v.damageTime = g_hitTime;
+  v.damagePitch = g_hitPitch;
+  v.damageRoll = g_hitRoll;
   v.speed = reinterpret_cast<float(__fastcall*)(uintptr_t, int)>(va(0x1400106d0))(cps, v.time);
   v.dt = at<int>(0x14052a070) * 0.001f;
   v.idle = g_motionIdle;
   if (w & 0xff) reinterpret_cast<void(__fastcall*)(ViewMotion*, float*)>(va(0x14002c1b0))(&v, g_viewBob);
-  for (int i = 0; i < 3; i++) ang[i] += g_viewBob[i];
+  p2_kick_frame(cps);
+  float shake[3];
+  p2_shake(eye, shake);
+  for (int i = 0; i < 3; i++) {
+    g_viewBob[i] += g_kick[3 + i];
+    ang[i] += g_viewBob[i] + shake[i];  // shots follow the recoil but not the shake
+  }
   const float phase = float(g_bobNow) / at<float>(0x1403e4160) * at<float>(0x1403e8e38) * 2.f + at<float>(0x1403e8e44);
   using Bob_t = float(__fastcall*)(uintptr_t ps, float phase, float speed);
   eye[2] += reinterpret_cast<Bob_t>(va(0x14002c850))(cps, phase, v.speed) + p2_land_dip();
@@ -1393,6 +1486,7 @@ void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546
   }
   *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
   g_p2TanY = *ty;
+  g_p2TanX = *tx;
 }
 
 // ---- Milestone 6: player 2's gun (static model, report 09 option A) ----
@@ -1573,6 +1667,7 @@ struct alignas(16) WeaponMotion {
 static_assert(sizeof(WeaponMotion) == 0x90 && offsetof(WeaponMotion, lastView) == 0x6c, "layout of the game's block");
 WeaponMotion g_motion{};
 bool g_motionOn = false;
+float* const g_gunKickVel = g_motion.kickVel;
 int g_idleTime = 0;
 float g_motionIdle = 1.f;  // idle amount after the last frame
 bool g_sway = true;  // "!sway 0|1"
@@ -1592,12 +1687,17 @@ void p2_weapon_motion(uintptr_t ps, uint32_t w, const float eye[3], const float 
   m.time = at<int>(0x14052a074);
   m.speed = reinterpret_cast<float(__fastcall*)(uintptr_t, int)>(va(0x1400106d0))(cps, m.time);
   m.shockFade = 3000;
+  m.damageTime = g_hitTime;
+  m.damage[0] = g_hitPitch;
+  m.damage[1] = g_hitRoll;
   reinterpret_cast<void(__fastcall*)(uintptr_t, float, int*)>(va(0x140018a50))(cps, m.dt, &g_idleTime);
   *reinterpret_cast<int*>(cps + 0x494) = g_idleTime;
   float off[4] = {}, rot[4] = {}, sway[9], view[9], gun[9];
   reinterpret_cast<void(__fastcall*)(WeaponMotion*, float*, float*)>(va(0x14002c990))(&m, off, rot);
   g_motionIdle = m.idle;
   auto axis = reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0));
+  if (!reinterpret_cast<bool(__fastcall*)(uint32_t, uint8_t)>(va(0x140027ae0))(w, (at<uint32_t>(ps + 0x334) >> 15) & 1))
+    for (int i = 0; i < 3; i++) rot[i] -= g_kick[3 + i];  // as in 0x14006fd70: guns without sights do not follow the kick
   axis(rot, sway);
   axis(ang, view);
   for (int r = 0; r < 3; r++)
@@ -1630,6 +1730,25 @@ void p2_read_camera_bone(const float gunPos[3], const float gunAxis[9]) {
       g_camAxis[r * 3 + c] = ax[r * 3] * gunAxis[c * 3] + ax[r * 3 + 1] * gunAxis[c * 3 + 1] + ax[r * 3 + 2] * gunAxis[c * 3 + 2];
   }
   g_camMove = true;
+}
+
+// Muzzle flash in player 2's own view: the weapon's first-person flash effect at the muzzle of their gun. The game
+// plays it for player 1 only, on player 1's gun (0x14006e040).
+int g_p2Shots = 0;  // shots since the gun was last drawn (counted in hook_flash_sound)
+bool g_logFlash = false;
+void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
+  if (!g_p2Shots) return;
+  g_p2Shots = 0;
+  const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+  void* fx = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x14002ab60))(w, alt);
+  const uint32_t tag = reinterpret_cast<uint16_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140026f00))(w, alt);
+  float axis[9], org[3];
+  using TagMatrix_t = int(__fastcall*)(void* pose, void* obj, uint32_t tag, float* axis, float* origin);
+  const bool found = fx && reinterpret_cast<TagMatrix_t>(va(0x140040200))(g_p2Pose, g_p2Obj, tag, axis, org);
+  if (g_logFlash) logf("p2 flash: effect %s, muzzle %s", fx ? "yes" : "none", found ? "found" : "missing");
+  if (!found) return;
+  using PlayFx_t = void(__fastcall*)(int clientMask, void* fx, int time, const float* origin, const float* axis);
+  reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(1, fx, at<int>(0x14062ca40), org, axis);
 }
 
 void p2_add_weapon() {
@@ -1703,6 +1822,7 @@ void p2_add_weapon() {
   pa[1] = gunAng[1];
   pa[2] = gunAng[2];
   p2_read_camera_bone(o, ax);
+  p2_muzzle_flash(ps, w);
   const uint32_t fx = at<uint8_t>(at<uintptr_t>(0x1406402f8) + 0x10) ? 3u : 0u;
   reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_p2Obj, g_p2Pose, 0x7ff, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
 }
@@ -1747,6 +1867,20 @@ void hook_calc_fov(int lc) {
   }
 }
 
+// The 2D area of one half of the screen. The game keeps the HUD inside a TV safe area (two pairs of dvars, 5-7% from
+// the edges); in a half-height picture that looks lost in the middle, so a 24 pixel margin is used instead.
+void half_placement(uint8_t* out) {
+  float *safe[4], was[4];
+  for (int i = 0; i < 4; i++) {
+    static const uintptr_t dvars[4] = {0x1407172a0, 0x1407172a8, 0x1407172b0, 0x1407172b8};  // horizontal, vertical, x2
+    safe[i] = reinterpret_cast<float*>(at<uintptr_t>(dvars[i]) + 0x10);
+    was[i] = *safe[i];
+    *safe[i] = 1.f - 48.f / (i & 1 ? vid_h() : vid_w());
+  }
+  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(vid_w()), float(vid_h() / 2), vid_w(), vid_h(), 0);
+  for (int i = 0; i < 4; i++) *safe[i] = was[i];
+}
+
 void hook_draw_2d(int lc, float* org, float* axis) {
   auto orig = reinterpret_cast<CgDraw2D_t>(va(0x140039f40));
   if (!g_split) {
@@ -1756,7 +1890,7 @@ void hook_draw_2d(int lc, float* org, float* axis) {
   if (g_pass == 2) return;  // player 2's HUD comes in Milestone 4
   static uint8_t saved[3][0x70], top[0x70];
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
-  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(top, 0.f, 0.f, (float)vid_w(), (float)(vid_h() / 2), vid_w(), vid_h(), 0);
+  half_placement(top);
   for (int i = 0; i < 3; i++) {
     memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), top, 0x70);
@@ -1907,8 +2041,8 @@ void draw_p2_crosshair(uintptr_t ps) {
 void draw_p2_grenades(uintptr_t ps, float right, float bottom) {
   using ByClass_t = uint32_t(__fastcall*)(uintptr_t ps, int cls);
   using Count_t = int(__fastcall*)(uintptr_t ps, int cls);
-  const float size = 30.f, step = 66.f;
-  float x = right - step;
+  const float size = 30.f, step = 58.f;
+  float x = right - size - 18;  // the last digit ends at the margin
   for (const uintptr_t slot : {0x328, 0x32c}) {
     const int cls = at<int>(ps + slot);
     if (!cls) continue;
@@ -1955,11 +2089,67 @@ void draw_p2_slots(uintptr_t ps, float right, float bottom) {
   }
 }
 
+// Player 2's script HUD: money, armour, perks, wave and revive messages, objective markers, ... The server keeps a list
+// per player in the playerState (+0x548, 256 items of 0xa8 bytes) and the game draws the list of 0x14052a084
+// (0x1400455b0). Player 2's state, 2D area and camera are put in place for the call.
+constexpr size_t kPsSize = 0xad54, kHudOffset = 0x548, kHudSize = 0xa8;
+bool g_scriptHud = true;  // "!scripthud 0|1"
+float g_p2TanX = 1.f;
+
+void draw_p2_script_hud(uintptr_t ps) {
+  if (!g_scriptHud) return;
+  static uint8_t savedPs[kPsSize], savedPlace[3][0x70], half[0x70], savedView[0x48];
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  uint8_t* view = reinterpret_cast<uint8_t*>(va(0x140534e48));  // viewport[4], tan x, tan y, origin[3], axis[9]
+  const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
+  memcpy(savedPs, cgPs, kPsSize);
+  memcpy(cgPs, reinterpret_cast<void*>(ps), kPsSize);
+
+  // The area is the bottom half. Its own top is ignored by the game, so shift the anchors (top and bottom safe edges,
+  // centre) and, for items without an anchor (vertical modes 0 and 4..6: raw or full-screen), the items themselves.
+  const float top = float(vid_h() / 2);
+  half_placement(half);
+  float* p = reinterpret_cast<float*>(half);
+  p[9] += 2.f * top;
+  for (const int i : {0xf, 0x11, 0x17, 0x19}) p[i] += top;
+  for (int i = 0; i < 3; i++) {
+    memcpy(savedPlace[i], reinterpret_cast<void*>(va(places[i])), 0x70);
+    memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
+  }
+  auto shift = [&](int align) {
+    const int v = align & 0xf;
+    return v == 0 ? top / p[1] : v == 4 ? top / p[3] : v == 5 ? top : v == 6 ? top / p[5] : 0.f;
+  };
+  for (int i = 0; i < 256; i++) {
+    int* e = reinterpret_cast<int*>(cgPs + kHudOffset + i * kHudSize);
+    if (!e[0]) break;
+    if (e[0] == 13) continue;  // a marker in the world: x, y, z are world coordinates
+    float* q = reinterpret_cast<float*>(e);
+    q[2] += shift(e[11]);
+    q[25] += shift(e[27]);  // where it is moving from
+  }
+
+  memcpy(savedView, view, sizeof savedView);
+  int* vp = reinterpret_cast<int*>(view);
+  vp[0] = 0; vp[1] = int(top); vp[2] = vid_w(); vp[3] = vid_h() - int(top);
+  float* fv = reinterpret_cast<float*>(view);
+  fv[4] = g_p2TanX;
+  fv[5] = g_p2TanY;
+  memcpy(fv + 6, g_ear2.pos, 12);
+  memcpy(fv + 9, g_ear2.axis, 36);
+
+  for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
+
+  memcpy(view, savedView, sizeof savedView);
+  for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), savedPlace[i], 0x70);
+  memcpy(cgPs, savedPs, kPsSize);
+}
+
 // Health bar in the bottom left corner of a player's half.
 void draw_health_bar(uintptr_t ps, float bottom) {
   const int health = at<int>(ps + 0x160), full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
   if (health <= 0) return;
-  const float w = 180, h = 7, x = 24, y = bottom - 28;
+  const float w = 180, h = 4, x = 24, y = bottom - 9;  // under the money of Survival
   float frac = float(health) / float(full);
   if (frac > 1) frac = 1;
   const bool low = frac < 0.35f;
@@ -1976,6 +2166,7 @@ void draw_p2_hud() {
   const float white[4] = {1, 1, 1, 0.85f};
 
   draw_health_bar(0x14052a084, y0);  // player 1
+  if (!g_menu.open) draw_p2_script_hud(ps);
 
   // Damage flash: red over the half when health drops, fading over ~0.6 s.
   static int lastHealth = 0;
@@ -1986,6 +2177,16 @@ void draw_p2_hud() {
   const DWORD since = GetTickCount() - flashAt;
   if (flashAt && since < 600) {
     const float red[4] = {0.6f, 0, 0, 0.35f * (1.f - since / 600.f)};
+    hud_rect(0, y0, W, h, red);
+  }
+
+  // Hurt or down: the red view player 1 gets from the game's own colour settings.
+  static float redNow = 0.f;
+  const int full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
+  const float want = at<int>(ps + 4) == 5 ? 0.3f : health > 0 && health < full * 0.35f ? 0.2f : 0.f;
+  redNow += (want - redNow) * 0.05f;
+  if (redNow > 0.01f) {
+    const float red[4] = {0.45f, 0.05f, 0.03f, redNow};
     hud_rect(0, y0, W, h, red);
   }
 
@@ -2122,6 +2323,10 @@ bool is_p2_cent(const uint8_t* c) {
 typedef void(__fastcall* FlashSound_t)(int, uint8_t*, int, uint16_t, void*, uint32_t, uint8_t, uint8_t, int);
 void __fastcall hook_flash_sound(int lc, uint8_t* cent, int ev, uint16_t tag, void* dobj, uint32_t w, uint8_t alt, uint8_t pl, int hand) {
   g_flashCent = cent;
+  if (is_p2_cent(cent)) {
+    g_p2Shots++;
+    p2_kick_shot(at<uintptr_t>(0x141140c30) + 0xb0d8, hand == 1 ? 1 : 0);
+  }
   g_flashHand = hand;
   reinterpret_cast<FlashSound_t>(va(0x140071130))(lc, cent, ev, tag, dobj, w, alt, pl, hand);
   g_flashCent = nullptr;
@@ -2174,9 +2379,9 @@ bool g_logSvCmd = false;  // log every server command sent to player 2 ("!svcmdl
 
 void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
   if (g_local && text && (cl - 0x14252b638) / 16000 == 1) {
-    if (g_logSvCmd && strncmp(text, "cs ", 3) && g_svCmdLogged < 400) {
+    if (g_logSvCmd && strncmp(text, "cs ", 3) && strncmp(text, "N ", 2) && strncmp(text, "ls ", 3) && g_svCmdLogged < 3000) {
       g_svCmdLogged++;
-      logf("p2 server cmd: %.80s", text);
+      logf("p2 server cmd: %.200s", text);
     }
     if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
       const int w = atoi(text + 3);
@@ -2338,6 +2543,35 @@ bool install_m5() {
   return g_origCbuf != nullptr;
 }
 
+// "!pdata NAME": log player data fields (sp/playerdata.def) whose name contains NAME, for both players.
+struct PdProp { const char* name; int type, index; uint32_t offset; };
+struct PdStruct { int count; PdProp* props; int size; uint32_t bitOffset; };
+void pdata_walk(uintptr_t def, int type, int index, uint32_t offset, const char* path, const char* want, int depth) {
+  if (depth > 5) return;
+  const uint8_t* d1 = reinterpret_cast<const uint8_t*>(va(0x14252d06c));
+  const uint8_t* d2 = d1 + 16000;
+  if (type == 5) {  // struct
+    const PdStruct& s = (*reinterpret_cast<PdStruct**>(def + 0x20))[index];
+    for (int i = 0; i < s.count && i < 500; i++) {
+      char p[200];
+      snprintf(p, sizeof p, "%s.%s", path, s.props[i].name);
+      const bool bit = s.props[i].type == 2;
+      pdata_walk(def, s.props[i].type, s.props[i].index, bit ? offset * 8 + s.props[i].offset : offset + s.props[i].offset, p, want, depth + 1);
+    }
+  } else if (!want || strstr(path, want)) {
+    if (type == 0 && offset < 0x1ff8)
+      logf("pdata %s: int at %u: %d / %d", path, offset, *reinterpret_cast<const int*>(d1 + offset), *reinterpret_cast<const int*>(d2 + offset));
+    else logf("pdata %s: type %d index %d at %u", path, type, index, offset);
+  }
+}
+void pdata_dump(const char* want) {
+  const uintptr_t def = reinterpret_cast<uintptr_t (*)(const char*, unsigned)>(va(0x1402c0770))("sp/playerdata.def", 0x1ffc);
+  if (!def) return;
+  const int* root = reinterpret_cast<const int*>(def + 0x48);
+  logf("pdata root type %d index %d", root[0], root[1]);
+  pdata_walk(def, root[0], root[1], 0, "", want, 0);
+}
+
 // Mailbox lines starting with '!' are mod commands: "!start <map> [survival]", "!stop", "!split 0|1".
 void mod_command(char* line) {
   char* arg = strchr(line, ' ');
@@ -2373,6 +2607,10 @@ void mod_command(char* line) {
     g_logCmds = arg && *arg == '1';
   } else if (!strcmp(line, "!faketap")) {
     g_p2.fakeTap = arg ? atoi(arg) : 0;
+  } else if (!strcmp(line, "!scripthud")) {
+    g_scriptHud = !arg || *arg != '0';
+  } else if (!strcmp(line, "!pdata")) {
+    pdata_dump(arg);
   } else if (!strcmp(line, "!sway")) {
     g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {
@@ -2387,6 +2625,7 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!svcmdlog")) {
     g_logSvCmd = arg && *arg == '1';
     g_logNotes = g_logSvCmd;
+    g_logFlash = g_logSvCmd;
   } else if (!strcmp(line, "!pad")) {
     g_p2.forcedIndex = arg ? atoi(arg) : -1;
     g_p2.index = g_p2.forcedIndex >= 0 ? g_p2.forcedIndex : -1;
