@@ -11,3 +11,7 @@ of Modern Warfare 3 on Steam.
 
 Tools used: Ghidra 12.2 (`tools/ghidra-scripts/ExportAll.java` exports decompiled code for searching).
 Reference: [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (controller support for this build).
+
+## Contributions
+
+This is a personal project and does not accept outside contributions (pull requests are not reviewed or merged).
