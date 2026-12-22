@@ -438,6 +438,7 @@ bool g_p2Invert = false;
 bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) is up
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
+extern int g_shopText;
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
 bool ready_shown(int player) { return g_readyShown[player] && GetTickCount() - g_readyShown[player] < 250; }
@@ -1570,10 +1571,11 @@ bool g_ear2Valid = false;  // set every frame with player 2's camera
 int g_earDepth = 0;
 Ear g_ear1{};              // player 1's listener while a swap is possible
 
+int g_sndTest = 0;  // "!sndtest N", bits switch parts off: 1 ears, 2 own fire sounds, 4 hand sounds, 8 player 2's flash
 struct EarScope {
   Ear saved;
   bool active;
-  EarScope() : active(g_local && g_split && g_ear2Valid && GetCurrentThreadId() == g_mainThread) {
+  EarScope() : active(!(g_sndTest & 1) && g_local && g_split && g_ear2Valid && GetCurrentThreadId() == g_mainThread) {
     if (!active) return;
     memcpy(&saved, reinterpret_cast<void*>(va(0x1425be4b8)), sizeof saved);
     if (g_earDepth++ == 0) g_ear1 = saved;
@@ -1612,9 +1614,9 @@ uintptr_t __fastcall hook_snd_listener(const float* p) {  // 0x14030e8e8: which 
   ear_select(p);
   return 0;
 }
-typedef uintptr_t(__fastcall* SndAtten_t)(const float*, void*, float, float);
+typedef float(__fastcall* SndAtten_t)(const float*, void*, float, float);  // returns the volume, 0..1
 SndAtten_t g_origSndAtten = nullptr;
-uintptr_t __fastcall hook_snd_atten(const float* p, void* curve, float mn, float mx) {  // 0x140270870: volume by distance
+float __fastcall hook_snd_atten(const float* p, void* curve, float mn, float mx) {  // 0x140270870: volume by distance
   EarScope s;
   ear_select(p);
   return g_origSndAtten(p, curve, mn, mx);
@@ -1929,7 +1931,7 @@ void p2_anim_sounds(uintptr_t ps) {
     marks = *reinterpret_cast<const uint16_t**>(wd + 0x30);
     sounds = *reinterpret_cast<const uint16_t**>(wd + 0x38);
   }
-  if (!marks || !sounds) return;
+  if (!marks || !sounds || (g_sndTest & 4)) return;
   for (int i = 0; i < n; i++) {
     if (!notes[i].name) continue;
     const uint32_t id = reinterpret_cast<FindString_t>(va(0x140255ab0))(notes[i].name);
@@ -2985,7 +2987,7 @@ void __fastcall hook_flash_sound(int lc, uint8_t* cent, int ev, uint16_t tag, vo
 }
 typedef void*(__fastcall* FireAlias_t)(uint32_t, uint8_t);
 void* __fastcall hook_fire_alias(uint32_t w, uint8_t alt) {
-  if (is_p2_cent(g_flashCent)) {
+  if (!(g_sndTest & 2) && is_p2_cent(g_flashCent)) {
     void* a = g_flashHand == 1 ? reinterpret_cast<FireAlias_t>(va(0x140023f10))(w, alt) : nullptr;
     if (!a) a = reinterpret_cast<FireAlias_t>(va(0x140023e90))(w, alt);
     if (a) return a;
@@ -2994,7 +2996,7 @@ void* __fastcall hook_fire_alias(uint32_t w, uint8_t alt) {
 }
 typedef void*(__fastcall* LastAlias_t)(uint8_t, uint32_t, uint8_t);
 void* __fastcall hook_last_alias(uint8_t pl, uint32_t w, uint8_t alt) {
-  return reinterpret_cast<LastAlias_t>(va(0x140023df0))(pl || is_p2_cent(g_flashCent), w, alt);
+  return reinterpret_cast<LastAlias_t>(va(0x140023df0))(pl || (!(g_sndTest & 2) && is_p2_cent(g_flashCent)), w, alt);
 }
 // Landing: the view and gun dip after a jump. The game does this in CG_EntityEvent for player 1 only (events
 // 0x70..0x8e land, 0x8f..0xad hard land); player 2's character gets the same events.
@@ -3520,17 +3522,62 @@ void draw_p2_shop() {
   g_halfTop = top;
   {
     ShopData d;
+    g_shopText = 2;
     if (d.on) reinterpret_cast<IntFn_t>(va(0x14029d170))(0);
+    g_shopText = 0;
     at<int>(0x14260506c) = arrow;
   }
   g_halfTop = 0.f;
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
+// Shop labels name keyboard keys ("Back ESC", "Share $500 F2"): put each player's own buttons there while their shop is
+// drawn. IW-Pad may already have turned ESC into B.
+int g_shopText = 0;  // 1, 2: this player's shop is being drawn
+const char* shop_label(const char* text) {
+  static char out[4][256];
+  static int turn = 0;
+  if (!g_shopText || !text || GetCurrentThreadId() != g_mainThread) return text;
+  const bool ps = g_shopText == 2 && g_p2.index < 0 && !g_p2.fake;
+  if (g_shopText == 1 && !p1_on_pad()) return text;
+  const size_t n = strlen(text);
+  if (n < 2 || n > 200) return text;
+  const char *from = nullptr, *to = nullptr;
+  size_t len = 0;
+  auto last = [&](const char* key) {  // the key is the last word, maybe after a colour code
+    const size_t k = strlen(key);
+    if (n < k || strcmp(text + n - k, key)) return false;
+    if (n > k && text[n - k - 1] != ' ' && !(n > k + 1 && text[n - k - 2] == '^')) return false;
+    from = text + n - k;
+    len = k;
+    return true;
+  };
+  if (last("ESC") || last("Esc") || (n > 3 && last("B"))) to = ps ? "CIRCLE" : "B";
+  else if (last("F2")) to = ps ? "SQUARE" : "X";
+  if (!to) return text;
+  char* o = out[turn++ & 3];
+  snprintf(o, sizeof out[0], "%.*s%s%s", int(from - text), text, to, from + len);
+  return o;
+}
+using UiText_t = void(__fastcall*)(void* place, const char* text, int max, void* font, float x, float y, int h, int v, float scale,
+                                   float* color, int style);
+UiText_t g_origUiText = nullptr;
+void __fastcall hook_ui_text(void* place, const char* text, int max, void* font, float x, float y, int h, int v, float scale,
+                             float* color, int style) {  // 0x14029a2b0
+  g_origUiText(place, shop_label(text), max, font, x, y, h, v, scale, color, style);
+}
+using UiWidth_t = int(__fastcall*)(const char* text, int max, void* font, float scale);
+UiWidth_t g_origUiWidth = nullptr;
+int __fastcall hook_ui_width(const char* text, int max, void* font, float scale) {  // 0x14029fb10
+  return g_origUiWidth(shop_label(text), max, font, scale);
+}
+
 using UiKey_t = void(__fastcall*)(int lc, int key, int down);
+DWORD g_shareKey = 0;  // when "share" was last pressed for player 1
 UiKey_t g_origUiKey = nullptr;
 void __fastcall hook_ui_key(int lc, int key, int down) {  // 0x14029baa0
   if (g_inP2Ui || !g_local || !strstr(raw_top_menu(), "armory")) return g_origUiKey(lc, key, down);
+  if (key == 168 && down) g_shareKey = GetTickCount();
   BoostedXp boost;
   g_origUiKey(lc, key, down);
 }
@@ -3539,7 +3586,12 @@ void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's 
   auto draw = reinterpret_cast<IntFn_t>(va(0x14029d170));
   if (g_inP2Ui || !strstr(raw_top_menu(), "armory")) return draw(lc);
   BoostedXp boost;
-  if (!g_split) return draw(lc);
+  g_shopText = 1;
+  if (!g_split) {
+    draw(lc);
+    g_shopText = 0;
+    return;
+  }
   static uint8_t saved[3][0x70], half[0x70];  // player 1's shop fits in the top half
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
   half_placement(half);
@@ -3548,7 +3600,28 @@ void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's 
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
   }
   draw(lc);
+  g_shopText = 0;
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
+}
+
+// X on player 1's controller shares money in a shop, as for player 2. If the controller part already sent the key
+// itself, nothing is added.
+void p1_share_button() {
+  static bool was = false;
+  static DWORD pressedAt = 0;
+  XPad p{};
+  const bool shop = g_local && game_menu_up() && strstr(raw_top_menu(), "armory") && p1_on_pad() && g_xget;
+  const bool x = shop && g_p2.index != 0 && g_xget(0, &p) == ERROR_SUCCESS && (p.buttons & X_X);
+  if (x && !was) pressedAt = GetTickCount();
+  was = x;
+  if (!shop) pressedAt = 0;
+  if (!pressedAt || GetTickCount() - pressedAt < 60) return;
+  if (g_shareKey + 5 < pressedAt) {
+    auto press = reinterpret_cast<UiKey_t>(va(0x14029baa0));
+    press(0, 168, 1);
+    press(0, 168, 0);
+  }
+  pressedAt = 0;
 }
 
 void shop_end(const char* why) {
@@ -3679,6 +3752,7 @@ void menu_frame() {
   }
   pause_frame();
   shop_frame(g_local && state == 6);
+  p1_share_button();
   static ShopRows rows1, rows2;
   shop_first_row(rows1);
   if (g_shopOpen) {
@@ -3720,6 +3794,10 @@ bool install_m5() {
     return false;
   static const uint8_t paint[] = {0x48, 0x89, 0x5c, 0x24, 0x20, 0x57};
   g_origMenuPaint = reinterpret_cast<MenuPaint_t>(detour(0x1402abb70, paint, sizeof paint, reinterpret_cast<void*>(hook_menu_paint)));
+  static const uint8_t text[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10}, width[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};
+  g_origUiText = reinterpret_cast<UiText_t>(detour(0x14029a2b0, text, sizeof text, reinterpret_cast<void*>(hook_ui_text)));
+  g_origUiWidth = reinterpret_cast<UiWidth_t>(detour(0x14029fb10, width, sizeof width, reinterpret_cast<void*>(hook_ui_width)));
+  logf("shop labels: %s", g_origUiText && g_origUiWidth ? "ok" : "FAILED");
   if (!g_origMenuPaint) return false;
   static const uint8_t rect[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x63, 0x44, 0x24, 0x30};
   if (!patch_call(0x1402b07ae, 0x1402adb00, reinterpret_cast<void*>(hook_key_name))) return false;
@@ -3815,6 +3893,8 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!level50")) {
     g_level50 = !arg || *arg != '0';
 #ifdef MW3SS_TEST
+  } else if (!strcmp(line, "!sndtest")) {
+    g_sndTest = arg ? atoi(arg) : 0;
   } else if (!strcmp(line, "!aimdot")) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
