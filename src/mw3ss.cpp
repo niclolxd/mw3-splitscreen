@@ -2993,6 +2993,35 @@ void __fastcall hook_fire(uintptr_t ent, int seed) {  // debug: shot seeds and a
   g_origFire(ent, seed);
 }
 
+// Player 1's buttons: a press that was meant for a menu (buy, back) must not also jump, crouch, use or fire. Held back
+// while a menu has the input and after it closed until the button is up; the stance stays as it was.
+using CreateCmd_t = UserCmd*(__fastcall*)(UserCmd* c, int lc);
+UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
+  static uint32_t held = 0;
+  static int stance = -1;
+  static DWORD closedAt = 0;
+  constexpr uintptr_t kStance = 0x1406e26fc;
+  constexpr uint32_t kStanceBits = 0x100 | 0x200 | 0x1000;
+  const bool menu = g_local && at<int>(0x1406e2558) == 6 && game_menu_up();
+  int& now = at<int>(kStance);
+  if (menu) {
+    if (stance < 0) stance = now;
+    held = ~kStanceBits;
+    closedAt = GetTickCount();
+  }
+  if (stance >= 0) {
+    if (GetTickCount() - closedAt < 350) now = stance;
+    else stance = -1;
+  }
+  UserCmd* c = reinterpret_cast<CreateCmd_t>(va(0x14007e1e0))(out, lc);
+  if (held && c) {
+    const uint32_t raw = uint32_t(c->buttons);
+    if (!menu) held &= raw;
+    c->buttons = int(raw & ~held);
+  }
+  return c;
+}
+
 bool install_svcmd() {
   static const uint8_t fire[] = {0x40, 0x55, 0x53, 0x56, 0x57};
   if (!(g_origFire = reinterpret_cast<FireWeapon_t>(detour(0x14016bf50, fire, sizeof fire, reinterpret_cast<void*>(hook_fire))))) return false;
@@ -3655,6 +3684,7 @@ DWORD WINAPI init(void*) {
   logf("sound hooks: %s", install_sound() ? "ok" : "FAILED");
   logf("listener hooks: %s", install_ears() ? "ok" : "FAILED");
   logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
+  logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   settings_load();
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
