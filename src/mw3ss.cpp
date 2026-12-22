@@ -2131,6 +2131,26 @@ int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
   return n;
 }
 
+// Parts that come and go (0x1400731c0): the rocket of a launcher (gone once fired, back during the reload) and the knife
+// in the left hand while stabbing.
+void p2_loose_parts(uintptr_t ps, uintptr_t wd, uint32_t w, void** rocket, void** knife) {
+  *rocket = *knife = nullptr;
+  if (void* m = at<void*>(wd + 0x300)) {
+    const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+    const int key = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x14001f7e0))(w, alt);
+    bool loaded = false;
+    for (int i = 0; i < 15; i++)
+      if (at<int>(ps + 0x3cc + i * 0xc) == key) loaded = at<int>(ps + 0x3cc + i * 0xc + 4) != 0;
+    const int state = at<int>(ps + 0x20c);
+    if (!loaded && state >= 8 && state <= 12)
+      loaded = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t, uint8_t)>(va(0x140029ab0))(w, alt, 0) - at<int>(ps + 0x200) > at<int>(wd + 0x3c8);
+    if (loaded) *rocket = m;
+  }
+  const uint32_t anim = (at<uint32_t>(ps + 0x1fc) & ~0x200u) - 8;
+  if (anim < 2) *knife = at<void*>(wd + 0x308);
+}
+void *g_p2Rocket = nullptr, *g_p2Knife = nullptr;
+
 // ---- Animated hands and gun ----
 // Player 2's own copy of the game's view weapon: hands + gun + attachments with an animation tree built from the
 // weapon's animations (like 0x140073cf0), driven by the game's own function (0x140075b40), which takes a playerState.
@@ -2378,11 +2398,17 @@ void p2_add_weapon() {
   if (!model) return;
   // Rebuild on a weapon change, and when the hands turn up later (just after a level start they are not loaded yet).
   void* hands = p2_hands(wd, w);
-  if (model != g_p2Model || w != g_p2ModelWeapon || (g_p2Tree && !g_gunAnim) || (hands && hands != g_p2Hands)) {
-    p2_gun_free();
+  void *rocket, *knife;
+  p2_loose_parts(ps, wd, w, &rocket, &knife);
+  const bool other = model != g_p2Model || w != g_p2ModelWeapon || (g_p2Tree && !g_gunAnim) || (hands && hands != g_p2Hands);
+  if (other || rocket != g_p2Rocket || knife != g_p2Knife) {
+    if (other) p2_gun_free();
+    else reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);  // only the parts change: the animations go on
     DObjModel m[12];
     int n = 0;
-    if (hands) {
+    if (hands && !other && g_p2Tree) {
+      m[n++] = DObjModel{hands, 0, 0, {}};
+    } else if (hands) {
       memset(g_p2Anims, 0, sizeof g_p2Anims);
       reinterpret_cast<void(__fastcall*)(uint64_t, void*)>(va(0x1400701e0))(w, g_p2Anims);
       g_p2Tree = reinterpret_cast<void*(__fastcall*)(void*)>(va(0x14023f2d0))(g_p2Anims + 0x28);
@@ -2390,9 +2416,11 @@ void p2_add_weapon() {
     }
     const int gun = n;
     n += p2_gun_models(w, model, m + n);
+    if (rocket && n < 12) m[n++] = DObjModel{rocket, at<uint16_t>(0x1413b8344), 0, {}};  // tag_clip
+    if (knife && g_p2Tree && n < 12) m[n++] = DObjModel{knife, at<uint16_t>(0x1413b8364), 0, {}};  // tag_weapon_left
     if (g_p2Tree) m[gun].boneName = at<uint16_t>(0x1413b835e);  // tag_weapon
     reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, g_p2Tree, g_p2Obj, 0);
-    if (g_p2Tree) p2_gun_start_anims(w);
+    if (g_p2Tree && other) p2_gun_start_anims(w);
     // hide the parts this weapon does not have (every attachment is built into the gun model)
     typedef void(__fastcall * HideTags_t)(void*, uint8_t, uint32_t);
     typedef void(__fastcall * HideParts_t)(uint32_t, void*, uint32_t);
@@ -2401,6 +2429,8 @@ void p2_add_weapon() {
     g_p2Model = model;
     g_p2ModelWeapon = w;
     g_p2Hands = hands;
+    g_p2Rocket = rocket;
+    g_p2Knife = knife;
     logf("p2 gun model: weapon %x, %d models%s", w, n, g_p2Tree ? ", animated" : "");
   }
   if (g_p2Tree) p2_gun_animate(ps);
