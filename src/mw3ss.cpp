@@ -518,11 +518,9 @@ using PtrFn_t = void (*)(void*);
 bool g_split = false;
 int g_splitMode = 0;  // 1: player 1 top half only, 2: + player 2 view in one frontend pass (B), 3: separate pass (A)
 int g_pass = 0;  // 1 while player 1's view draws, 2 while player 2's
-bool g_p2Ents = false;  // "!ents 1": per-view entity fix-ups (steps 7-13 of the plan), off while they crash
-BytePatch g_noExtraCam{0x1400837b4, {0x31, 0xC0, 0x90, 0x90, 0x90}, 5, {}, false};  // extra camera would use view slot 1
+uint8_t g_savedExtraCam[0x80];  // the level's own extra-camera settings (0x14054ce60..), restored when split ends
 int g_savedViewport[4];
 bool g_viewportSaved = false;
-alignas(16) uint8_t g_rd2[0x4f18];
 
 int vid_w() { return at<int>(0x14064fe4c); }
 int vid_h() { return at<int>(0x14064fe50); }
@@ -537,7 +535,11 @@ void set_split(int mode) {
   } else if (g_viewportSaved) {
     memcpy(reinterpret_cast<void*>(va(0x14054de30)), g_savedViewport, sizeof g_savedViewport);
   }
-  set_patch(g_noExtraCam, on);
+  if (on) {
+    memcpy(g_savedExtraCam, reinterpret_cast<void*>(va(0x14054ce60)), sizeof g_savedExtraCam);
+  } else {
+    memcpy(reinterpret_cast<void*>(va(0x14054ce60)), g_savedExtraCam, sizeof g_savedExtraCam);
+  }
   g_split = on;
   logf("split screen mode %d", mode);
 }
@@ -562,57 +564,72 @@ bool p2_eye(float eye[3], float angles[3]) {
   return true;
 }
 
-void draw_p2_view(int drawType) {
-  static int calls = 0;
-  const bool trace = calls++ < 2;
-  int step = 0;
-#define P2STEP() do { if (trace) logf("p2 step %d", ++step); } while (0)
-  float eye[3], ang[3];
-  if (!p2_eye(eye, ang)) return;
-  const int W = vid_w(), H = vid_h();
-  uint8_t* rd = g_rd2;
-  memcpy(rd, reinterpret_cast<void*>(va(0x140534e48)), sizeof g_rd2);
-  int* rect = reinterpret_cast<int*>(rd);
-  rect[0] = 0; rect[1] = H / 2; rect[2] = W; rect[3] = H - H / 2;
-  float* f = reinterpret_cast<float*>(rd);
-  f[5] = f[4] * rect[3] / rect[2];  // same horizontal FOV as player 1, vertical cut to the half
-  memcpy(rd + 0x18, eye, 12);
-  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, reinterpret_cast<float*>(rd + 0x24));
-  memcpy(rd + 0x4c, eye, 12);
-  rd[0x4f00] = 0;
-  *reinterpret_cast<int*>(rd + 0x4f10) = 0;
-  const int time = *reinterpret_cast<int*>(rd + 0x58);
+// Player 2's view is drawn by the game's own picture-in-picture camera ("extra camera", CG_DrawExtraCam 0x1400541f0),
+// moved to the bottom half: the renderer draws one 3D view per frontend pass, and the extra camera is the stock way to
+// add a second one (reports/08-m3-second-view-crash.md). SCR_DrawScreenField runs it after player 1's view when
+// 0x14054ce60 is set.
 
-P2STEP();   if (g_splitMode == 3) reinterpret_cast<Void_t>(va(0x1401d3360))();  // R_EndFrontEnd (as the extra camera does)
-  at<void*>(0x14050bdf8) = rd;                   // cg current refdef
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1401d6a00))(0);  // R_ClearScene: per-view visibility only
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1400e07c0))(0);  // FX begin view
-P2STEP();   reinterpret_cast<SetupRefdef_t>(va(0x1401d8a20))(rd, 1.0f);
-  if (g_splitMode == 3) {
-    P2STEP();     reinterpret_cast<Void_t>(va(0x1401d3980))();  // R_BeginFrontEnd
-    P2STEP();     reinterpret_cast<PtrFn_t>(va(0x140193800))(reinterpret_cast<void*>(va(0x140539d78)));
+void pip_setup() {
+  float eye[3], ang[3], axis[9];
+  if (!p2_eye(eye, ang)) {
+    at<uint8_t>(0x14054ce60) = 0;
+    return;
   }
-  // View-dependent entities: drop player 1's view weapon/arms, re-add bodies so player 1 is visible to player 2.
-  if (g_p2Ents) {
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1401d68e0))(0x7ff);
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1401d68e0))(0x7fe);
-P2STEP();   reinterpret_cast<Void_t>(va(0x1401d86e0))();
-P2STEP();   reinterpret_cast<Void_t>(va(0x140054d90))();
-P2STEP();   reinterpret_cast<IntIntFn_t>(va(0x1401d5ee0))(1, 0);
-P2STEP();   reinterpret_cast<IntIntFn_t>(va(0x140054de0))(0, 1);
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1401d68e0))(1);  // hide player 2's own body
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, axis);
+  at<uint8_t>(0x14054ce60) = 1;  // extra camera on
+  at<uint8_t>(0x14054ce61) = 1;  // own refdef (0x140547f48), not player 1's
+  at<uint8_t>(0x14054ce62) = 0;  // no blend
+  at<int>(0x14054ced8) = 0x7ff;  // no entity to follow: use the origin and axis below
+  float* f = reinterpret_cast<float*>(va(0x14054ce6c));
+  memcpy(f, eye, 12);                                       // ce6c origin
+  for (int i = 0; i < 3; i++) {
+    f[3 + i] = -axis[3 + i];                                // ce78 right (= -left)
+    f[6 + i] = axis[i];                                     // ce84 forward
+    f[9 + i] = axis[6 + i];                                 // ce90 up
   }
-  const float fxScale = reinterpret_cast<FloatFn_t>(va(0x1401aa640))();
-P2STEP();   reinterpret_cast<FxAddView_t>(va(0x1400e0c00))(0, rd, reinterpret_cast<float*>(rd + 0x10), fxScale, at<uint8_t>(0x140547920));
-P2STEP();   reinterpret_cast<Void_t>(va(0x1401d6ec0))();
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1400e0d30))(0);
-  int idx = 0;
-P2STEP();   reinterpret_cast<AllocViewInfo_t>(va(0x1401d7780))(&idx);
-P2STEP();   reinterpret_cast<IntFn_t>(va(0x1401c5010))(time);
-P2STEP();   reinterpret_cast<RenderScene_t>(va(0x1401d83a0))(0, rd, idx, 1.0f, drawType);
-  at<void*>(0x14050bdf8) = reinterpret_cast<void*>(va(0x140534e48));
-  static int n = 0;
-  if (n++ % 300 == 0) logf("p2 view idx %d eye %.0f %.0f %.0f yaw %.0f", idx, eye[0], eye[1], eye[2], ang[1]);
+  at<float>(0x14054ceb8) = at<float>(0x140534e48 + 0x48);   // zNear
+  at<float>(0x14054cebc) = 0.f;                             // extra blur
+  at<float>(0x14054cec0) = 1.f;                             // scale
+  memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
+  // Same colour grading (vision set) as player 1: copy player 1's vision block 0x140546ae8 over the extra camera's.
+  memcpy(reinterpret_cast<void*>(va(0x14054cee0)), reinterpret_cast<void*>(va(0x140546ae8)), 0xe38);
+}
+
+// Patched calls inside CG_DrawExtraCam:
+void hook_pip_viewport(int lc) {  // 0x14005437e: viewport from the script's PiP rect -> bottom half instead
+  reinterpret_cast<IntFn_t>(va(0x140054a00))(lc);
+  if (!g_split) return;
+  const int w = vid_w(), h = vid_h();
+  int* vp = reinterpret_cast<int*>(va(0x14054de30));
+  vp[0] = 0; vp[1] = h / 2; vp[2] = w; vp[3] = h - h / 2;
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    logf("pip viewport %dx%d (virtual %dx%d, render %u/%u)", w, h, vid_w(), vid_h(), at<unsigned>(0x141888670),
+         at<unsigned>(0x141888678));
+  }
+}
+
+using CalcFovTan_t = void (*)(float fov, float aspect, float* tx, float* ty);
+void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546a6: same horizontal FOV as player 1
+  if (!g_split) {
+    reinterpret_cast<CalcFovTan_t>(va(0x1402bbf30))(fov, aspect, tx, ty);
+    return;
+  }
+  *tx = at<float>(0x140534e58);
+  *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
+}
+
+void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, but not player 2's own
+  auto orig = reinterpret_cast<IntIntFn_t>(va(0x140054de0));
+  if (!g_split) {
+    orig(lc, flag);
+    return;
+  }
+  const uint8_t b = at<uint8_t>(0x14054ed34);
+  at<uint8_t>(0x14054ed34) = b & ~1;
+  orig(lc, flag);
+  at<uint8_t>(0x14054ed34) = b;
 }
 
 void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
@@ -623,10 +640,12 @@ void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
   }
   int* vp = reinterpret_cast<int*>(va(0x14054de30));
   vp[0] = 0; vp[1] = 0; vp[2] = vid_w(); vp[3] = vid_h() / 2;
+  if (g_splitMode >= 2) {
+    pip_setup();
+    if (at<uint8_t>(0x14054ce60)) drawType = 1;  // what SCR passes when an extra camera follows
+  }
   g_pass = 1;
   orig(lc, a2, a3, drawType);
-  g_pass = 2;
-  if (g_splitMode >= 2) draw_p2_view(drawType);
   g_pass = 0;
 }
 
@@ -656,18 +675,13 @@ void hook_draw_2d(int lc, float* org, float* axis) {
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
-// A view whose rectangle changed makes the game take the device from the render thread (0x1401d3950), which
-// deadlocks in the middle of a frame. Player 2's view slot is not in use by the render thread yet, so skip it there.
-void hook_viewport_grab() {
-  if (g_split && g_pass == 2) return;
-  reinterpret_cast<Void_t>(va(0x1401d3950))();
-}
-
 bool install_m3() {
   bool ok = patch_call(0x140083793, 0x140068ed0, reinterpret_cast<void*>(hook_draw_active_frame));
   ok = patch_call(0x14006b83f, 0x140068a80, reinterpret_cast<void*>(hook_calc_fov)) && ok;
   ok = patch_call(0x1401d772f, 0x140039f40, reinterpret_cast<void*>(hook_draw_2d)) && ok;
-  ok = patch_call(0x1401d89a6, 0x1401d3950, reinterpret_cast<void*>(hook_viewport_grab)) && ok;
+  ok = patch_call(0x14005437e, 0x140054a00, reinterpret_cast<void*>(hook_pip_viewport)) && ok;
+  ok = patch_call(0x1400546a6, 0x1402bbf30, reinterpret_cast<void*>(hook_pip_fov)) && ok;
+  ok = patch_call(0x140054835, 0x140054de0, reinterpret_cast<void*>(hook_pip_bodies)) && ok;
   return ok;
 }
 
@@ -693,8 +707,6 @@ void mod_command(char* line) {
     g_p2.forcedIndex = arg ? atoi(arg) : -1;
     g_p2.index = g_p2.forcedIndex >= 0 ? g_p2.forcedIndex : -1;
     logf("player 2 pad set to %d", g_p2.forcedIndex);
-  } else if (!strcmp(line, "!ents")) {
-    g_p2Ents = arg && *arg == '1';
   } else if (!strcmp(line, "!split")) {
     set_split(arg ? atoi(arg) : 0);
   } else {
