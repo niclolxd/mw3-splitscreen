@@ -2408,8 +2408,8 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
 }
 
 // Equipment (claymores, C4, air support, ...) around one small D-pad: every item sits at the direction that selects it,
-// with its count. Drawn only when there is something on it, as far right as fits before edge; cy: middle of the D-pad.
-void draw_equipment(uintptr_t ps, float edge, float cy) {
+// with its count. Drawn only when there is something on it. cx, cy: middle of the D-pad.
+void draw_equipment(uintptr_t ps, float cx, float cy) {
   static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};  // slots: up, down, left, right
   const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f}, dim[4] = {1, 1, 1, 0.28f};
   uint32_t weapon[4] = {};
@@ -2423,10 +2423,7 @@ void draw_equipment(uintptr_t ps, float edge, float cy) {
     any |= weapon[i] != 0;
   }
   if (!any) return;
-  float reach = 12 + 2 + 10;  // an item above or below, with its count
-  if (weapon[3]) reach = 11 + (reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(weapon[3], 0) ? 36.f : 24.f) + 2 + 10;
-  const float cx = edge - reach;
-  const float s = 5.f;
+  const float s = 6.f;
   hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
   for (int i = 0; i < 4; i++) {
     const uint32_t w = weapon[i];
@@ -2436,13 +2433,13 @@ void draw_equipment(uintptr_t ps, float edge, float cy) {
     if (!w) continue;
     void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, 0);
     const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, 0) != 0;
-    const float h = wide ? 18.f : 24.f, width = wide ? 36.f : 24.f, off = 11.f;
+    const float h = wide ? 22.f : 29.f, width = wide ? 44.f : 29.f, off = 13.f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
     const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
     if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, width, h, 0, 0, 1, 1, c, icon);
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
-    const float t = 0.28f;
+    const float t = 0.33f;
     if (dx[i] < 0) hud_text(n, x - hud_width(n, t) - 3, cy + 5, t, c);
     else hud_text(n, x + width + 2, y + h - 2, t, c);
   }
@@ -2607,7 +2604,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   draw_grenades(ps, right, bottom - 74);
   const int w = at<int>(ps + 0x330);
-  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 114, bottom - 62);
+  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172, bottom - 62);
   const float white[4] = {1, 1, 1, 0.85f};
   const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
   const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
@@ -2622,15 +2619,12 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   if (!label[0]) weapon_label(w, label, 48);
   if (at<int>(weapon_def(w) + 0x60) != 0 && !reserve) snprintf(ammo, sizeof ammo, "%d", clip);  // equipment: just how many
   else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
-  float used = 106;  // width of the grenades
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
     const float a = hud_width(ammo, 0.5f), l = hud_width(label, 0.35f);
     hud_text(ammo, right - a, bottom - 22, 0.5f, white);
     hud_text(label, right - l, bottom - 50, 0.35f, white);
-    if (a > used) used = a;
-    if (l > used) used = l;
   }
-  draw_equipment(ps, right - used - 8, bottom - 62);
+  draw_equipment(ps, right - 172, bottom - 62);
 }
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
