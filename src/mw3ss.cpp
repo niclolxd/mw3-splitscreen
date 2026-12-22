@@ -448,6 +448,7 @@ float g_stepUp = 0.f;
 int g_smear = 0;  // "!smear MODE X Y W H ID": 0 off (not usable yet, it turned player 1's half black)
 float g_smearAt[4] = {0.f, 0.5f, 1.f, 0.5f};
 int g_smearId = 1;
+float g_remoteBlur = 1.6f;  // "!dronelook BLUR"
 #ifdef MW3SS_TEST
 bool g_testThermal = false;
 #endif
@@ -793,7 +794,8 @@ void pad_poll() {
   float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
   p2_aim_assist(p, lookYaw, lookPitch, step);
-  if (g_p2Remote) lookYaw = lookPitch = 0;  // the stick steers the missile instead
+  // in the missile the stick steers; in the drone before that it looks around
+  if (g_p2Remote && at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 2)) lookYaw = lookPitch = 0;
   if (at<uintptr_t>(0x141140c30)) {
     const float speed = p2_stun(at<uintptr_t>(0x141140c30) + 0xb0d8, nullptr, nullptr);
     lookYaw *= speed;
@@ -1965,7 +1967,8 @@ void pip_setup() {
   }
   at<float>(0x14054ceb8) = at<float>(0x140534e48 + 0x48);   // zNear
   p2_fx_frame();
-  at<float>(0x14054cebc) = g_fx.blur;                       // extra blur
+  // extra blur; a little in the drone and missile, where player 1 gets a smeared picture (see p2_thermal_smear)
+  at<float>(0x14054cebc) = g_p2Remote && g_remoteBlur > g_fx.blur ? g_remoteBlur : g_fx.blur;
   at<float>(0x14054cec0) = 1.f;                             // scale
   memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
   p2_vision();  // colour grading
@@ -2918,7 +2921,13 @@ using RawText_t = void*(__fastcall*)(const char* s, int max, void* font, float x
 using RawWidth_t = int(__fastcall*)(const char* s, int max, void* font, int style);
 RawText_t g_origText = nullptr;
 RawWidth_t g_origWidth = nullptr;
-float button_height(void* font) { return at<int>(reinterpret_cast<uintptr_t>(font) + 8) * 0.95f; }  // at text scale 1
+float button_height(void* font) { return at<int>(reinterpret_cast<uintptr_t>(font) + 8) * 1.12f; }  // at text scale 1
+// Where the font draws its capitals, from the line and at text scale 1: middle and height (glyph: +3 top, +6 height).
+void capital_place(void* font, float* middle, float* height) {
+  const uintptr_t glyph = at<uintptr_t>(reinterpret_cast<uintptr_t>(font) + 0x20) + ('B' - 0x20) * 0x18;
+  *height = at<uint8_t>(glyph + 6);
+  *middle = at<int8_t>(glyph + 3) + *height / 2;
+}
 float button_room(char id, void* font) { return button_height(font) * (button_aspect(id) + 0.12f); }
 
 int __fastcall hook_text_width(const char* s, int max, void* font, int style) {  // 0x1401b80f0
@@ -2954,9 +2963,11 @@ void* __fastcall hook_text(const char* s, int max, void* font, float x, float y,
     }
     if (!m || !m[1]) break;
     const char id = m[1];
-    const float h = button_height(font) * sy, cap = at<int>(reinterpret_cast<uintptr_t>(font) + 8) * 0.48f * sy;
+    const float h = button_height(font) * sy;
+    float middle, tall;
+    capital_place(font, &middle, &tall);
     const int size = h < 8 ? 8 : h > 120 ? 120 : int(h + 0.5f);
-    const float left = floorf(x + button_height(font) * sx * 0.06f + 0.5f), top = floorf(y - cap / 2 - size / 2.f + 0.5f);
+    const float left = floorf(x + button_height(font) * sx * 0.06f + 0.5f), top = floorf(y + middle * sy - size / 2.f + 0.5f);
     const float alpha = rgba ? rgba[3] : 1.f;
     const ButtonPic& p = button_pic(id, size);
     for (int i = 0; i < p.n; i++) {
@@ -2968,9 +2979,9 @@ void* __fastcall hook_text(const char* s, int max, void* font, float x, float y,
       static const float green[3] = {0.45f, 0.9f, 0.35f}, red[3] = {1, 0.38f, 0.33f}, blue[3] = {0.4f, 0.65f, 1}, yellow[3] = {1, 0.85f, 0.25f},
                          white[3] = {0.95f, 0.96f, 1};
       const float* t = id == 'A' ? green : id == 'B' ? red : id == 'C' ? blue : id == 'D' ? yellow : white;
-      const float c[4] = {t[0], t[1], t[2], alpha}, k = label[1] ? 0.62f : 0.95f;
+      const float c[4] = {t[0], t[1], t[2], alpha}, k = label[1] ? 0.7f : 1.f;
       const float w = g_origWidth(label, 0, font, 0) * sx * k;
-      g_origText(label, 0x7fffffff, font, left + (size * button_aspect(id) - w) / 2, top + size / 2.f + cap * k / 2, sx * k, sy * k, 0, c, 0, -1, 0);
+      g_origText(label, 0x7fffffff, font, left + (size * button_aspect(id) - w) / 2, top + size / 2.f - middle * sy * k, sx * k, sy * k, 0, c, 0, -1, 0);
     }
     x += button_room(id, font) * sx;
     s = m + 2;
@@ -3361,8 +3372,8 @@ void draw_p2_messages(float top, float w, float h) {  // texts the mission shows
 
 bool p1_remote() { return (at<uint32_t>(0x14052a084 + 0x10) & 2) || (at<uint32_t>(0x14052a084 + 0x14) & 4); }
 
-// Thermal pictures smear: the last picture is mixed into the new one (0x140069ca0, 0x14005f700). Same for player 2's half,
-// with the game's functions for a part of the screen (0..1: left, top, width, height; then which player's timer).
+// Thermal pictures smear: the last picture is mixed into the new one (0x140069ca0, 0x14005f700). Tried for player 2 with the
+// game's functions for a part of the screen; the extra camera's picture is not in the buffer they save, so it is off.
 void p2_thermal_smear() {
   static bool have = false;
   if (!at<uint8_t>(0x14054dd18) || !g_smear) {
@@ -3377,6 +3388,11 @@ void p2_thermal_smear() {
   have = true;
 }
 
+void hook_pip_2d_begin() {  // inside 0x1401d81e0: the start of the extra camera's own 2D steps
+  reinterpret_cast<Void_t>(va(0x1401d2930))();
+  if (g_split && g_local) p2_thermal_smear();
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -3384,7 +3400,6 @@ void draw_p2_hud() {
   const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
   const float white[4] = {1, 1, 1, 0.85f};
 
-  p2_thermal_smear();
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
   if (!g_menu.open) draw_partner_tags(ps, y0);
@@ -4463,6 +4478,8 @@ void mod_command(char* line) {
 #ifdef MW3SS_TEST
   } else if (!strcmp(line, "!sndtest")) {
     g_sndTest = arg ? atoi(arg) : 0;
+  } else if (!strcmp(line, "!dronelook") && arg) {
+    g_remoteBlur = float(atof(arg));
   } else if (!strcmp(line, "!smear")) {
     if (arg) sscanf(arg, "%d %f %f %f %f %d", &g_smear, &g_smearAt[0], &g_smearAt[1], &g_smearAt[2], &g_smearAt[3], &g_smearId);
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
@@ -4634,6 +4651,7 @@ DWORD WINAPI init(void*) {
   for (const uintptr_t site : {0x14004fd2dull, 0x14004fd97ull, 0x14004fdc1ull, 0x14004fe3aull, 0x140052079ull, 0x140051d21ull})
     keys = patch_call(site, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) && keys;
   logf("prompt keys: %s", keys ? "ok" : "FAILED");
+  logf("thermal smear: %s", patch_call(0x1401d822d, 0x1401d2930, reinterpret_cast<void*>(hook_pip_2d_begin)) ? "ok" : "FAILED");
   logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
