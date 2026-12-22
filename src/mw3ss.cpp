@@ -719,6 +719,7 @@ void set_split(int mode) {
 // the view by itself (scripts, vehicles, death), in which case its angles are used.
 struct EyeSample {
   float pos[3];
+  float ang[3];
   LARGE_INTEGER t;
 };
 EyeSample g_eyePrev{}, g_eyeCur{};
@@ -730,7 +731,14 @@ double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   return double(b.QuadPart - a.QuadPart) / double(f.QuadPart);
 }
 
+bool g_camTest = false;  // "!camtest 1": draw player 2.s half from player 1.s exact eye and angles (checks the projection)
 bool p2_eye(float eye[3], float angles[3]) {
+  if (g_camTest) {
+    const float* org = reinterpret_cast<const float*>(va(0x140534e48 + 0x18));
+    const float* a = reinterpret_cast<const float*>(va(0x140539d60));
+    for (int i = 0; i < 3; i++) { eye[i] = org[i]; angles[i] = a[i]; }
+    return true;
+  }
   if (g_local && at<int>(0x142530ac8) == 4) {
     if (!at<uintptr_t>(0x141140c30)) return false;
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -739,11 +747,12 @@ bool p2_eye(float eye[3], float angles[3]) {
     float pos[3] = {o[0], o[1], o[2] + at<float>(ps + 0x11c)};
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (!g_eyeHave || memcmp(pos, g_eyeCur.pos, sizeof pos)) {  // a new server update
+    if (!g_eyeHave || memcmp(pos, g_eyeCur.pos, sizeof pos) || memcmp(a, g_eyeCur.ang, 12)) {  // a new server update
       float d2 = 0;
       for (int i = 0; i < 3; i++) d2 += (pos[i] - g_eyeCur.pos[i]) * (pos[i] - g_eyeCur.pos[i]);
-      g_eyePrev = (!g_eyeHave || d2 > 256.f * 256.f) ? EyeSample{{pos[0], pos[1], pos[2]}, now} : g_eyeCur;  // snap on teleport
-      g_eyeCur = EyeSample{{pos[0], pos[1], pos[2]}, now};
+      const EyeSample s{{pos[0], pos[1], pos[2]}, {a[0], a[1], a[2]}, now};
+      g_eyePrev = (!g_eyeHave || d2 > 256.f * 256.f) ? s : g_eyeCur;  // snap on teleport
+      g_eyeCur = s;
       g_eyeHave = true;
     }
     const double span = seconds_between(g_eyePrev.t, g_eyeCur.t);
@@ -751,7 +760,8 @@ bool p2_eye(float eye[3], float angles[3]) {
     if (f > 1) f = 1;
     for (int i = 0; i < 3; i++) eye[i] = float(g_eyePrev.pos[i] + (g_eyeCur.pos[i] - g_eyePrev.pos[i]) * f);
 
-    angles[0] = a[0]; angles[1] = a[1]; angles[2] = a[2];
+    for (int i = 0; i < 3; i++)  // the server.s angles, smoothed the same way (scripted moves, vehicles, death)
+      angles[i] = float(g_eyePrev.ang[i] + norm180(g_eyeCur.ang[i] - g_eyePrev.ang[i]) * f);
     if (g_p2.angInit && at<int>(ps + 4) < 6) {  // alive: use our own look angles (same math the server uses)
       const float* delta = reinterpret_cast<const float*>(ps + 0x60);
       float pitch = norm180(g_p2.pitch + delta[0]);
@@ -1039,7 +1049,21 @@ void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
   g_origSvAddCmd(cl, text);
 }
 
+typedef void(__fastcall* FireWeapon_t)(uintptr_t ent, int seed);
+FireWeapon_t g_origFire = nullptr;
+void __fastcall hook_fire(uintptr_t ent, int seed) {  // debug: shot seeds and aim
+  if (g_logSvCmd) {
+    const uintptr_t gc = at<uintptr_t>(ent + 0x110);
+    logf("fire ent %llx seed %d gun %.2f %.2f view %.2f %.2f spreadScale %.2f ads %.2f", (unsigned long long)ent, seed,
+         gc ? at<float>(gc + 0xae18) : 0.f, gc ? at<float>(gc + 0xae1c) : 0.f, gc ? at<float>(gc + 0x10c) : 0.f,
+         gc ? at<float>(gc + 0x110) : 0.f, gc ? at<float>(gc + 0xae44) : 0.f, gc ? at<float>(gc + 0x338) : 0.f);
+  }
+  g_origFire(ent, seed);
+}
+
 bool install_svcmd() {
+  static const uint8_t fire[] = {0x40, 0x55, 0x53, 0x56, 0x57};
+  if (!(g_origFire = reinterpret_cast<FireWeapon_t>(detour(0x14016bf50, fire, sizeof fire, reinterpret_cast<void*>(hook_fire))))) return false;
   static const uint8_t prologue[] = {0x48, 0x89, 0x74, 0x24, 0x18};
   g_origSvAddCmd = reinterpret_cast<SvAddCmd_t>(detour(0x14026b810, prologue, sizeof prologue, reinterpret_cast<void*>(hook_sv_add_cmd)));
   return g_origSvAddCmd != nullptr;
@@ -1159,6 +1183,8 @@ void mod_command(char* line) {
     logf("fake pad %s: %04x %d %d %d %d %d %d", g_p2.fake ? "on" : "off", bt, lx, ly, rx, ry, lt, rt);
   } else if (!strcmp(line, "!cbuflog")) {
     g_logCbuf = arg && *arg == '1';
+  } else if (!strcmp(line, "!camtest")) {
+    g_camTest = arg && *arg == '1';
   } else if (!strcmp(line, "!svcmdlog")) {
     g_logSvCmd = arg && *arg == '1';
   } else if (!strcmp(line, "!pad")) {
