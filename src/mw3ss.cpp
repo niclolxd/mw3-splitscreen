@@ -5057,7 +5057,7 @@ void lobby_draw() {  // under the picture of the map
     box(x0, y, 4, 40, l.ready[p] ? green : here ? bar : red);
     snprintf(s, sizeof s, "PLAYER %d", p + 1);
     text(s, x0 + 14, y + 18, 0.4f, white);
-    const char* device = p == 0 ? (pad1 ? "Controller" : "Keyboard and mouse") : !here ? "Connect a controller" : ps2 ? (g_hid.name[0] ? g_hid.name : "PlayStation controller") : "Xbox controller";
+    const char* device = p == 0 ? (pad1 ? "Xbox controller" : "Keyboard and mouse") : !here ? "Connect a controller" : ps2 ? (g_hid.name[0] ? g_hid.name : "PlayStation controller") : "Xbox controller";
     text(device, x0 + 14, y + 35, 0.31f, here ? grey : red);
     if (l.ready[p]) right("READY", x0 + w0 - 12, y + 27, 0.46f, green);
     else if (p == 0) right(l.chosen ? "Not ready" : "Choosing", x0 + w0 - 12, y + 27, 0.36f, grey);
