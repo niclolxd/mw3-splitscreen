@@ -3036,8 +3036,15 @@ const char* button_mark(const char* name, bool ps) {
       {"L3", "\x01""m", "\x01""m"}, {"LS", "\x01""m", "\x01""m"}, {"R3", "\x01""n", "\x01""n"}, {"RS", "\x01""n", "\x01""n"},
       {"D-PAD UP", "\x01""u", "\x01""u"}, {"D-PAD DOWN", "\x01""v", "\x01""v"}, {"D-PAD LEFT", "\x01""w", "\x01""w"}, {"D-PAD RIGHT", "\x01""x", "\x01""x"},
       {"CREATE", "\x01""y", "\x01""z"}, {"BACK", "\x01""y", "\x01""z"}};
+  char plain[32];  // IW-Pad colours its names: "^5X^7"
+  size_t n = 0;
+  for (const char* s = name; *s && n + 1 < sizeof plain; s++) {
+    if (*s == '^' && s[1] >= '0' && s[1] <= ';') s++;
+    else plain[n++] = *s;
+  }
+  plain[n] = 0;
   for (const auto& m : marks)
-    if (!_stricmp(name, m.name)) return ps ? m.ps : m.xbox;
+    if (!_stricmp(plain, m.name)) return ps ? m.ps : m.xbox;
   return name;
 }
 
