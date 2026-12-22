@@ -465,6 +465,9 @@ bool p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
 bool ready_shown(int player) { return g_readyShown[player] && GetTickCount() - g_readyShown[player] < 250; }
 bool g_p1Ready = false;      // player 1 readied up with B: told to the mission in the server frame
+#ifdef MW3SS_TEST
+int g_p1Key = 0;  // "!p1key N": a key event of player 1 for the mission
+#endif
 // Player 1 plays on a controller: IW-Pad sets this hold time for controllers, and 0 for the keyboard.
 bool p1_on_pad() {
   const uintptr_t dvar = at<uintptr_t>(0x14114a9d0);
@@ -1769,7 +1772,13 @@ void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
 // angles are the player's; +0x10 bit 2: eye and angles are the tag named by config string 0x125f + (+0x48) of entity
 // +0x44.
 bool g_p2Remote = false;
+struct {  // the camera's place on what it is fixed to
+  int ent = -1;
+  bool turns = false;
+  float at[3], axis[9];
+} g_mount;
 bool p2_remote_view(uintptr_t ps, float eye[3], float ang[3]) {
+  g_mount.ent = -1;
   using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
   using TagMatrix_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* axis, float* origin);
   const bool eyeOnly = at<uint32_t>(ps + 0x14) & 4, linked = at<uint32_t>(ps + 0x10) & 2;
@@ -1795,9 +1804,20 @@ bool p2_remote_view(uintptr_t ps, float eye[3], float ang[3]) {
     reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(axis, ang);
   }
   memcpy(eye, org, 12);
+  float body[9], view[9];
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(reinterpret_cast<const float*>(va(cent + 0x24)), body);
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, view);
+  for (int r = 0; r < 3; r++) {
+    g_mount.at[r] = 0;
+    for (int i = 0; i < 3; i++) g_mount.at[r] += (org[i] - at<float>(cent + 0x18 + i * 4)) * body[r * 3 + i];
+    for (int c = 0; c < 3; c++) g_mount.axis[r * 3 + c] = view[r * 3] * body[c * 3] + view[r * 3 + 1] * body[c * 3 + 1] + view[r * 3 + 2] * body[c * 3 + 2];
+  }
+  g_mount.ent = ent;
+  g_mount.turns = !eyeOnly;  // the drone's angles are the player's own
   return true;
 }
 
+float g_lastRemote[6] = {};  // eye and angles, for the moments the next thing to look through is not there yet
 bool p2_eye(float eye[3], float angles[3]) {
   if (g_camTest) {
     const float* org = reinterpret_cast<const float*>(va(0x140534e48 + 0x18));
@@ -1813,7 +1833,18 @@ bool p2_eye(float eye[3], float angles[3]) {
       frame = g_frame;
       p2_smooth(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
       const bool was = g_p2Remote;
-      g_p2Remote = p2_remote_view(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+      const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+      g_p2Remote = p2_remote_view(rps, e, a);
+      static DWORD seen = 0;
+      if (g_p2Remote) {
+        memcpy(g_lastRemote, e, 12);
+        memcpy(g_lastRemote + 3, a, 12);
+        seen = GetTickCount();
+      } else if (was && ((at<uint32_t>(rps + 0x10) & 2) || (at<uint32_t>(rps + 0x14) & 4)) && GetTickCount() - seen < 500) {
+        memcpy(e, g_lastRemote, 12);  // a missile just launched: stay with the last picture instead of player 2's feet
+        memcpy(a, g_lastRemote + 3, 12);
+        g_p2Remote = true;
+      }
       if (g_p2Remote != was) logf("p2 remote view %s", g_p2Remote ? "on" : "off");
       if (!g_p2Remote) p2_view_bob(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
       else memcpy(g_rawAng, a, 12);
@@ -2176,8 +2207,36 @@ void pip_setup() {
   at<uintptr_t>(0x14054ced0) = at<uintptr_t>(0x140547f30);  // how bodies look in it: chosen by the map
 }
 
+// The camera is set before this frame's entities have moved. Looking through one, that is a frame behind: the camera of a
+// fast missile slid back into it. Placed again once they have.
+void pip_follow() {
+  if (!g_p2Remote || !g_local || g_mount.ent < 0) return;
+  const uintptr_t cent = 0x14054ea00 + uintptr_t(g_mount.ent) * 0x1a8;
+  float e[3], axis[9], body[9];
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(reinterpret_cast<const float*>(va(cent + 0x24)), body);
+  memcpy(axis, g_ear2.axis, sizeof axis);
+  for (int c = 0; c < 3; c++) {
+    e[c] = at<float>(cent + 0x18 + c * 4);
+    for (int r = 0; r < 3; r++) {
+      e[c] += g_mount.at[r] * body[r * 3 + c];
+      if (g_mount.turns) axis[r * 3 + c] = g_mount.axis[r * 3] * body[c] + g_mount.axis[r * 3 + 1] * body[3 + c] + g_mount.axis[r * 3 + 2] * body[6 + c];
+    }
+  }
+  memcpy(g_lastRemote, e, 12);
+  memcpy(g_ear2.pos, e, 12);
+  memcpy(g_ear2.axis, axis, sizeof axis);
+  float* f = reinterpret_cast<float*>(va(0x14054ce6c));
+  memcpy(f, e, 12);
+  for (int i = 0; i < 3; i++) {
+    f[3 + i] = -axis[3 + i];
+    f[6 + i] = axis[i];
+    f[9 + i] = axis[6 + i];
+  }
+}
+
 // Patched calls inside CG_DrawExtraCam:
 void hook_pip_viewport(int lc) {  // 0x14005437e: viewport from the script's PiP rect -> bottom half instead
+  if (g_split) pip_follow();
   reinterpret_cast<IntFn_t>(va(0x140054a00))(lc);
   if (!g_split) return;
   const int w = vid_w(), h = vid_h();
@@ -2211,6 +2270,8 @@ float p2_fov() {
   if (g_p2Remote) {  // the missile camera uses the zoom of the control unit in hand
     const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const uint32_t rw = at<uint32_t>(rps + 0x330);
+    if (at<uint32_t>(rps + 0x10) & 2)  // in the missile: missileRemoteFOV
+      return at<float>(at<uintptr_t>(0x1406401b0) + 0x10) * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
     const float z = (rw & 0xff) && (at<uint32_t>(rps + 0x14) & 4)
                         ? reinterpret_cast<float(__fastcall*)(uint64_t, uint8_t)>(va(0x140022630))(rw, 0) : 0.f;
     return (z > 1.f ? z : fov) * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
@@ -3503,9 +3564,14 @@ void paint_p2_hud_menus() {
       if (!strcmp(name, want) && !(g_fx.hideMap && !strcmp(name, "minimap"))) {
         // target boxes are left out inside the extra camera's picture, which is all of player 2's half (0x140068780)
         const uint8_t extra = at<uint8_t>(0x14054ce60);
-        if (!strcmp(name, "vehiclehud")) at<uint8_t>(0x14054ce60) = 0;
+        // boxes of targets above player 2's picture would land in player 1's: drawing is limited to the half meanwhile
+        const bool boxes = !strcmp(name, "vehiclehud");
+        using Clip_t = void(__fastcall*)(int x, int y, int w, int h);
+        if (boxes) reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, vid_h() / 2, vid_w(), vid_h() - vid_h() / 2);
+        if (boxes) at<uint8_t>(0x14054ce60) = 0;
         reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
         at<uint8_t>(0x14054ce60) = extra;
+        if (boxes) reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, 0, vid_w(), vid_h());
       }
   }
   g_halfTop = 0.f;
@@ -3872,6 +3938,30 @@ void __fastcall hook_pip_thermal_colors(int index, uintptr_t scene) {  // 0x1401
 void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
 void draw_p2_hud() {
 #ifdef MW3SS_TEST
+  if (g_local && at<uintptr_t>(0x141140c30)) {  // in flight: where the cameras are against their missile, once everything has moved
+    static DWORD said = 0;
+    for (int p = 0; p < 2 && GetTickCount() - said > 250; p++) {
+      const uintptr_t mine = p ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0x14052a084;
+      if (at<uint32_t>(mine + 0x14) & 4) {
+        logf("drone p%d: view %.3f", p + 1, p ? g_p2TanX : at<float>(0x140534e58));
+        said = GetTickCount();
+      }
+      if (!(at<uint32_t>(mine + 0x10) & 2)) continue;
+      const uint32_t ent = at<uint32_t>(mine + 0x44);
+      if (ent >= 0x7ff) continue;
+      const uintptr_t c = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
+      const float* eye = p ? g_ear2.pos : reinterpret_cast<float*>(va(0x140534e60));
+      const float* fwd = p ? g_ear2.axis : reinterpret_cast<float*>(va(0x140534e6c));
+      float along = 0, all = 0;
+      for (int i = 0; i < 3; i++) {
+        const float d = eye[i] - at<float>(c + 0x18 + i * 4);
+        along += d * fwd[i];
+        all += d * d;
+      }
+      logf("flight p%d: ent %x type %d valid %x, eye is %.1f ahead of it, %.1f away, frame %d ms, view %.3f, height %.0f", p + 1, ent, at<int>(c + 0xe4), at<uint8_t>(c + 0x18c), along, sqrtf(all), at<int>(0x14052a070), p ? g_p2TanX : at<float>(0x140534e58), eye[2]);
+      said = GetTickCount();
+    }
+  }
   if (g_local && at<uintptr_t>(0x141140c30)) {  // how far each camera moves while flashed
     static float lo[2][2], hi[2][2];
     static bool was = false;
@@ -4680,6 +4770,14 @@ bool p2_script_key(int command) {
 }
 
 void shop_send_replies() {  // from the server frame
+#ifdef MW3SS_TEST
+  if (g_p1Key) {
+    char s[16];
+    snprintf(s, sizeof s, "n %d", g_p1Key);
+    g_p1Key = 0;
+    reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, s);
+  }
+#endif
   if (g_p1Ready) {
     g_p1Ready = false;
     reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, "n 80");
@@ -5509,6 +5607,10 @@ void mod_command(char* line) {
       }
   } else if (!strcmp(line, "!walklog")) {
     g_walkLog = 80;
+  } else if (!strcmp(line, "!p1key") && arg) {
+    g_p1Key = atoi(arg);
+  } else if (!strcmp(line, "!p1sel") && arg) {  // player 1 takes out a weapon they have
+    reinterpret_cast<void(__fastcall*)(int, uint32_t, int)>(va(0x140072c60))(0, uint32_t(strtoul(arg, nullptr, 16)), 0);
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
