@@ -2512,11 +2512,17 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
     hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, c);
     if (!w) continue;
     void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, mode[i]);
+    // The missile control's own picture is not loaded in Survival (it draws as dots), and its count means nothing.
+    const uintptr_t info = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
+    const char* weaponName = info ? at<const char*>(info) : nullptr;
+    const bool missile = weaponName && !strcmp(weaponName, "remote_missile_detonator");
+    if (missile) icon = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))("specialty_predator_missile", 7);
     const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, mode[i]) != 0;
     const float h = wide ? 22.f : 29.f, width = wide ? 44.f : 29.f, off = 13.f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
     const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
     if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, width, h, 0, 0, 1, 1, c, icon);
+    if (missile) continue;
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
     const float t = 0.33f;
