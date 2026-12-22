@@ -1936,7 +1936,10 @@ void half_placement(uint8_t* out) {
 void show_revive_icon(int* list, int partner, uintptr_t partnerPs) {
   if (at<int>(partnerPs + 4) != 5) return;
   for (int i = 0; i < 256 && list[0]; i++, list += 0xa8 / 4)
-    if (list[0] == 13 && list[4] == partner) list[12] |= int(0xff000000);  // alpha
+    if (list[0] == 13 && list[4] == partner) {
+      list[12] |= int(0xff000000);  // alpha
+      list[0x29] &= ~0x40;           // was: shown only while the partner is off screen
+    }
 }
 
 // Pieces of player 1's HUD replaced in split screen by draw_ammo_corner.
@@ -2300,13 +2303,18 @@ void draw_p2_script_hud(uintptr_t ps) {
   vp[0] = 0; vp[1] = int(top); vp[2] = vid_w(); vp[3] = vid_h() - int(top);
   float* fv = reinterpret_cast<float*>(view);
   fv[4] = g_p2TanX;
-  fv[5] = g_p2TanY;
+  // The height field of the area was raised to move the centre down (above), and markers use it as their vertical
+  // scale: widen the view angle by the same factor so they land where they should.
+  fv[5] = g_p2TanY * p[9] / float(vid_h() - vid_h() / 2);
   memcpy(fv + 6, g_ear2.pos, 12);
   memcpy(fv + 9, g_ear2.axis, 36);
 
   g_p2Text = true;
+  const uintptr_t self = at<uintptr_t>(0x140534dd8);  // our own entity: no marker is drawn for it
+  at<uintptr_t>(0x140534dd8) = va(0x14054ea00 + 0x1a8);
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
   paint_p2_hud_menus();
+  at<uintptr_t>(0x140534dd8) = self;
   g_p2Text = false;
 
   memcpy(view, savedView, sizeof savedView);
@@ -2362,6 +2370,19 @@ bool client_strings_ready() {
   return true;
 }
 
+// Blinded by a flashbang: the state is in each player's playerState (+0x518 kind, +0x51c start, +0x520 length); the
+// game whitens the main view only (0x14005f7c0). Same fade here.
+void draw_p2_flashed(uintptr_t ps, float top, float w, float h) {
+  const int start = at<int>(ps + 0x51c), length = at<int>(ps + 0x520);
+  const int left = start + length - at<int>(0x14052a074);
+  if (!start || length < 1 || left < 1 || left > length) return;
+  const int* def = reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518)));
+  if (!def || def[4] != 1) return;  // 1: flashed; others only blur and shake
+  const float f = def[2] > 0 && left < def[2] ? float(left) / float(def[2]) : 1.f;
+  const float white[4] = {1, 1, 1, (sinf((f - 0.5f) * 3.14159265f) + 1.f) * 0.5f};
+  hud_rect(0, top, w, h, white);
+}
+
 void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -2372,6 +2393,8 @@ void draw_p2_hud() {
   draw_health_bar(0x14052a084, y0);  // player 1
   if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
   if (!g_menu.open) draw_p2_script_hud(ps);
+
+  draw_p2_flashed(ps, y0, W, h);
 
   // Damage flash: red over the half when health drops, fading over ~0.6 s.
   static int lastHealth = 0;
