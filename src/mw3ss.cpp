@@ -4819,84 +4819,148 @@ void shop_input(const XPad& p, WORD pressed) {
   if (pressed & (X_B | X_START)) shop_key(27);
 }
 
-// ---- The lobby ----
-// Shown over the game's main menus: solo or split screen, then mode, mission, difficulty and roles, both controllers,
-// and "ready" for both players. Player 1 uses the menu keys (IW-Pad turns the controller into those), player 2 the pad.
-struct LobbyMission { const char *map, *name, *note, *role[2]; };  // role: the one the menu names, the other one
-const LobbyMission kSurvivalMaps[] = {
-    {"so_survival_mp_paris", "RESISTANCE"},       {"so_survival_mp_village", "VILLAGE"},   {"so_survival_mp_underground", "UNDERGROUND"},
-    {"so_survival_mp_dome", "DOME"},              {"so_survival_mp_bravo", "MISSION"},     {"so_survival_mp_carbon", "CARBON"},
-    {"so_survival_mp_bootleg", "BOOTLEG"},        {"so_survival_mp_mogadishu", "BAKAARA"}, {"so_survival_mp_lambeth", "FALLEN"},
-    {"so_survival_mp_alpha", "LOCKDOWN"},         {"so_survival_mp_plaza2", "ARKADEN"},    {"so_survival_mp_exchange", "DOWNTURN"},
-    {"so_survival_mp_hardhat", "HARDHAT"},        {"so_survival_mp_interchange", "INTERCHANGE"},
-    {"so_survival_mp_seatown", "SEATOWN"},        {"so_survival_mp_radar", "OUTPOST"}};
+// ---- Split screen in the game's own menus ----
+// "SPLIT SCREEN" stands under "SOLO PLAY" in the Special Ops menu and opens the same pages: mode, then the list of maps
+// or missions with their pictures. Under the picture both players are shown. Choosing a map gives the difficulty and the
+// roles where there are any, both players say they are ready, and it starts. Nothing here goes through the game's online
+// lobbies: the choice is read from the list, the game's own button is not pressed.
+struct LobbyMission { const char *map, *name, *role[2]; };  // role: the one the menu names, the other one
+const LobbyMission kSurvivalMaps[] = {  // in the order of the game's list
+    {"so_survival_mp_paris", "RESISTANCE"},   {"so_survival_mp_village", "VILLAGE"},   {"so_survival_mp_interchange", "INTERCHANGE"},
+    {"so_survival_mp_underground", "UNDERGROUND"}, {"so_survival_mp_dome", "DOME"},    {"so_survival_mp_bravo", "MISSION"},
+    {"so_survival_mp_seatown", "SEATOWN"},    {"so_survival_mp_carbon", "CARBON"},     {"so_survival_mp_bootleg", "BOOTLEG"},
+    {"so_survival_mp_hardhat", "HARDHAT"},    {"so_survival_mp_lambeth", "FALLEN"},    {"so_survival_mp_radar", "OUTPOST"},
+    {"so_survival_mp_alpha", "LOCKDOWN"},     {"so_survival_mp_plaza2", "ARKADEN"},    {"so_survival_mp_exchange", "DOWNTURN"},
+    {"so_survival_mp_mogadishu", "BAKAARA"}};
 const LobbyMission kSpecOps[] = {
     {"so_deltacamp", "STAY SHARP"},
+    {"so_milehigh_hijack", "MILEHIGH JACK"},
     {"so_zodiac2_ny_harbor", "OVER REACTOR"},
     {"so_assassin_payback", "HIT AND RUN"},
-    {"so_milehigh_hijack", "MILEHIGH JACK"},
-    {"so_rescue_hijack", "HOSTAGE TAKER"},
     {"so_killspree_paris_a", "TOXIC PARADISE"},
+    {"so_timetrial_london", "FIREWALL", {"CAMERAS", "ON FOOT"}},
     {"so_stealth_warlord", "FATAL EXTRACTION"},
-    {"so_timetrial_london", "FIREWALL", "TWO PLAYERS ONLY", {"CAMERA AND TURRETS", "ON THE GROUND"}},
-    {"so_ied_berlin", "INVISIBLE THREAT", "TWO ROLES", {"BOMB SUIT", "SNIPER"}},
-    {"so_stealth_prague", "RESISTANCE MOVEMENT"},
-    {"so_heliswitch_berlin", "LITTLE BROS", "TWO ROLES", {"HELICOPTER", "ON THE GROUND"}},
+    {"so_rescue_hijack", "HOSTAGE TAKER"},
     {"so_trainer2_so_deltacamp", "CHARGES SET"},
+    {"so_stealth_prague", "RESISTANCE MOVEMENT"},
+    {"so_heliswitch_berlin", "LITTLE BROS", {"HELICOPTER", "ON FOOT"}},
+    {"so_ied_berlin", "INVISIBLE THREAT", {"BOMB SUIT", "SNIPER"}},
     {"so_jeep_paris_b", "SERVER CRASH"},
-    {"so_littlebird_payback", "SMACK TOWN", "TWO ROLES", {"ON THE GROUND", "HELICOPTER"}},
-    {"so_assault_rescue_2", "FIRE MISSION", "TWO PLAYERS ONLY", {"AC-130 GUNNER", "ON THE GROUND"}},
-    {"so_nyse_ny_manhattan", "FLOOD THE MARKET"}};
-constexpr char kSpecOpsMenu[] = "menu_xboxlive_specops";  // the menu behind "Special Ops"
-enum { LB_OFF, LB_CHOICE, LB_ROOM };
-enum { LR_MODE, LR_MISSION, LR_SKILL, LR_ROLE, LR_READY, LR_COUNT };
+    {"so_littlebird_payback", "SMACK TOWN", {"ON FOOT", "HELICOPTER"}},
+    {"so_nyse_ny_manhattan", "FLOOD THE MARKET"},
+    {"so_assault_rescue_2", "FIRE MISSION", {"AC-130 GUNNER", "ON FOOT"}}};
+enum { LR_SKILL, LR_ROLE, LR_READY, LR_COUNT };
 struct Lobby {
-  int screen = LB_OFF, row = LR_MODE, choice = 1;
-  int mode = 0, mission[2] = {0, 0}, skill = 1;
+  const LobbyMission* chosen = nullptr;  // picked in the list, being set up
+  int row = LR_READY, skill = 1;
   bool role2 = false, ready[2] = {};
   DWORD bothSince = 0;
-  bool again = false;  // the mission came from here: come back to it afterwards
 } g_lobby;
 int g_skillWas = -1;  // the game's own difficulty setting, put back afterwards
 
-const LobbyMission* lobby_list(int* count) {
-  *count = g_lobby.mode ? int(sizeof kSpecOps / sizeof kSpecOps[0]) : int(sizeof kSurvivalMaps / sizeof kSurvivalMaps[0]);
-  return g_lobby.mode ? kSpecOps : kSurvivalMaps;
+uintptr_t raw_top_menu_ptr() {
+  const int n = at<int>(0x142605050 + 0x14c0);
+  return n < 1 || n > 16 ? 0 : at<uintptr_t>(0x142605050 + 0x1440 + (n - 1) * 8);
 }
-const LobbyMission& lobby_mission() {
-  int n;
-  const LobbyMission* l = lobby_list(&n);
-  return l[g_lobby.mission[g_lobby.mode] % n];
+const char* menu_item_name(uintptr_t menu, int i) {
+  if (!menu || i < 0 || i >= *reinterpret_cast<int*>(menu + 0xb8)) return "";
+  const uintptr_t item = (*reinterpret_cast<uintptr_t**>(menu + 0xc0))[i];
+  const char* n = item ? *reinterpret_cast<const char**>(item) : nullptr;
+  return n ? n : "";
 }
-bool lobby_row_used(int row) { return row == LR_SKILL ? g_lobby.mode == 1 : row == LR_ROLE ? lobby_mission().role[0] != nullptr : true; }
-void lobby_open(int screen) {
-  if (g_lobby.screen == screen) return;
-  g_lobby.screen = screen;
-  g_lobby.row = LR_MODE;
-  g_lobby.ready[0] = g_lobby.ready[1] = false;
+int menu_cursor(uintptr_t menu) {
+  const uintptr_t window = menu ? *reinterpret_cast<uintptr_t*>(menu) : 0;
+  return window ? *reinterpret_cast<int*>(window + 0xa8) : -1;
+}
+const char* menu_focus() {
+  const uintptr_t m = raw_top_menu_ptr();
+  return menu_item_name(m, menu_cursor(m));
+}
+
+// The new button. Each button of that menu is four items (bar, two icons, text) with formulas for its own row, so the rows
+// stay and what they do moves: the row under "SOLO PLAY" gets its action, "CALLSIGN" and "BARRACKS" go one down, and
+// "STORE" makes room (it only sells online).
+constexpr char kSplitButton[] = "SPECOPS_BUTTON_LIST_3";
+void add_split_button(uintptr_t menu) {
+  static const char* const kText = "SPLIT SCREEN";
+  uintptr_t* items = *reinterpret_cast<uintptr_t**>(menu + 0xc0);
+  const int count = *reinterpret_cast<int*>(menu + 0xb8);
+  int row[4] = {-1, -1, -1, -1};  // rows 2 to 5
+  for (int i = 0; i + 3 < count; i++)
+    for (int k = 0; k < 4; k++) {
+      char name[32];
+      snprintf(name, sizeof name, "SPECOPS_BUTTON_LIST_%d", k + 2);
+      if (!strcmp(menu_item_name(menu, i), name)) row[k] = i;
+    }
+  if (row[0] < 0 || row[1] != row[0] + 4 || row[2] != row[0] + 8 || row[3] != row[0] + 12) return;
+  auto field = [&](int r, int part, size_t off) -> uintptr_t& { return *reinterpret_cast<uintptr_t*>(items[row[r] + part] + off); };
+  if (field(1, 3, 0xf0) == reinterpret_cast<uintptr_t>(kText)) return;  // done
+  for (int r = 3; r > 0; r--) {
+    field(r, 0, 0x128) = field(r - 1, 0, 0x128);                                      // action
+    for (int part = 1; part < 3; part++) field(r, part, 0x1a8) = field(r - 1, part, 0x1a8);  // when the icons show
+    field(r, 3, 0xf0) = field(r - 1, 3, 0xf0);                                        // text, or its formula
+    field(r, 3, 0x1b8) = field(r - 1, 3, 0x1b8);
+  }
+  field(1, 3, 0xf0) = reinterpret_cast<uintptr_t>(kText);
+  field(1, 3, 0x1b8) = 0;
+  menus_recalculate();
+  logf("split screen button added");
+}
+
+bool lobby_page() {
+  const char* top = raw_top_menu();
+  return g_p2Joined && !g_local && (!strcmp(top, "popmenu_specops_survival") || !strcmp(top, "popmenu_specops_mission"));
+}
+const LobbyMission* lobby_focus() {  // the map or mission the list stands on
+  const char *top = raw_top_menu(), *name = menu_focus(), *n = strstr(name, "BUTTON_LIST_");
+  const int row = n ? atoi(n + 12) : -1;
+  if (row < 0 || row > 15) return nullptr;
+  return strstr(top, "survival") ? &kSurvivalMaps[row] : &kSpecOps[row];
+}
+bool lobby_row_used(int row) {
+  const LobbyMission* m = g_lobby.chosen;
+  return row == LR_READY || (m && (row == LR_SKILL ? strncmp(m->map, "so_survival", 11) != 0 : m->role[0] != nullptr));
+}
+void lobby_reset() {
+  g_lobby.chosen = nullptr;
+  g_lobby.ready[0] = false;
   g_lobby.bothSince = 0;
-  if (screen == LB_ROOM) g_p2Joined = true;
-  logf("lobby: %s", screen == LB_ROOM ? "room" : screen == LB_CHOICE ? "choice" : "closed");
 }
 void lobby_step(int by) {  // left and right
   Lobby& l = g_lobby;
-  int n;
-  lobby_list(&n);
-  if (l.row == LR_MODE) l.mode ^= 1;
-  if (l.row == LR_MISSION) l.mission[l.mode] = (l.mission[l.mode] + by + n) % n;
   if (l.row == LR_SKILL) l.skill = (l.skill - 1 + by + 3) % 3 + 1;
   if (l.row == LR_ROLE) l.role2 = !l.role2;
   if (l.row != LR_READY) l.ready[0] = l.ready[1] = false;
 }
-bool lobby_key(int key) {  // player 1; true: the game's menus do not get it
+bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: the game's menus do not get it
   Lobby& l = g_lobby;
-  if (l.screen == LB_OFF) return false;
-  if (l.screen == LB_CHOICE) {
-    if (key == 154 || key == 155 || key == 156 || key == 157) l.choice ^= 1;
-    if (key == 13) lobby_open(l.choice ? LB_ROOM : LB_OFF);
-    if (key == 27) lobby_open(LB_OFF);
+  const char* top = raw_top_menu();
+  bool press = key == 13;
+  if (key == 200) {  // mouse: only on the list, not on the buttons at the bottom
+    POINT p;
+    RECT r;
+    const HWND w = GetForegroundWindow();
+    press = GetCursorPos(&p) && ScreenToClient(w, &p) && GetClientRect(w, &r) && p.x * 100 < r.right * 36;
+  }
+  if (!strcmp(top, "main_specops") && down && press) {
+    const char* name = menu_focus();
+    if (!strcmp(name, kSplitButton)) g_p2Joined = true;
+    else if (!strncmp(name, "SPECOPS_BUTTON_LIST_", 20)) g_p2Joined = false;  // solo play and the rest
+    return false;  // the button does what "SOLO PLAY" does
+  }
+  if (!lobby_page()) return false;
+  if (!l.chosen) {
+    if (!press) return false;
+    if (down && (l.chosen = lobby_focus())) {
+      l.row = LR_READY;
+      if (lobby_row_used(LR_ROLE)) l.row = LR_ROLE;
+      if (lobby_row_used(LR_SKILL)) l.row = LR_SKILL;
+      l.ready[0] = l.row == LR_READY;  // nothing to set up
+      logf("lobby: %s", l.chosen->map);
+    }
     return true;
   }
+  if (!down) return true;
   if (key == 154 || key == 155) {
     const int d = key == 154 ? LR_COUNT - 1 : 1;
     do l.row = (l.row + d) % LR_COUNT;
@@ -4908,159 +4972,112 @@ bool lobby_key(int key) {  // player 1; true: the game's menus do not get it
     if (l.row == LR_READY) l.ready[0] = !l.ready[0];
     else l.row = LR_READY;
   }
-  if (key == 27) {
-    if (l.ready[0]) l.ready[0] = false;
-    else {
-      g_p2Joined = false;
-      lobby_open(LB_OFF);
-    }
-  }
+  if (key == 27) lobby_reset();
   return true;
 }
-void lobby_pad(WORD pressed) {  // player 2
-  Lobby& l = g_lobby;
-  if (l.screen == LB_CHOICE && (pressed & (X_A | X_START))) lobby_open(LB_ROOM);
-  else if (l.screen == LB_ROOM) {
-    if (pressed & (X_A | X_START)) l.ready[1] = !l.ready[1];
-    if (pressed & X_B) l.ready[1] = false;
+void lobby_pad_menu(WORD pressed) {  // player 2's pad at the menus
+  if (pressed & X_START) {
+    g_p2Joined = !g_p2Joined;
+    g_lobby.ready[1] = false;
+    lobby_reset();
+    logf("player 2 %s", g_p2Joined ? "joined" : "left");
+  } else if (lobby_page()) {
+    if (pressed & X_A) g_lobby.ready[1] = !g_lobby.ready[1];
+    if (pressed & X_B) g_lobby.ready[1] = false;
   }
 }
-void lobby_frame() {  // both ready: a short countdown, then the mission
+void lobby_menus() {  // every frame at the menus
+  static char last[64] = "";
+  static bool open = false;  // the two missions for two players only are open
   Lobby& l = g_lobby;
-  if (l.screen != LB_ROOM) return;
+  const char* top = raw_top_menu();
+  if (strncmp(top, last, sizeof last - 1)) {
+    logf("main menu: %s", top[0] ? top : "-");
+    snprintf(last, sizeof last, "%s", top);
+    lobby_reset();
+  }
+  if (!strcmp(top, "main_specops")) add_split_button(raw_top_menu_ptr());
+  const bool page = lobby_page(), want = page && strstr(top, "mission");
+  if (want != open && g_origCbuf) {
+    open = want;
+    g_origCbuf(0, open ? "set solo_play 0\n" : "set solo_play 1\n");
+  }
+  if (!page) {
+    g_lobby.ready[1] = false;
+    return;
+  }
   if (!g_p2.connected) l.ready[1] = false;
-  if (!l.ready[0] || !l.ready[1]) {
+  if (!l.chosen || !l.ready[0] || !l.ready[1]) {
     l.bothSince = 0;
     return;
   }
   if (!l.bothSince) l.bothSince = GetTickCount();
   if (GetTickCount() - l.bothSince < 3000) return;
-  const LobbyMission& m = lobby_mission();
-  snprintf(g_pendingMap, sizeof g_pendingMap, "%s", m.map);
-  g_roleP2 = m.role[0] && l.role2;
-  if (l.mode == 1) {
+  snprintf(g_pendingMap, sizeof g_pendingMap, "%s", l.chosen->map);
+  g_roleP2 = l.chosen->role[0] && l.role2;
+  if (lobby_row_used(LR_SKILL))
     if (const uintptr_t skill = reinterpret_cast<DvarFind_t>(va(0x1402c3890))("g_gameskill")) {
       if (g_skillWas < 0) g_skillWas = *reinterpret_cast<int*>(skill + 0x10);
       reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, l.skill);
     }
-  }
-  l.again = true;
-  lobby_open(LB_OFF);
+  lobby_reset();
+  l.ready[1] = false;
 }
 
-void lobby_draw() {
+void lobby_draw() {  // under the picture of the map
   Lobby& l = g_lobby;
-  if (l.screen == LB_OFF) return;
-  const float W = float(vid_w()), H = float(vid_h()), k = hud_k(), left = (W - 1280 * k) / 2;
-  auto X = [&](float x) { return left + x * k; };
-  auto Y = [&](float y) { return y * k; };
-  const float dim[4] = {0, 0.02f, 0.01f, 0.82f}, white[4] = {1, 1, 1, 1}, grey[4] = {0.66f, 0.7f, 0.68f, 1}, green[4] = {0.55f, 0.95f, 0.5f, 1},
-              bar[4] = {0.45f, 0.9f, 0.4f, 0.22f}, line[4] = {0.45f, 0.9f, 0.4f, 0.7f}, card[4] = {1, 1, 1, 0.06f}, red[4] = {1, 0.45f, 0.38f, 1};
-  auto text = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, X(x), Y(y), size * k, c); };
-  auto middle = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, X(x) - hud_width(s, size * k) / 2, Y(y), size * k, c); };
-  auto box = [&](float x, float y, float w, float h, const float* c) { hud_rect(X(x), Y(y), w * k, h * k, c); };
-  hud_rect(0, 0, W, H, dim);
+  const float k = hud_k(), left = (float(vid_w()) - 1280 * k) / 2;
+  const float white[4] = {1, 1, 1, 0.95f}, grey[4] = {0.72f, 0.74f, 0.7f, 1}, green[4] = {0.62f, 0.95f, 0.5f, 1}, red[4] = {1, 0.45f, 0.38f, 1},
+              card[4] = {0.1f, 0.12f, 0.11f, 0.85f}, bar[4] = {0.45f, 0.5f, 0.43f, 0.95f}, head[4] = {0.16f, 0.19f, 0.18f, 0.95f};
+  constexpr float x0 = 778, w0 = 408;  // the width of the game's own picture
+  auto box = [&](float x, float y, float w, float h, const float* c) { hud_rect(left + x * k, y * k, w * k, h * k, c); };
+  auto text = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, left + x * k, y * k, size * k, c); };
+  auto right = [&](const char* s, float x, float y, float size, const float* c) { hud_text(s, left + x * k - hud_width(s, size * k), y * k, size * k, c); };
   const bool pad1 = p1_on_pad(), ps2 = g_p2.index < 0 && !g_p2.fake;
   char s[200];
-  if (l.screen == LB_CHOICE) {
-    middle("SPECIAL OPS", 640, 210, 0.8f, white);
-    box(440, 226, 400, 2, line);
-    static const char* const names[2] = {"SOLO", "SPLIT SCREEN"};
-    static const char* const about[2] = {"One player, the normal game", "Two players on this screen"};
-    for (int i = 0; i < 2; i++) {
-      const float y = 260.f + 96 * i;
-      box(440, y, 400, 82, i == l.choice ? bar : card);
-      if (i == l.choice) box(440, y, 4, 82, line);
-      text(names[i], 466, y + 38, 0.5f, i == l.choice ? white : grey);
-      text(about[i], 466, y + 64, 0.28f, grey);
-    }
-    snprintf(s, sizeof s, "%s SELECT     %s BACK", pad1 ? button_mark("A", false) : "ENTER", pad1 ? button_mark("B", false) : "ESC");
-    middle(s, 640, 490, 0.3f, grey);
-    return;
-  }
-  text("SPLIT SCREEN", 80, 78, 0.8f, white);
-  box(80, 92, 1120, 2, line);
-  // settings
-  int count;
-  const LobbyMission* list = lobby_list(&count);
-  const LobbyMission& m = lobby_mission();
-  static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"};
-  static const char* const rows[LR_COUNT] = {"MODE", "MISSION", "DIFFICULTY", "ROLES", "READY"};
-  float y = 116;
-  for (int i = 0; i < LR_COUNT; i++) {
-    if (!lobby_row_used(i)) continue;
-    const bool on = i == l.row;
-    box(80, y, 560, 46, on ? bar : card);
-    if (on) box(80, y, 4, 46, line);
-    if (i == LR_READY) {
-      text(l.ready[0] ? "PLAYER 1 IS READY" : "READY UP", 104, y + 32, 0.42f, l.ready[0] ? green : on ? white : grey);
-    } else {
-      text(i == LR_MISSION && !l.mode ? "MAP" : rows[i], 104, y + 31, 0.34f, on ? white : grey);
-      if (i == LR_MODE) snprintf(s, sizeof s, "%s", l.mode ? "SPEC OPS MISSION" : "SURVIVAL");
-      if (i == LR_MISSION) snprintf(s, sizeof s, "%s", m.name);
-      if (i == LR_SKILL) snprintf(s, sizeof s, "%s", skills[l.skill]);
-      if (i == LR_ROLE) snprintf(s, sizeof s, "P1 %s", m.role[l.role2 ? 1 : 0]);
-      hud_text(s, X(604) - hud_width(s, 0.36f * k), Y(y + 31), 0.36f * k, on ? white : grey);
-      if (on) text(">", 614, y + 31, 0.36f, green);
-    }
-    y += 54;
-  }
-  if (m.role[0]) {
-    snprintf(s, sizeof s, "Player 1: %s     Player 2: %s", m.role[l.role2 ? 1 : 0], m.role[l.role2 ? 0 : 1]);
-    text(s, 84, y + 16, 0.27f, grey);
-  }
-  // all maps, the chosen one lit
-  const int chosen = l.mission[l.mode] % count, from = chosen < 5 ? 0 : chosen > count - 6 ? (count > 10 ? count - 10 : 0) : chosen - 5;
-  for (int i = from; i < count && i < from + 10; i++) {
-    const float yy = 116 + 32.f * float(i - from);
-    if (i == chosen) box(690, yy, 510, 30, bar);
-    text(list[i].name, 706, yy + 22, 0.33f, i == chosen ? white : grey);
-    if (list[i].note) hud_text(list[i].note, X(1188) - hud_width(list[i].note, 0.24f * k), Y(yy + 21), 0.24f * k, i == chosen ? green : grey);
-  }
+  float y = 438;
   // the two players
   for (int p = 0; p < 2; p++) {
-    const float x = 80 + 570.f * float(p), top = 470;
     const bool here = p == 0 || g_p2.connected;
-    box(x, top, 550, 150, card);
-    box(x, top, 550, 3, l.ready[p] ? green : here ? line : red);
+    box(x0, y, w0, 40, card);
+    box(x0, y, 4, 40, l.ready[p] ? green : here ? bar : red);
     snprintf(s, sizeof s, "PLAYER %d", p + 1);
-    text(s, x + 22, top + 42, 0.5f, white);
-    const char* device = p == 0 ? (pad1 ? "Controller" : "Keyboard and mouse") : !here ? "No controller found: connect one" : ps2 ? (g_hid.name[0] ? g_hid.name : "PlayStation controller") : "Xbox controller";
-    text(device, x + 22, top + 74, 0.32f, here ? grey : red);
-    if (l.ready[p]) text("READY", x + 22, top + 122, 0.55f, green);
-    else if (p == 1 && here) {
+    text(s, x0 + 14, y + 18, 0.4f, white);
+    const char* device = p == 0 ? (pad1 ? "Controller" : "Keyboard and mouse") : !here ? "Connect a controller" : ps2 ? (g_hid.name[0] ? g_hid.name : "PlayStation controller") : "Xbox controller";
+    text(device, x0 + 14, y + 35, 0.31f, here ? grey : red);
+    if (l.ready[p]) right("READY", x0 + w0 - 12, y + 27, 0.46f, green);
+    else if (p == 0) right(l.chosen ? "Not ready" : "Choosing", x0 + w0 - 12, y + 27, 0.36f, grey);
+    else if (here) {
       snprintf(s, sizeof s, "Press %s when ready", button_mark("A", ps2));
-      text(s, x + 22, top + 120, 0.36f, white);
-    } else if (p == 0) text("Not ready", x + 22, top + 120, 0.36f, white);
+      right(s, x0 + w0 - 12, y + 27, 0.36f, white);
+    }
+    y += 44;
   }
+  // what player 1 sets up
   if (l.bothSince) {
     const int left3 = 3 - int((GetTickCount() - l.bothSince) / 1000);
     snprintf(s, sizeof s, "STARTING IN %d", left3 < 1 ? 1 : left3);
-    middle(s, 640, 660, 0.55f, green);
-  } else {
-    snprintf(s, sizeof s, "%s CHOOSE     %s SELECT     %s BACK", pad1 ? "D-PAD" : "ARROW KEYS", pad1 ? button_mark("A", false) : "ENTER",
-             pad1 ? button_mark("B", false) : "ESC");
-    middle(s, 640, 660, 0.3f, grey);
+    box(x0, y, w0, 34, head);
+    text(s, x0 + (w0 - hud_width(s, 0.42f * k) / k) / 2, y + 24, 0.42f, green);
+  } else if (l.chosen) {
+    static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"};
+    for (int i = 0; i < LR_COUNT; i++) {
+      if (!lobby_row_used(i)) continue;
+      const bool on = i == l.row;
+      box(x0, y, w0, 28, on ? bar : head);
+      if (i == LR_READY) snprintf(s, sizeof s, "%s", l.ready[0] ? "WAITING FOR PLAYER 2" : "READY UP");
+      if (i == LR_SKILL) snprintf(s, sizeof s, "< %s >", skills[l.skill]);
+      if (i == LR_ROLE) snprintf(s, sizeof s, "< P1 %s, P2 %s >", l.chosen->role[l.role2 ? 1 : 0], l.chosen->role[l.role2 ? 0 : 1]);
+      if (i == LR_READY) text(s, x0 + 14, y + 21, 0.38f, on ? white : grey);
+      else {
+        text(i == LR_SKILL ? "DIFFICULTY" : "ROLES", x0 + 14, y + 21, 0.35f, on ? white : grey);
+        right(s, x0 + w0 - 12, y + 21, 0.33f, on ? white : grey);
+      }
+      y += 30;
+    }
   }
 }
 
-bool lobby_catches(int key, int down) { return g_lobby.screen != LB_OFF && (!down || lobby_key(key)); }
-void lobby_pad_menu(WORD pressed) {
-  if (g_lobby.screen == LB_OFF && (pressed & X_START)) lobby_open(LB_ROOM);
-  else lobby_pad(pressed);
-}
-// At the menus: opening Special Ops brings up the choice.
-void lobby_menus() {
-  static char last[64] = "";
-  const char* top = raw_top_menu();
-  if (strncmp(top, last, sizeof last - 1)) {
-    logf("main menu: %s", top[0] ? top : "-");
-    const bool enter = !strcmp(top, kSpecOpsMenu) && g_lobby.screen == LB_OFF && !strstr(last, "specop") && !strstr(last, "so_");
-    snprintf(last, sizeof last, "%s", top);
-    if (enter) lobby_open(LB_CHOICE);
-  }
-  lobby_frame();
-}
 // Called every frame before the screen is drawn: starts a pending split-screen mission, turns split screen on once
 // the mission runs, and cleans up when the game is back at the menus.
 void menu_frame() {
@@ -5099,19 +5116,17 @@ void menu_frame() {
         reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, g_skillWas);
         g_skillWas = -1;
       }
-    if (g_lobby.again) lobby_open(LB_ROOM);
-    g_lobby.again = false;
   }
 }
 
 void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "player 2" line on top when not in a game
   reinterpret_cast<Void_t>(va(0x1401d2930))();
   if (at<int>(0x1406e2558) > 1 || !g_xget) return;  // in a mission or loading one
-  if (g_lobby.screen != LB_OFF) return lobby_draw();
+  if (lobby_page()) lobby_draw();
   const char* msg = nullptr;
   char line[160];
   const char* start = button_mark("START", g_p2.index < 0 && !g_p2.fake);
-  if (g_p2Joined) snprintf(line, sizeof line, "PLAYER 2 JOINED - CHOOSE A SPEC OPS MISSION (PLAYER 2: %s TO LEAVE)", start), msg = line;
+  if (g_p2Joined) snprintf(line, sizeof line, "SPLIT SCREEN: PLAYER 2 HAS JOINED (%s TO LEAVE)", start), msg = line;
   else if (g_p2.connected) snprintf(line, sizeof line, "PLAYER 2: PRESS %s TO JOIN SPLIT SCREEN", start), msg = line;
   if (!msg) return;
   const float c[4] = {1, 1, 1, 0.9f}, bg[4] = {0, 0, 0, 0.55f};
@@ -5216,10 +5231,8 @@ void mod_command(char* line) {
     g_scriptHud = !arg || *arg != '0';
   } else if (!strcmp(line, "!pdata")) {
     pdata_dump(arg);
-  } else if (!strcmp(line, "!lobby") && arg) {  // test: 0 closed, 1 choice, 2 room; or "key N", "pad N"
-    if (!strncmp(arg, "key ", 4)) lobby_key(atoi(arg + 4));
-    else if (!strncmp(arg, "pad ", 4)) lobby_pad(WORD(strtol(arg + 4, nullptr, 16)));
-    else lobby_open(atoi(arg));
+  } else if (!strcmp(line, "!lobbypad") && arg) {  // test: buttons of player 2 at the menus
+    lobby_pad_menu(WORD(strtol(arg, nullptr, 16)));
   } else if (!strcmp(line, "!shop")) {  // test: open a menu for player 2
     snprintf(g_shopWant, sizeof g_shopWant, "%s", arg ? arg : "survival_armory_weapon");
   } else if (!strcmp(line, "!flash")) {
