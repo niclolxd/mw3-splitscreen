@@ -439,6 +439,7 @@ bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) 
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
 extern int g_shopText;
+float hud_k();
 void p2_script_key(int command);
 DWORD g_readyShown[2] = {};  // when each player's HUD last showed "press ... to ready up"
 bool ready_shown(int player) { return g_readyShown[player] && GetTickCount() - g_readyShown[player] < 250; }
@@ -2219,16 +2220,16 @@ void half_placement(uint8_t* out) {
     static const uintptr_t dvars[4] = {0x1407172a0, 0x1407172a8, 0x1407172b0, 0x1407172b8};  // horizontal, vertical, x2
     safe[i] = reinterpret_cast<float*>(at<uintptr_t>(dvars[i]) + 0x10);
     was[i] = *safe[i];
-    *safe[i] = 1.f - 48.f / (i & 1 ? vid_h() : vid_w());
+    *safe[i] = 1.f - 48.f * hud_k() / (i & 1 ? vid_h() : vid_w());
   }
   reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(vid_w()), float(vid_h() / 2), vid_w(), vid_h(), 0);
   for (int i = 0; i < 4; i++) *safe[i] = was[i];
   // the game measures the bottom margin from the full screen: give the half its own, clear of the health bar
   float* p = reinterpret_cast<float*>(out);
-  p[0x11] -= 14.f;
-  p[0x19] -= 14.f;
-  p[0xd] -= 14.f * p[5];
-  p[0x15] -= 14.f * p[5];
+  p[0x11] -= 14.f * hud_k();
+  p[0x19] -= 14.f * hud_k();
+  p[0xd] -= 14.f * hud_k() * p[5];
+  p[0x15] -= 14.f * hud_k() * p[5];
 }
 
 // Revive marker: the script keeps an icon attached to the partner and gives it the revive picture when they go down,
@@ -2287,6 +2288,9 @@ using DrawText_t = void (*)(const char* text, int maxChars, void* font, float x,
                             float rotation, const float* rgba, int style);
 using ClipKey_t = unsigned long long (*)(unsigned weapon, char alt);
 using FindAsset_t = void* (*)(int type, const char* name, int allowDefault);
+
+// Sizes of this mod's own HUD are for a 1080 lines high picture; this makes them fit any other.
+float hud_k() { return float(vid_h()) / 1080.f; }
 
 void hud_rect(float x, float y, float w, float h, const float* rgba) {
   reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
@@ -2457,8 +2461,8 @@ void draw_p2_crosshair(uintptr_t ps) {
 void draw_grenades(uintptr_t ps, float right, float bottom) {
   using ByClass_t = uint32_t(__fastcall*)(uintptr_t ps, int cls);
   using Count_t = int(__fastcall*)(uintptr_t ps, int cls);
-  const float size = 30.f, step = 58.f;
-  float x = right - size - 18;  // the last digit ends at the margin
+  const float k = hud_k(), size = 30.f * k, step = 58.f * k;
+  float x = right - size - 18 * k;  // the last digit ends at the margin
   for (const uintptr_t slot : {0x328, 0x32c}) {
     const int cls = at<int>(ps + slot);
     if (!cls) continue;
@@ -2473,7 +2477,7 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
       reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - size, size, size, 0, 0, 1, 1, c, icon);
     char n[16];
     snprintf(n, sizeof n, "%d", count);
-    hud_text(n, x + size + 4, bottom - 6, 0.4f, c);
+    hud_text(n, x + size + 4 * k, bottom - 6 * k, 0.4f * k, c);
     x -= step;
   }
 }
@@ -2503,13 +2507,13 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
     any |= weapon[i] != 0;
   }
   if (!any) return;
-  const float s = 6.f;
+  const float f = hud_k(), s = 6.f * f, gap = s + f;
   hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
   for (int i = 0; i < 4; i++) {
     const uint32_t w = weapon[i];
     const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, mode[i]) : 0;
     const float* c = !w ? dim : ammo <= 0 ? none : held == w && (!mode[i] || altOn) ? sel : normal;
-    hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, c);
+    hud_rect(cx - s / 2 + dx[i] * gap, cy - s / 2 + dy[i] * gap, s, s, c);
     if (!w) continue;
     void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, mode[i]);
     // The missile control's own picture is not loaded in Survival (it draws as dots), and its count means nothing.
@@ -2518,16 +2522,16 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
     const bool missile = weaponName && !strcmp(weaponName, "remote_missile_detonator");
     if (missile) icon = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))("specialty_predator_missile", 7);
     const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, mode[i]) != 0;
-    const float h = wide ? 22.f : 29.f, width = wide ? 44.f : 29.f, off = 13.f;
+    const float h = (wide ? 22.f : 29.f) * f, width = (wide ? 44.f : 29.f) * f, off = 13.f * f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
     const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
     if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, width, h, 0, 0, 1, 1, c, icon);
     if (missile) continue;
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
-    const float t = 0.33f;
-    if (dx[i] < 0) hud_text(n, x - hud_width(n, t) - 3, cy + 5, t, c);
-    else hud_text(n, x + width + 2, y + h - 2, t, c);
+    const float t = 0.33f * f;
+    if (dx[i] < 0) hud_text(n, x - hud_width(n, t) - 3 * f, cy + 5 * f, t, c);
+    else hud_text(n, x + width + 2 * f, y + h - 2 * f, t, c);
   }
 }
 
@@ -2694,7 +2698,7 @@ void draw_p2_script_hud(uintptr_t ps) {
 void draw_health_bar(uintptr_t ps, float bottom) {
   const int health = at<int>(ps + 0x160), full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
   if (health <= 0) return;
-  const float w = 180, h = 4, x = 24, y = bottom - 9;  // under the money of Survival
+  const float k = hud_k(), w = 180 * k, h = 4 * k, x = 24 * k, y = bottom - 9 * k;  // under the money of Survival
   float frac = float(health) / float(full);
   if (frac > 1) frac = 1;
   const bool low = frac < 0.35f;
@@ -2707,9 +2711,10 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   if (ps == at<uintptr_t>(0x141140c30) + 0xb0d8 && g_p2Remote) return;  // looking through the drone or missile
-  draw_grenades(ps, right, bottom - 74);
+  const float k = hud_k();
+  draw_grenades(ps, right, bottom - 74 * k);
   const int w = at<int>(ps + 0x330);
-  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172, bottom - 62);
+  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172 * k, bottom - 62 * k);
   const float white[4] = {1, 1, 1, 0.85f};
   const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
   const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
@@ -2725,11 +2730,11 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   if (at<int>(weapon_def(w) + 0x60) != 0 && !reserve) snprintf(ammo, sizeof ammo, "%d", clip);  // equipment: just how many
   else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
-    const float a = hud_width(ammo, 0.5f), l = hud_width(label, 0.35f);
-    hud_text(ammo, right - a, bottom - 22, 0.5f, white);
-    hud_text(label, right - l, bottom - 50, 0.35f, white);
+    const float a = hud_width(ammo, 0.5f * k), l = hud_width(label, 0.35f * k);
+    hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, white);
+    hud_text(label, right - l, bottom - 50 * k, 0.35f * k, white);
   }
-  draw_equipment(ps, right - 172, bottom - 62);
+  draw_equipment(ps, right - 172 * k, bottom - 62 * k);
 }
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
@@ -2761,7 +2766,7 @@ struct DataRef { uintptr_t def, type; uint32_t offset, error; };  // a field of 
 // marker, placed as the game places things on the turning map (0x140037a90), at the rim when out of range.
 void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
   const float s = float(vid_h() / 2) / 480.f, size = 100.f * s, half = size / 2;
-  const float cx = 24 + 2 * s + half, cy = top + 24 + 2 * s + half;
+  const float k = hud_k(), cx = 24 * k + 2 * s + half, cy = top + 24 * k + 2 * s + half;
   const float scale = size / at<float>(at<uintptr_t>(0x1404f7938) + 0x10);
   const float c = cosf(yaw / 57.29578f), n = sinf(yaw / 57.29578f);
   for (int i = 0; i < 256 && list[0]; i++, list += 0xa8 / 4) {
@@ -2773,12 +2778,12 @@ void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
     const float* pos = reinterpret_cast<const float*>(list + 1);
     const float dx = (pos[0] - eye[0]) * scale, dy = (pos[1] - eye[1]) * scale;
     float x = dx * n - dy * c, y = -dy * n - dx * c;
-    const float lim = half - 5, m = fabsf(x) > fabsf(y) ? fabsf(x) : fabsf(y);
+    const float lim = half - 5 * k, m = fabsf(x) > fabsf(y) ? fabsf(x) : fabsf(y);
     if (m > lim) {
       x *= lim / m;
       y *= lim / m;
     }
-    const float w = 14, white[4] = {1, 1, 1, 1};
+    const float w = 14 * k, white[4] = {1, 1, 1, 1};
     reinterpret_cast<DrawPic_t>(va(0x1401d2090))(cx + x - w / 2, cy + y - w / 2, w, w, 0, 0, 1, 1, white, icon);
   }
 }
@@ -2795,7 +2800,7 @@ void draw_partner_tag(const char* text, const float* rgb, const float head[3], c
   const float w = float(vid_w()), h = float(vid_h() / 2);
   const float nx = -v[1] / v[0] / tanX, ny = -v[2] / v[0] / tanY;
   if (nx < -0.97f || nx > 0.97f || ny < -0.93f || ny > 0.95f) return;
-  const float scale = 0.32f, x = (nx + 1) * 0.5f * w, y = top + (ny + 1) * 0.5f * h;
+  const float scale = 0.32f * hud_k(), x = (nx + 1) * 0.5f * w, y = top + (ny + 1) * 0.5f * h;
   const float near01 = v[0] < 150.f ? v[0] / 150.f : 1.f;
   const float c[4] = {rgb[0], rgb[1], rgb[2], 0.35f + 0.5f * near01};
   hud_text(text, x - hud_width(text, scale) / 2, y, scale, c);
@@ -2846,7 +2851,7 @@ void draw_p2_hud() {
   const float white[4] = {1, 1, 1, 0.85f};
 
   draw_health_bar(0x14052a084, y0);  // player 1
-  if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24, y0);
+  if (!game_menu_up() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
   if (!g_menu.open) draw_partner_tags(ps, y0);
 #ifdef MW3SS_TEST
   draw_aim_dot(y0);
@@ -2875,7 +2880,7 @@ void draw_p2_hud() {
 
   if (health <= 0) {  // down or dead
     const float c[4] = {1, 0.3f, 0.3f, 1};
-    hud_text("PLAYER 2 DOWN", W / 2 - 110, y0 + h / 2, 0.6f, c);
+    hud_text("PLAYER 2 DOWN", W / 2 - 110 * hud_k(), y0 + h / 2, 0.6f * hud_k(), c);
     return;
   }
 
@@ -2891,7 +2896,7 @@ void draw_p2_hud() {
 
   draw_health_bar(ps, H);
 
-  draw_ammo_corner(ps, W - 24, H);
+  draw_ammo_corner(ps, W - 24 * hud_k(), H);
   // Divider between the halves.
   const float line[4] = {0, 0, 0, 1};
   hud_rect(0, y0 - 1, W, 2, line);

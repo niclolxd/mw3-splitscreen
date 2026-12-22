@@ -27,7 +27,8 @@ PLAYER 2 CONTROLS
   Left stick  move              Right stick  look
   RT          fire              LT           aim down sights
   A           jump / stand up   B            crouch (hold: prone)
-  X           reload / use / revive (hold)
+  X           tap: reload   hold: use, revive, pick up a weapon
+  B           between Survival waves: ready up (also player 1 on a controller)
   Y           next weapon       LB / RB      tactical / frag grenade
   L3          sprint            R3           melee
   D-pad       equipment (claymores, air support, underbarrel)
@@ -36,6 +37,7 @@ KNOWN LIMITS
 - Player 1's controller settings (sensitivity, invert, deadzone, aim assist): pause, Options, Look.
 - START opens a pause menu for either player and pauses the game for both. Player 2's look settings are kept in
   mw3ss.cfg.
+- Change the screen resolution in the main menu, not during a mission.
 - A level that uses its own picture-in-picture camera has it turned off while split screen is on.
 
 FILES
