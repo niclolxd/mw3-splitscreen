@@ -183,6 +183,7 @@ Void_t g_origPullInput = nullptr;   // FUN_140120860
 SvFrame_t g_origSvFrame = nullptr;  // SV_Frame 0x14026b970
 DropClient_t g_origDrop = nullptr;  // drop remote client 0x140263900
 int g_p2Tick = 0;
+bool g_p2Joined = false;  // player 2 pressed START at the menus
 
 // ---- Milestone 2: player 2's controller (XInput) -> usercmd (mapping: reports/07-m2-pad-mapping.md) ----
 struct XPad {
@@ -259,7 +260,7 @@ float norm180(float a) {
 
 // Every rendered frame: read the pad, integrate look, run the stance and weapon-switch button logic.
 void pad_poll() {
-  if (!g_xget || !g_local) return;
+  if (!g_xget) return;
   const DWORD now = GetTickCount();
   if (g_p2.index < 0 && now - g_p2.lastScan > 2000) {  // (re)scan for a pad every 2 s while none is assigned
     g_p2.lastScan = now;
@@ -284,6 +285,14 @@ void pad_poll() {
   const XPad& p = g_p2.pad;
   const WORD b = p.buttons, pressed = b & ~g_p2.prev, released = g_p2.prev & ~b;
   g_p2.prev = b;
+  if (at<int>(0x1406e2558) != 6) {  // at the menus: START joins or leaves split screen
+    if (pressed & X_START) {
+      g_p2Joined = !g_p2Joined;
+      logf("player 2 %s", g_p2Joined ? "joined" : "left");
+    }
+    return;
+  }
+  if (!g_local) return;
 
   // Look: right stick, squared response, slower while aiming.
   const float rx = stick(p.rx, 0.2f), ry = stick(p.ry, 0.2f);
@@ -591,8 +600,9 @@ void pip_setup() {
   at<float>(0x14054cebc) = 0.f;                             // extra blur
   at<float>(0x14054cec0) = 1.f;                             // scale
   memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
-  // Same colour grading (vision set) as player 1: copy player 1's vision block 0x140546ae8 over the extra camera's.
-  memcpy(reinterpret_cast<void*>(va(0x14054cee0)), reinterpret_cast<void*>(va(0x140546ae8)), 0xe38);
+  // Same colour grading (vision set) as player 1: copy player 1's vision block 0x140546ae8 over the extra camera's, but
+  // only while player 1 is at full health, so player 1's damage and bleed-out effects do not show in player 2's half.
+  if (at<int>(0x14052a084 + 0x160) >= at<int>(0x14052a084 + 0x168)) memcpy(reinterpret_cast<void*>(va(0x14054cee0)), reinterpret_cast<void*>(va(0x140546ae8)), 0xe38);
 }
 
 // Patched calls inside CG_DrawExtraCam:
@@ -681,7 +691,6 @@ using DrawPic_t = void (*)(float x, float y, float w, float h, float s0, float t
 using DrawText_t = void (*)(const char* text, int maxChars, void* font, float x, float y, float xScale, float yScale,
                             float rotation, const float* rgba, int style);
 using ClipKey_t = unsigned long long (*)(unsigned weapon, char alt);
-using AmmoReserve_t = int (*)(uintptr_t ps, unsigned weapon, char alt);
 using FindAsset_t = void* (*)(int type, const char* name, int allowDefault);
 
 void hud_rect(float x, float y, float w, float h, const float* rgba) {
@@ -768,7 +777,10 @@ void draw_p2_hud() {
     int clip = 0;
     for (int i = 0; i < 15; i++)
       if (at<int>(ps + 0x3cc + i * 0xc) == int(key)) clip = at<int>(ps + 0x3cc + i * 0xc + 4);
-    const int reserve = reinterpret_cast<AmmoReserve_t>(va(0x14001fb20))(ps, unsigned(w), alt);
+    const unsigned ammoKey = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f5a0))(unsigned(w), alt));
+    int reserve = 0;  // ammo not in the clip: {ammo key, count} pairs at ps+0x354
+    for (int i = 0; i < 15; i++)
+      if (at<int>(ps + 0x354 + i * 8) == int(ammoKey)) reserve = at<int>(ps + 0x354 + i * 8 + 4);
     char label[48], ammo[32];
     weapon_label(w, label, sizeof label);
     snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
@@ -797,6 +809,100 @@ bool install_m3() {
   return ok;
 }
 
+// ---- Milestone 5: start split screen from the game's own menus ----
+Cbuf_AddText_t g_origCbuf = nullptr;
+bool g_logCbuf = false;  // log console commands the game queues ("!cbuflog 1"; used to find how menus launch missions)
+
+char g_pendingMap[64] = "";  // mission to start as local co-op on the next frame (from the menu's launch command)
+int g_lastConnState = -1;
+bool g_sawActive = false;  // the local co-op mission has been running (so state <= 1 later means "back at the menus")
+
+using DvarFind_t = uintptr_t (*)(const char* name);
+const char* dvar_string(const char* name) {
+  const uintptr_t d = reinterpret_cast<DvarFind_t>(va(0x1402c3890))(name);
+  return d ? *reinterpret_cast<const char* const*>(d + 0x10) : nullptr;
+}
+
+// The Spec Ops menus launch a mission with "devmap dvarstring(ui_load_so_level)". With player 2 joined, start the same
+// mission as a local co-op game instead.
+bool intercept_launch(const char* text) {
+  if (!g_p2Joined || g_local) return false;
+  while (*text == ' ') text++;
+  const char* rest = nullptr;
+  if (!strncmp(text, "devmap ", 7)) rest = text + 7;
+  else if (!strncmp(text, "map ", 4)) rest = text + 4;
+  if (!rest) return false;
+  char map[64] = "";
+  if (!strncmp(rest, "dvarstring(ui_load_so_level)", 28)) {
+    const char* v = dvar_string("ui_load_so_level");
+    if (v) snprintf(map, sizeof map, "%s", v);
+  } else {
+    size_t n = 0;
+    while (rest[n] && rest[n] != ' ' && rest[n] != ';' && rest[n] != '\n' && n + 1 < sizeof map) n++;
+    memcpy(map, rest, n);
+    map[n] = 0;
+  }
+  if (strncmp(map, "so_", 3)) return false;  // only Spec Ops maps
+  snprintf(g_pendingMap, sizeof g_pendingMap, "%s", map);
+  logf("menu launch of %s taken over for split screen", map);
+  return true;
+}
+
+void hook_cbuf(int lc, const char* text) {
+  if (g_logCbuf && text) {
+    char line[200];
+    size_t n = 0;
+    for (const char* s = text; *s && n + 1 < sizeof line; s++) line[n++] = (*s == '\n' || *s == '\r') ? '|' : *s;
+    line[n] = 0;
+    logf("cbuf %d: %s", lc, line);
+  }
+  if (text && intercept_launch(text)) return;
+  g_origCbuf(lc, text);
+}
+
+// Called every frame before the screen is drawn: starts a pending split-screen mission, turns split screen on once
+// the mission runs, and cleans up when the game is back at the menus.
+void menu_frame() {
+  const int state = at<int>(0x1406e2558);
+  if (state != g_lastConnState) {
+    logf("connection state %d -> %d", g_lastConnState, state);
+    g_lastConnState = state;
+  }
+  if (g_pendingMap[0]) {
+    char map[64];
+    snprintf(map, sizeof map, "%s", g_pendingMap);
+    g_pendingMap[0] = 0;
+    local_start(map, !strncmp(map, "so_survival", 11));
+  }
+  if (g_local && state == 6) g_sawActive = true;
+  if (g_local && g_p2Joined && state == 6 && !g_split) set_split(2);
+  if (g_local && g_sawActive && state <= 1) {  // back at the menus
+    g_sawActive = false;
+    set_split(0);
+    local_stop();
+  }
+}
+
+void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "player 2" line on top when not in a game
+  reinterpret_cast<Void_t>(va(0x1401d2930))();
+  if (at<int>(0x1406e2558) == 6 || !g_xget) return;
+  const char* msg = nullptr;
+  if (g_p2Joined) msg = "PLAYER 2 JOINED - CHOOSE A SPEC OPS MISSION (PLAYER 2: START TO LEAVE)";
+  else if (g_p2.index >= 0) msg = "PLAYER 2: PRESS START TO JOIN SPLIT SCREEN";
+  if (!msg) return;
+  const float c[4] = {1, 1, 1, 0.9f}, bg[4] = {0, 0, 0, 0.55f};
+  const float W = float(vid_w()), H = float(vid_h());
+  hud_rect(0, H - 34, W, 34, bg);
+  hud_text(msg, 20, H - 10, 0.32f, c);
+}
+
+bool install_m5() {
+  static const uint8_t cbuf[] = {0x48, 0x89, 0x5c, 0x24, 0x08};
+  g_origCbuf = reinterpret_cast<Cbuf_AddText_t>(detour(kCbufAddText, cbuf, sizeof cbuf, reinterpret_cast<void*>(hook_cbuf)));
+  if (!patch_call(0x14008393c, 0x1401d2930, reinterpret_cast<void*>(hook_ui_draw))) return false;
+  return g_origCbuf != nullptr;
+}
+
 // Mailbox lines starting with '!' are mod commands: "!start <map> [survival]", "!stop", "!split 0|1".
 void mod_command(char* line) {
   char* arg = strchr(line, ' ');
@@ -815,6 +921,8 @@ void mod_command(char* line) {
     f.buttons = WORD(bt); f.lx = SHORT(lx); f.ly = SHORT(ly); f.rx = SHORT(rx); f.ry = SHORT(ry); f.lt = BYTE(lt); f.rt = BYTE(rt);
     g_p2.fakeUntil = ms > 0 ? GetTickCount() + DWORD(ms) : 0;
     logf("fake pad %s: %04x %d %d %d %d %d %d", g_p2.fake ? "on" : "off", bt, lx, ly, rx, ry, lt, rt);
+  } else if (!strcmp(line, "!cbuflog")) {
+    g_logCbuf = arg && *arg == '1';
   } else if (!strcmp(line, "!pad")) {
     g_p2.forcedIndex = arg ? atoi(arg) : -1;
     g_p2.index = g_p2.forcedIndex >= 0 ? g_p2.forcedIndex : -1;
@@ -863,6 +971,7 @@ DWORD g_mainThread = 0;
 void hook_draw_screen_field() {
   g_mainThread = GetCurrentThreadId();
   pad_poll();
+  menu_frame();
   reinterpret_cast<Void_t>(va(kScrDrawScreenField))();
   run_mailbox();
 }
@@ -923,6 +1032,7 @@ DWORD WINAPI init(void*) {
   logf("frame hook: %s", ok ? "ok" : "FAILED (unsupported build?)");
   logf("player 2 hooks: %s", install_m1() ? "ok" : "FAILED");
   logf("split-screen hooks: %s", install_m3() ? "ok" : "FAILED");
+  logf("menu hooks: %s", install_m5() ? "ok" : "FAILED");
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
 }
