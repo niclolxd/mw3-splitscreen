@@ -3544,16 +3544,20 @@ const char* shop_label(const char* text) {
   if (n < 2 || n > 200) return text;
   const char *from = nullptr, *to = nullptr;
   size_t len = 0;
-  auto last = [&](const char* key) {  // the key is the last word, maybe after a colour code
+  auto alnum = [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+  auto find = [&](const char* key, bool coloured) {  // the key as a word of its own, maybe between colour codes
     const size_t k = strlen(key);
-    if (n < k || strcmp(text + n - k, key)) return false;
-    if (n > k && text[n - k - 1] != ' ' && !(n > k + 1 && text[n - k - 2] == '^')) return false;
-    from = text + n - k;
-    len = k;
-    return true;
+    for (const char* s = strstr(text, key); s; s = strstr(s + 1, key)) {
+      const bool colour = s - text >= 2 && s[-2] == '^';
+      if ((coloured && !colour) || (s > text && !colour && alnum(s[-1])) || alnum(s[k])) continue;
+      from = s;
+      len = k;
+      return true;
+    }
+    return false;
   };
-  if (last("ESC") || last("Esc") || (n > 3 && last("B"))) to = ps ? "CIRCLE" : "B";
-  else if (last("F2")) to = ps ? "SQUARE" : "X";
+  if (find("ESC", false) || find("Esc", false) || find("B", true)) to = ps ? "CIRCLE" : "B";
+  else if (find("F2", false)) to = ps ? "SQUARE" : "X";
   if (!to) return text;
   char* o = out[turn++ & 3];
   snprintf(o, sizeof out[0], "%.*s%s%s", int(from - text), text, to, from + len);
@@ -3570,6 +3574,11 @@ using UiWidth_t = int(__fastcall*)(const char* text, int max, void* font, float 
 UiWidth_t g_origUiWidth = nullptr;
 int __fastcall hook_ui_width(const char* text, int max, void* font, float scale) {  // 0x14029fb10
   return g_origUiWidth(shop_label(text), max, font, scale);
+}
+using UiWidthStyle_t = int(__fastcall*)(const char* text, int max, void* font, float scale, int style);
+UiWidthStyle_t g_origUiWidthStyle = nullptr;
+int __fastcall hook_ui_width_style(const char* text, int max, void* font, float scale, int style) {  // 0x14029fb80
+  return g_origUiWidthStyle(shop_label(text), max, font, scale, style);
 }
 
 using UiKey_t = void(__fastcall*)(int lc, int key, int down);
@@ -3797,7 +3806,8 @@ bool install_m5() {
   static const uint8_t text[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10}, width[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};
   g_origUiText = reinterpret_cast<UiText_t>(detour(0x14029a2b0, text, sizeof text, reinterpret_cast<void*>(hook_ui_text)));
   g_origUiWidth = reinterpret_cast<UiWidth_t>(detour(0x14029fb10, width, sizeof width, reinterpret_cast<void*>(hook_ui_width)));
-  logf("shop labels: %s", g_origUiText && g_origUiWidth ? "ok" : "FAILED");
+  g_origUiWidthStyle = reinterpret_cast<UiWidthStyle_t>(detour(0x14029fb80, width, sizeof width, reinterpret_cast<void*>(hook_ui_width_style)));
+  logf("shop labels: %s", g_origUiText && g_origUiWidth && g_origUiWidthStyle ? "ok" : "FAILED");
   if (!g_origMenuPaint) return false;
   static const uint8_t rect[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x63, 0x44, 0x24, 0x30};
   if (!patch_call(0x1402b07ae, 0x1402adb00, reinterpret_cast<void*>(hook_key_name))) return false;
