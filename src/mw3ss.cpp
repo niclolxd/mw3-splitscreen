@@ -884,6 +884,8 @@ uintptr_t weapon_def(int w) { return at<uintptr_t>(0x1404e8e60 + uintptr_t(w & 0
 // Y: next primary weapon in player 2's inventory (CG_CycleWeapon 0x140074570, simplified).
 void p2_weapon(uintptr_t ps, UserCmd& c) {
   const DWORD now = GetTickCount();
+  const int changing = at<int>(ps + 0x20c);  // 3, 4: putting a weapon away; heavy ones (riot shield) take over a second
+  if ((changing == 3 || changing == 4) && g_p2.lastSwitch && now - g_p2.lastSwitch < 4000) g_p2.lastSwitch = now - 500;
   if (now - g_p2.lastSwitch > 1000) {  // follow the server when we have not asked for anything lately
     g_p2.sel = at<int>(ps + 0x330);
     g_p2.alt = (at<int>(ps + 0x334) >> 15) & 1;
