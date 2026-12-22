@@ -3223,6 +3223,8 @@ struct P2Ui {
   int mode;
   uint32_t flags[kMenus], items[kItems];
   int cursor[kMenus];
+  // The menus' variables (highlight, description...): 512 of {type 0 int, 1 float, 2 text; name; value}, at +0x14c8.
+  struct Var { int type, pad; const char* name; uintptr_t value; } vars[512];
 };
 P2Ui g_p2Ui;
 bool g_inP2Ui = false;
@@ -3247,6 +3249,11 @@ void p2_ui_make() {  // nothing open, nothing chosen
   memset(g_p2Ui.stack, 0, sizeof g_p2Ui.stack);
   g_p2Ui.mode = 0;
   g_p2Ui.count = at<int>(kUi + 0x1438);
+  static_assert(sizeof g_p2Ui.vars == 0x3000);
+  memcpy(g_p2Ui.vars, reinterpret_cast<void*>(va(kUi + 0x14c8)), sizeof g_p2Ui.vars);
+  for (auto& v : g_p2Ui.vars)  // texts belong to one table: copy them
+    if (v.name && v.type == 2 && v.value)
+      v.value = reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t)>(va(0x1402be440))(v.value);
   ui_each([](int i, uintptr_t menu, int first) {
     g_p2Ui.flags[i] = at<uint32_t>(menu + 0x58) & ~6u;
     g_p2Ui.cursor[i] = -1;
@@ -3267,6 +3274,11 @@ void p2_ui_exchange() {
   memcpy(stack, g_p2Ui.stack, sizeof t);
   memcpy(g_p2Ui.stack, t, sizeof t);
   exchange(at<int>(0x142615b20), g_p2Ui.mode);
+  static uint8_t vars[sizeof g_p2Ui.vars];
+  void* table = reinterpret_cast<void*>(va(kUi + 0x14c8));
+  memcpy(vars, table, sizeof vars);
+  memcpy(table, g_p2Ui.vars, sizeof vars);
+  memcpy(g_p2Ui.vars, vars, sizeof vars);
   ui_each([](int i, uintptr_t menu, int first) {
     exchange(at<uint32_t>(menu + 0x58), g_p2Ui.flags[i]);
     exchange(at<int>(at<uintptr_t>(menu) + 0xa8), g_p2Ui.cursor[i]);
@@ -3449,6 +3461,12 @@ void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's 
 
 void shop_end(const char* why) {
   g_shopOpen = false;
+  for (auto& v : g_p2Ui.vars)
+    if (v.name && v.type == 2 && v.value) {
+      reinterpret_cast<void(__fastcall*)(uintptr_t)>(va(0x1402be460))(v.value);
+      v.type = 0;
+      v.value = 0;
+    }
   g_p2Ui.count = 0;
   g_p2.heldMask = g_p2.pad.buttons;  // the closing button must not also act in the game
   if (!g_shopQuit && g_shopReplies < 8) snprintf(g_shopReply[g_shopReplies++], sizeof g_shopReply[0], "mr %d quit", g_shopIndex);
