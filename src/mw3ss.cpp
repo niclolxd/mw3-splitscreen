@@ -1990,7 +1990,17 @@ void pip_setup() {
   at<float>(0x14054ceb8) = at<float>(0x140534e48 + 0x48);   // zNear
   p2_fx_frame();
   // extra blur; a little in the drone and missile, where player 1 gets a smeared picture (see p2_thermal_smear)
-  at<float>(0x14054cebc) = g_p2Remote && g_remoteBlur > g_fx.blur ? g_remoteBlur : g_fx.blur;
+  float blur = g_p2Remote && g_remoteBlur > g_fx.blur ? g_remoteBlur : g_fx.blur;
+  // stunned: player 1 sees double (old pictures mixed in, not possible here either): blurred instead, fading out
+  if (at<uintptr_t>(0x141140c30)) {
+    const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    const int since = at<int>(ps + 0x51c), left = since + at<int>(ps + 0x520) - at<int>(0x14052a074);
+    if (since && left > 0 && left <= at<int>(ps + 0x520)) {
+      const float stun = 5.f * (left < 1500 ? float(left) / 1500.f : 1.f);
+      if (stun > blur) blur = stun;
+    }
+  }
+  at<float>(0x14054cebc) = blur;
   at<float>(0x14054cec0) = 1.f;                             // scale
   memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
   p2_vision();  // colour grading
