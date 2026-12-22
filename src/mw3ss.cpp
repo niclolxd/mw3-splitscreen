@@ -2782,9 +2782,10 @@ void draw_p2_hud() {
   if (g_survivalMap && !g_menu.open) {
     if (!game_menu_up())
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
-    draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
   }
-  if (!g_menu.open) draw_p2_script_hud(ps);
+  if (!g_menu.open) draw_p2_script_hud(ps);  // with the map
+  if (g_survivalMap && !g_menu.open && !g_p2Remote)
+    draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
   draw_p2_flashed(ps, y0, W, h);
 
