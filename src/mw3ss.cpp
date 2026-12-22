@@ -622,10 +622,17 @@ bool p2_best_target(AimTarget& best) {
     if (ent < 2 || ent >= 0x7fe || at<uint8_t>(0x140f57cf0 + uintptr_t(ent) * 0x2a0) != 0xd) continue;  // soldiers only
     const uintptr_t cent = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
     if (!(at<uint8_t>(cent + 0x18c) & 1)) continue;
+    // Aim at the body where it is drawn now, so it is right for someone crouching, crawling or lying down.
+    using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
+    const uintptr_t obj = reinterpret_cast<uintptr_t(__fastcall*)(int, int)>(va(0x140246870))(at<uint16_t>(cent + 0x160), 0);
+    float chest[3], headAt[3];
+    auto tagAt = reinterpret_cast<TagOrigin_t>(va(0x1400403f0));
+    if (!obj || !tagAt(va(cent), obj, at<uint16_t>(0x1413b8284), chest)) continue;
+    if (!tagAt(va(cent), obj, at<uint16_t>(0x1413b8286), headAt)) memcpy(headAt, chest, sizeof headAt);
     float d[3];
-    for (int k = 0; k < 3; k++) d[k] = at<float>(cent + 0x18 + k * 4) - eye[k];  // drawn (interpolated) position
-    const float top = at<float>(t + 0x1c) > 20.f ? at<float>(t + 0x1c) : 60.f;
-    d[2] += top * 0.68f;  // chest
+    for (int k = 0; k < 3; k++) d[k] = chest[k] - eye[k];
+    float tall = headAt[2] - at<float>(cent + 0x20);  // head above the feet
+    tall = tall < 16.f ? 16.f : tall > 70.f ? 70.f : tall;
     const float flat = sqrtf(d[0] * d[0] + d[1] * d[1]), dist = sqrtf(flat * flat + d[2] * d[2]);
     if (flat < 20.f || dist > 2500.f) continue;
     AimTarget a;
@@ -633,7 +640,7 @@ bool p2_best_target(AimTarget& best) {
     a.yaw = norm180(atan2f(d[1], d[0]) * 57.29578f - g_rawAng[1]);
     a.pitch = norm180(-atan2f(d[2], flat) * 57.29578f - g_rawAng[0]);
     a.sizeYaw = atan2f(16.f, flat) * 57.29578f;
-    a.sizePitch = atan2f(top * 0.45f, flat) * 57.29578f;
+    a.sizePitch = atan2f(tall * 0.45f, flat) * 57.29578f;
     a.dist = dist;
     const float score = fabsf(a.yaw) / (a.sizeYaw + 2.f) + 0.5f * fabsf(a.pitch) / (a.sizePitch + 2.f);
     if (score < bestScore) {
