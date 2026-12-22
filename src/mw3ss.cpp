@@ -192,8 +192,7 @@ DropClient_t g_origDrop = nullptr;  // drop remote client 0x140263900
 int g_p2Tick = 0;
 extern DWORD g_svThread;
 bool g_p2Joined = false;  // player 2 pressed START at the menus
-bool g_survival = false;  // the running local mission is a Survival map
-int g_session = 0;        // counts local missions
+extern int g_xpBoost[2];
 
 // ---- Milestone 2: player 2's controller (XInput) -> usercmd (mapping: reports/07-m2-pad-mapping.md) ----
 struct XPad {
@@ -879,8 +878,7 @@ bool local_start(const char* map, bool survival) {
   set_patch(g_noSend, true);
   set_patch(g_noStall, true);
   g_local = true;
-  g_survival = survival;
-  g_session++;
+  g_xpBoost[0] = g_xpBoost[1] = -1;
   g_p2.angInit = false;
   g_p2.stance = 0;
   g_p2.latched = 0;
@@ -1187,6 +1185,57 @@ void p2_shake(const float eye[3], float out[3]) {
   memcpy(ang, savedAng, 12);
 }
 
+// Player 2's red damage arcs. The game keeps 12 of them for player 1 at 0x14053ac84 (0x44 bytes each), filled by
+// 0x140055060 together with the flinch values at 0x14053afb4; player 2's are swapped in for filling and drawing.
+constexpr uintptr_t kArcs = 0x14053ac84;
+constexpr size_t kArcsSize = 12 * 0x44, kHitSize = 0x24;
+uint8_t g_arcs[kArcsSize] = {};
+void p2_damage_arc(uintptr_t ps, const float ang[3]) {
+  uint8_t savedArcs[kArcsSize], savedHit[kHitSize], savedPs[0x600];
+  float savedAxis[9], view[9];
+  uint8_t *arcs = reinterpret_cast<uint8_t*>(va(kArcs)), *hit = reinterpret_cast<uint8_t*>(va(0x14053afb4));
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  float* axis = reinterpret_cast<float*>(va(0x140534e6c));
+  memcpy(savedArcs, arcs, sizeof savedArcs);
+  memcpy(savedHit, hit, sizeof savedHit);
+  memcpy(savedAxis, axis, sizeof savedAxis);
+  memcpy(savedPs, cgPs, sizeof savedPs);
+  reinterpret_cast<void (*)(const float*, float*)>(va(0x1402bd1d0))(ang, view);
+  memcpy(arcs, g_arcs, sizeof g_arcs);
+  memcpy(axis, view, sizeof view);
+  memcpy(cgPs, reinterpret_cast<void*>(ps), sizeof savedPs);
+  reinterpret_cast<void(__fastcall*)(int, int, int, int, char)>(va(0x140055060))(
+      0, at<int>(ps + 0x150), at<int>(ps + 0x154), at<int>(ps + 0x158), char(at<uint8_t>(ps + 0x15c) & 1));
+  memcpy(g_arcs, arcs, sizeof g_arcs);
+  memcpy(cgPs, savedPs, sizeof savedPs);
+  memcpy(axis, savedAxis, sizeof savedAxis);
+  memcpy(hit, savedHit, sizeof savedHit);
+  memcpy(arcs, savedArcs, sizeof savedArcs);
+}
+
+// Arcs and the live grenade warning (icon, direction, "throw back" when in reach): called while player 2's state,
+// area and camera are in place.
+void draw_p2_warnings() {
+  uint8_t savedArcs[kArcsSize];
+  uint8_t* arcs = reinterpret_cast<uint8_t*>(va(kArcs));
+  memcpy(savedArcs, arcs, sizeof savedArcs);
+  memcpy(arcs, g_arcs, sizeof g_arcs);
+  reinterpret_cast<IntFn_t>(va(0x14003cc20))(0);
+  memcpy(arcs, savedArcs, sizeof savedArcs);
+
+  static uint8_t savedList[0x20 * 0x18 + 4];  // up to 32 grenades near player 1, and their number
+  uint8_t* list = reinterpret_cast<uint8_t*>(va(0x140547af0));
+  memcpy(savedList, list, 0x20 * 0x18);
+  const int count = at<int>(0x140547df0);
+  at<int>(0x140547df0) = 0;
+  for (uintptr_t cent = 0x14054ea00, i = 0; i < 0x7fe; i++, cent += 0x1a8)
+    if ((at<uint8_t>(cent + 0x18c) & 1) && at<uint8_t>(cent + 0xdc) == 3)  // a grenade or missile that exists now
+      reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t)>(va(0x14003c8c0))(va(0x140514580), va(cent));
+  if (at<int>(0x140547df0) > 0) reinterpret_cast<IntFn_t>(va(0x14003d020))(0);
+  at<int>(0x140547df0) = count;
+  memcpy(list, savedList, 0x20 * 0x18);
+}
+
 // Flinch when hit: the same view kick the game computes for player 1 in 0x140055060, from the damage event in player
 // 2's state (+0x14c event, +0x150 yaw, +0x154 pitch, +0x158 amount).
 int g_hitTime = 0;
@@ -1197,6 +1246,7 @@ void p2_flinch(uintptr_t ps, const float ang[3]) {
   if (event == lastEvent) return;
   lastEvent = event;
   if (!amount) return;
+  p2_damage_arc(ps, ang);
   auto dvar = [](uintptr_t a) { return at<float>(at<uintptr_t>(a) + 0x10); };
   float kick = float(amount) * dvar(0x1404e7fc8);
   const float lo = dvar(0x1404e7fd8), hi = dvar(0x1404e7fd0);
@@ -1942,31 +1992,19 @@ void show_revive_icon(int* list, int partner, uintptr_t partnerPs) {
     }
 }
 
-// Pieces of player 1's HUD replaced in split screen by draw_ammo_corner.
-struct HiddenMenus {
-  uint32_t* flags[8];
-  int n = 0;
-  HiddenMenus() {
-    static const char* const kReplaced[] = {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"};
-    const uintptr_t dc = 0x14062d000;
-    const int count = at<int>(dc + 0x1438);
-    for (int i = 0; i < count && i < 640 && n < 8; i++) {
-      const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
-      const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
-      if (!name) continue;
-      for (const char* r : kReplaced) {
-        uint32_t* f = reinterpret_cast<uint32_t*>(menu + 0x58);
-        if (strcmp(name, r) || !(*f & 4)) continue;
-        *f &= ~4u;  // not visible, for this frame
-        flags[n++] = f;
-        break;
-      }
-    }
+// Pieces of player 1's HUD replaced in split screen by draw_ammo_corner: not painted (Menu_Paint 0x1402abb70). The game
+// turns their "visible" flags on again by itself, so the flags are no use.
+using MenuPaint_t = char(__fastcall*)(uintptr_t dc, uintptr_t menu);
+MenuPaint_t g_origMenuPaint = nullptr;
+char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
+  if (g_split && dc == va(0x14062d000)) {
+    const char* name = *reinterpret_cast<const char* const*>(menu + 8);
+    for (const char* r : {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"})
+      if (name && !strcmp(name, r)) return 0;
   }
-  ~HiddenMenus() {
-    for (int i = 0; i < n; i++) *flags[i] |= 4;
-  }
-};
+  return g_origMenuPaint(dc, menu);
+}
+
 
 void hook_draw_2d(int lc, float* org, float* axis) {
   auto orig = reinterpret_cast<CgDraw2D_t>(va(0x140039f40));
@@ -1985,7 +2023,6 @@ void hook_draw_2d(int lc, float* org, float* axis) {
     memcpy(reinterpret_cast<void*>(va(places[i])), top, 0x70);
   }
   {
-    HiddenMenus hide;
     orig(lc, org, axis);
   }
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
@@ -2061,6 +2098,10 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   } else if (kind == 5) {
     const uint32_t w = at<uint32_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8);
     if (!(w & 0xff) || !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8)) return false;
+    if (at<uint8_t>(0x14054ea00 + uintptr_t(ent) * 0x1a8 + 0xdc) == 3) {  // a live grenade in reach
+      snprintf(out, n, "PRESS %s TO THROW BACK", g_p2.index < 0 && !g_p2.fake ? "R1" : "RB");
+      return true;
+    }
     const bool swap = at<int>(at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) + 0x60) == 0 &&
                       reinterpret_cast<CountPrimaries_t>(va(0x140028400))(ps) > 1;
     text = reinterpret_cast<Localize_t>(va(0x14029f120))(swap ? "PLATFORM_SWAPWEAPONS" : "PLATFORM_PICKUPNEWWEAPON");
@@ -2314,6 +2355,8 @@ void draw_p2_script_hud(uintptr_t ps) {
   at<uintptr_t>(0x140534dd8) = va(0x14054ea00 + 0x1a8);
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
   paint_p2_hud_menus();
+  memcpy(cgPs + 0x10c, g_rawAng, 12);
+  draw_p2_warnings();
   at<uintptr_t>(0x140534dd8) = self;
   g_p2Text = false;
 
@@ -2337,7 +2380,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 }
 
 // Bottom right corner of a player's half: grenades and equipment, weapon name, ammo. Same for both players; player 1's
-// own (hidden in split screen, see kReplaced) is laid out for a full screen.
+// own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   draw_grenades(ps, right, bottom - 74);
   draw_slots(ps, right - 146, bottom - 74);
@@ -2378,7 +2421,8 @@ void draw_p2_flashed(uintptr_t ps, float top, float w, float h) {
   if (!start || length < 1 || left < 1 || left > length) return;
   const int* def = reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518)));
   if (!def || def[4] != 1) return;  // 1: flashed; others only blur and shake
-  const float f = def[2] > 0 && left < def[2] ? float(left) / float(def[2]) : 1.f;
+  // fade over the time the game keeps the frozen picture (def[3]); its white fade (def[2]) is longer than the blinding
+  const float f = def[3] > 0 && left < def[3] ? float(left) / float(def[3]) : 1.f;
   const float white[4] = {1, 1, 1, (sinf((f - 0.5f) * 3.14159265f) + 1.f) * 0.5f};
   hud_rect(0, top, w, h, white);
 }
@@ -2396,17 +2440,7 @@ void draw_p2_hud() {
 
   draw_p2_flashed(ps, y0, W, h);
 
-  // Damage flash: red over the half when health drops, fading over ~0.6 s.
-  static int lastHealth = 0;
-  static DWORD flashAt = 0;
   const int health = at<int>(ps + 0x160);
-  if (health < lastHealth) flashAt = GetTickCount();
-  lastHealth = health;
-  const DWORD since = GetTickCount() - flashAt;
-  if (flashAt && since < 600) {
-    const float red[4] = {0.6f, 0, 0, 0.35f * (1.f - since / 600.f)};
-    hud_rect(0, y0, W, h, red);
-  }
 
   // Hurt or down: the red view player 1 gets from the game's own colour settings.
   static float redNow = 0.f;
@@ -2708,6 +2742,77 @@ void full_menu_frame(bool inGame) {
   }
 }
 
+const char* table_cell(const char* table, int row, int col) {
+  uintptr_t t = 0;
+  reinterpret_cast<void(__fastcall*)(const char*, uintptr_t*)>(va(0x1402c0430))(table, &t);
+  return t ? reinterpret_cast<const char*(__fastcall*)(uintptr_t, int, int)>(va(0x1402c0460))(t, row, col) : "";
+}
+
+// ---- Level 50 in split screen ----
+// Both players count as level 50 (everything in the Survival shops is open) without touching the saved profile: the
+// scripts and menus read "experience" with a boost on top, and the boost is taken off again whenever a script writes
+// it, so player 1 keeps exactly the XP they really earned.
+constexpr uint32_t kXpOffset = 8;  // "experience" in sp/playerdata.def
+bool g_level50 = true;             // "!level50 0|1"
+int level50_xp() {
+  static int xp = -1;
+  if (xp >= 0) return xp;
+  int found = 0;
+  for (int r = 0; r < 200; r++)  // rank number (from 0), name, lowest XP, ...
+    if (!strcmp(table_cell("sp/rankTable.csv", r, 0), "49")) found = atoi(table_cell("sp/rankTable.csv", r, 2));
+  if (!found) return 0;  // not loaded yet
+  xp = found;
+  logf("level 50 starts at %d XP", xp);
+  return xp;
+}
+int g_xpBoost[2] = {-1, -1};  // per player, fixed for the mission so gained XP stays exact
+int xp_boost(int client, int real) {
+  if (!g_level50 || !g_local || client < 0 || client > 1) return 0;
+  if (g_xpBoost[client] < 0) {
+    const int want = level50_xp();
+    if (!want || real <= 0) return 0;
+    g_xpBoost[client] = want > real ? want - real : 0;
+    logf("player %d: %d XP counts as %d", client + 1, real, real + g_xpBoost[client]);
+  }
+  return g_xpBoost[client];
+}
+
+struct DataRef { uintptr_t def, type; uint32_t offset, error; };
+int data_client(const uintptr_t* buffer) {
+  return *buffer == va(0x14252d06c) ? 0 : *buffer == va(0x14252d06c + 16000) ? 1 : -1;
+}
+using GetInt_t = int(__fastcall*)(DataRef* ref, uintptr_t* buffer);
+int __fastcall hook_pdata_get(DataRef* ref, uintptr_t* buffer) {  // GetPlayerData of an int
+  const int v = reinterpret_cast<GetInt_t>(va(0x1402c0bd0))(ref, buffer);
+  return ref->offset == kXpOffset ? v + xp_boost(data_client(buffer), v) : v;
+}
+using SetInt_t = unsigned(__fastcall*)(DataRef* ref, uintptr_t* buffer, void* changed, int value);
+unsigned __fastcall hook_pdata_set(DataRef* ref, uintptr_t* buffer, void* changed, int value) {  // SetPlayerData
+  if (ref->offset == kXpOffset) {
+    const int client = data_client(buffer);
+    if (client >= 0 && g_local && g_xpBoost[client] > 0) value -= g_xpBoost[client];
+  }
+  return reinterpret_cast<SetInt_t>(va(0x1402c1890))(ref, buffer, changed, value);
+}
+
+// Player 1's menus read this PC's copy: boosted only while one of their shop menus draws or handles a key.
+struct BoostedXp {
+  int* xp = nullptr;
+  int was = 0;
+  BoostedXp() {
+    if (!g_level50 || !g_local || GetCurrentThreadId() != g_mainThread) return;
+    int* p = reinterpret_cast<int*>(va(0x141f09989 + kXpOffset));
+    const int want = level50_xp();
+    if (*p <= 0 || want <= *p) return;
+    xp = p;
+    was = *p;
+    *xp = want;
+  }
+  ~BoostedXp() {
+    if (xp) *xp = was;
+  }
+};
+
 // ---- Player 2 at the Survival armories ----
 // The shop is a menu the script opens on the buying player's own game ("popupopen N" / "openmenu N"), and the choice
 // goes back as "mr N choice". Player 2 has no game of their own, so the menu opens on this one, player 2's pad moves
@@ -2731,6 +2836,10 @@ struct ShopData {  // player 2's data in place of player 1's, for one call
     if (!on) return;
     memcpy(saved(), local(), kSize);
     memcpy(local(), reinterpret_cast<void*>(va(0x14252d06c + 16000)), kSize);
+    int xp;
+    memcpy(&xp, local() + kXpOffset, 4);
+    xp += xp_boost(1, xp);
+    memcpy(local() + kXpOffset, &xp, 4);
   }
   ~ShopData() {
     if (on) memcpy(local(), saved(), kSize);
@@ -2847,9 +2956,19 @@ void draw_p2_shop() {
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
+using UiKey_t = void(__fastcall*)(int lc, int key, int down);
+UiKey_t g_origUiKey = nullptr;
+void __fastcall hook_ui_key(int lc, int key, int down) {  // 0x14029baa0
+  if (g_shopOpen || !g_local || !strstr(raw_top_menu(), "armory")) return g_origUiKey(lc, key, down);
+  BoostedXp boost;
+  g_origUiKey(lc, key, down);
+}
+
 void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's menus
   auto draw = reinterpret_cast<IntFn_t>(va(0x14029d170));
-  if (!g_split || g_shopOpen || !strstr(raw_top_menu(), "armory")) return draw(lc);
+  if (g_shopOpen || !strstr(raw_top_menu(), "armory")) return draw(lc);
+  BoostedXp boost;
+  if (!g_split) return draw(lc);
   static uint8_t saved[3][0x70], half[0x70];  // player 1's shop fits in the top half
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
   half_placement(half);
@@ -2953,6 +3072,14 @@ void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "playe
 bool install_m5() {
   for (const uintptr_t site : {0x1400837a8, 0x1400838c1, 0x140083917})
     if (!patch_call(site, 0x14029d170, reinterpret_cast<void*>(hook_ui_refresh))) return false;
+  static const uint8_t key[] = {0x48, 0x89, 0x6c, 0x24, 0x10};
+  g_origUiKey = reinterpret_cast<UiKey_t>(detour(0x14029baa0, key, sizeof key, reinterpret_cast<void*>(hook_ui_key)));
+  if (!g_origUiKey || !patch_call(0x140155b9b, 0x1402c0bd0, reinterpret_cast<void*>(hook_pdata_get)) ||
+      !patch_call(0x140155d54, 0x1402c1890, reinterpret_cast<void*>(hook_pdata_set)))
+    return false;
+  static const uint8_t paint[] = {0x48, 0x89, 0x5c, 0x24, 0x20, 0x57};
+  g_origMenuPaint = reinterpret_cast<MenuPaint_t>(detour(0x1402abb70, paint, sizeof paint, reinterpret_cast<void*>(hook_menu_paint)));
+  if (!g_origMenuPaint) return false;
   static const uint8_t rect[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x63, 0x44, 0x24, 0x30};
   if (!patch_call(0x1402b07ae, 0x1402adb00, reinterpret_cast<void*>(hook_key_name))) return false;
   g_origApplyRect = reinterpret_cast<ApplyRect_t>(detour(0x14008d020, rect, sizeof rect, reinterpret_cast<void*>(hook_apply_rect)));
@@ -3036,6 +3163,17 @@ void mod_command(char* line) {
     g_shopPopup = true;
   } else if (!strcmp(line, "!flash")) {
     if (arg) sscanf(arg, "%d %d", &g_flashKind, &g_flashMask);
+  } else if (!strcmp(line, "!csv") && arg) {  // log a table of the game
+    for (int r = 0; r < 120; r++) {
+      char row[400] = "";
+      for (int col = 0; col < 9; col++) {
+        const size_t l = strlen(row);
+        snprintf(row + l, sizeof row - l, "%.36s;", table_cell(arg, r, col));
+      }
+      if (row[0] != ';') logf("csv %d: %s", r, row);
+    }
+  } else if (!strcmp(line, "!level50")) {
+    g_level50 = !arg || *arg != '0';
   } else if (!strcmp(line, "!sway")) {
     g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {
