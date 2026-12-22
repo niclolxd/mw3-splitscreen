@@ -1,16 +1,37 @@
-# MW3 Split-Screen (work in progress)
+# MW3 Split-Screen
 
-Goal: local 2-player split-screen Spec Ops for the PC version of Call of Duty: Modern Warfare 3 (2011),
-64-bit Steam build (`iw5sp.exe`), for playing on a TV with two controllers (also on Steam Machine / SteamOS via Proton).
+Local 2-player split-screen Spec Ops and Survival for the PC version of Call of Duty: Modern Warfare 3 (2011),
+64-bit Steam build (`iw5sp.exe`), for playing on a TV with two controllers (also meant for Steam Machine / SteamOS
+via Proton).
 
-Status: Phase 1, feasibility study. Finding out whether the PC build still contains the console split-screen code
-(several local players, per-player views, HUD and input) and how much has to be rebuilt.
+**Status: early test version (0.1).** Working on PC:
+- player 2 joins at the menus with START; any Spec Ops mission or Survival map started from the normal menus runs
+  as a 2-player game
+- player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
+  picture-in-picture camera)
+- player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
+- player 2 HUD: crosshair, health, weapon and ammo, damage flash, "down" notice
+
+Not yet: player 2's gun model, player 2 pause menu, testing on Steam Machine and with two real controllers.
+
+Play offline: the 64-bit MW3 still has remote code execution bugs in Special Ops.
+
+## Install
+
+Download the zip from the latest release and follow `README.txt` inside it (copy three files into the game folder,
+start the game with `mw3ss.exe`). The zip includes [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (GPLv3, by
+GalvarinoDev) unmodified, for player 1's controller, with its licence and source link.
+
+## How it works
+
+- `src/launcher.cpp` (`mw3ss.exe`): starts `iw5sp.exe` and loads `mw3ss.dll` (and `iw-pad.dll`).
+- `src/mw3ss.cpp` (`mw3ss.dll`): hooks the game. Player 2 is the second client of the game's own Spec Ops co-op
+  mode, hosted locally with no network; its input is built from an XInput pad each server frame.
+- `FEASIBILITY.md` and `reports/` hold the reverse-engineering notes for each milestone.
+- Build: `sh build.sh` (llvm-mingw). Package: `sh tools/package.sh VERSION`.
 
 This repository holds only original code, patches and notes. It contains no game files: you need your own copy
 of Modern Warfare 3 on Steam.
-
-Tools used: Ghidra 12.2 (`tools/ghidra-scripts/ExportAll.java` exports decompiled code for searching).
-Reference: [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (controller support for this build).
 
 ## Contributions
 

@@ -1,0 +1,42 @@
+MW3 SPLIT-SCREEN (Spec Ops and Survival, 2 players on one screen)
+==================================================================
+For Call of Duty: Modern Warfare 3 (2011) on Steam, 64-bit single player / Special Ops (iw5sp.exe).
+Early test version. Play OFFLINE: the 64-bit MW3 still has remote code execution bugs in Special Ops.
+
+INSTALL
+1. Copy mw3ss.exe, mw3ss.dll and iw-pad.dll into the game folder (next to iw5sp.exe).
+   Steam: right-click the game > Manage > Browse local files.
+2. Start the game with mw3ss.exe instead of the normal launcher.
+   - Windows: double-click mw3ss.exe (Steam must be running).
+   - Steam Machine / Steam Deck / Linux (Proton, not tested yet): set the launch option to
+       bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%
+     and in Steam Input use a gamepad layout for each controller.
+   Starting iw5sp.exe directly runs the game without the mod.
+
+PLAY
+1. Connect two controllers. Player 1 uses the first one (IW-Pad), or mouse and keyboard if only one controller
+   is connected; player 2 uses the other one.
+2. At the menus, player 2 presses START. "PLAYER 2 JOINED" shows at the bottom of the screen
+   (START again leaves).
+3. Pick any Special Ops mission or Survival map the normal way: Special Ops > Solo Play.
+   It starts as a 2-player game with player 1 on the top half and player 2 on the bottom half.
+4. When the mission ends you are back at the menus and player 2 stays joined for the next one.
+
+PLAYER 2 CONTROLS
+  Left stick  move              Right stick  look
+  RT          fire              LT           aim down sights
+  A           jump / stand up   B            crouch (hold: prone)
+  X           reload / use / revive (hold)
+  Y           next weapon       LB / RB      tactical / frag grenade
+  L3          sprint            R3           melee
+
+KNOWN LIMITS
+- Player 2 sees no gun model in their view (crosshair, health, weapon name and ammo only).
+- Only player 1 can use the pause menu.
+- A level that uses its own picture-in-picture camera has it turned off while split screen is on.
+
+FILES
+  mw3ss.exe    launcher: starts the game and loads the mod
+  mw3ss.dll    the split-screen mod (writes mw3ss.log in the game folder)
+  iw-pad.dll   IW-Pad, controller support for player 1 (see third-party/)
+Uninstall: delete these three files.
