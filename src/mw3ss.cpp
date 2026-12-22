@@ -437,7 +437,7 @@ bool g_p2Invert = false;
 bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) is up
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
-void p2_script_key(const char* event);
+void p2_script_key(int command);
 void draw_p2_shop();
 bool shop_on_top();
 void shop_input(const XPad& p, WORD pressed);
@@ -790,13 +790,22 @@ void pad_poll() {
   if (pressed & X_DOWN) g_p2.slot = 1;
   if (pressed & X_LEFT) g_p2.slot = 2;
   if (pressed & X_RIGHT) g_p2.slot = 3;
-  if (pressed & X_RIGHT) p2_script_key("switch_to_remotemissile");
-  if (pressed & X_BACK) p2_script_key("survival_player_ready");
-  if ((pressed & X_Y) && at<uintptr_t>(0x141140c30) && at<int>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 4) == 5) p2_script_key("nag");
+  // Commands by number, in the order of the game's key list at 0x1404c1870 ("+attack" is 1).
+  static const struct { WORD button; int command; } kKeys[] = {
+      {X_R3, 3},   {X_RB, 5},    {X_LB, 7},     {X_X, 11},  {X_UP, 15}, {X_DOWN, 17}, {X_LEFT, 19},
+      {X_RIGHT, 21}, {X_B, 23}, {X_A, 25}, {X_Y, 66}, {X_BACK, 80}};
+  for (const auto& k : kKeys)
+    if (pressed & k.button) p2_script_key(k.command);
 
   uint32_t bits = 0;
-  if (p2_trigger(p.rt)) bits |= 0x1;
-  if (p.lt > 30) bits |= 0x800 | 0x80000;
+  static bool fireWas = false, aimWas = false;
+  const bool fire = p2_trigger(p.rt), aim = p.lt > 30;
+  if (fire) bits |= 0x1;
+  if (aim) bits |= 0x800 | 0x80000;
+  if (fire && !fireWas) p2_script_key(1);
+  if (aim && !aimWas) p2_script_key(13);
+  fireWas = fire;
+  aimWas = aim;
   if (b & X_X) bits |= 0x20;
   if (b & X_LB) bits |= 0x8000;
   if (b & X_RB) bits |= 0x4000;
@@ -1705,6 +1714,14 @@ void pip_setup() {
   // Same colour grading (vision set) as player 1: copy player 1's vision block 0x140546ae8 over the extra camera's, but
   // only while player 1 is at full health, so player 1's damage and bleed-out effects do not show in player 2's half.
   if (at<int>(0x14052a084 + 0x160) >= at<int>(0x14052a084 + 0x168)) memcpy(reinterpret_cast<void*>(va(0x14054cee0)), reinterpret_cast<void*>(va(0x140546ae8)), 0xe38);
+  // Thermal picture: the drone and missile cameras (0x14006a0f0), and thermal scopes.
+  const uintptr_t tps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  const uint32_t tw = at<uint32_t>(tps + 0x330);
+  bool thermal = at<uint32_t>(tps + 0x10) & 8;
+  if (!thermal && (tw & 0xff) && at<float>(tps + 0x338) >= 1.f)
+    thermal = reinterpret_cast<uint8_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140027100))(tw, (at<uint32_t>(tps + 0x334) >> 15) & 1);
+  if (at<uint32_t>(tps + 0x10) & 0x400) thermal = false;
+  at<uint8_t>(0x14054dd18) = thermal;
 }
 
 // Patched calls inside CG_DrawExtraCam:
@@ -2611,6 +2628,7 @@ void draw_health_bar(uintptr_t ps, float bottom) {
 // Bottom right corner of a player's half: grenades and equipment, weapon name, ammo. Same for both players; player 1's
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
+  if (ps == at<uintptr_t>(0x141140c30) + 0xb0d8 && g_p2Remote) return;  // looking through the drone or missile
   draw_grenades(ps, right, bottom - 74);
   const int w = at<int>(ps + 0x330);
   if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172, bottom - 62);
@@ -3214,15 +3232,17 @@ bool shop_take_reply(const char* text) {
 
 // Key events a mission's script waits for ("this player pressed that key"): the game keeps {client, command, event name}
 // at 0x141ef51f0 and the player's own game answers "n command". For player 2 the pad does.
-void p2_script_key(const char* event) {
+void p2_script_key(int command) {
   const int count = at<int>(0x141ef10ec);
   for (int i = 0; i < count && i < 512; i++) {
     const uintptr_t e = 0x141ef51f0 + uintptr_t(i) * 8;
-    if (at<int>(e) != 1) continue;
+    const int client = at<int>(e);
+    if ((client != 1 && client != -1) || at<uint16_t>(e + 4) != command) continue;
+    if (g_shopReplies >= 8) return;
+    snprintf(g_shopReply[g_shopReplies++], sizeof g_shopReply[0], "n %d", command);
     const char* name = reinterpret_cast<const char*(__fastcall*)(uint32_t)>(va(0x140255a60))(at<uint16_t>(e + 6));
-    if (!name || strcmp(name, event) || g_shopReplies >= 8) continue;
-    snprintf(g_shopReply[g_shopReplies++], sizeof g_shopReply[0], "n %d", at<uint16_t>(e + 4));
-    logf("p2 key event: %s", event);
+    logf("p2 key event: %d %s", command, name ? name : "");
+    return;  // one answer wakes everything that waits for this key
   }
 }
 
