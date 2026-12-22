@@ -11,7 +11,7 @@ via Proton).
   picture-in-picture camera)
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: crosshair, health, weapon and ammo, damage flash, "down" notice
-- player 2 has first-person hands and gun, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
+- player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
   restart and quit; either player's menu pauses the game for both
 
 Not yet: testing on Steam Machine. The published pre-release is older than this source.

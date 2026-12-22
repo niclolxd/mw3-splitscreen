@@ -220,14 +220,27 @@ struct P2Pad {
   bool stanceHeld = false;
   DWORD stanceT0 = 0;
   bool weapNext = false;
+  float gunOff[2] = {};    // aiming down sights: gun angles minus view angles (sway)
   int sel = 0;
   bool alt = false;
   DWORD lastSwitch = 0, lastPoll = 0, lastScan = 0;
   WORD heldMask = 0;       // buttons held when the pause menu closed: ignored until released
+  int fakeTap = 0;    // "!faketap MS": the fake trigger goes on and off every MS
   bool fake = false;  // "!fakepad": test input from the mailbox instead of XInput
   XPad fakePad{};
   DWORD fakeUntil = 0;  // fake input released at this tick (0 = held until the next command)
 } g_p2;
+
+// Player 2's input of every rendered frame since the last server frame. Player 1's commands reach the server one per
+// frame; sending only one per server frame (20 Hz) lost quick trigger taps and rounded every fire rate up to 50 ms steps.
+struct P2Input {
+  uint32_t buttons;
+  float pitch, yaw;
+  int8_t forward, right;
+};
+P2Input g_inq[40];
+int g_inqN = 0;
+P2Input g_inLast{};
 
 // PlayStation controllers read directly over HID (DualSense / DualSense Edge / DualShock 4, USB or Bluetooth), for
 // player 2 when Windows offers no second XInput pad (Steam Input does not always present them as XInput).
@@ -460,6 +473,8 @@ void p2_menu_close() {
   g_menu.open = false;
   g_p2.heldMask = g_p2.pad.buttons;  // the closing button must not also jump or crouch
   g_p2.latched = 0;
+  g_inqN = 0;
+  g_inLast.buttons = 0;
   settings_save();
   logf("player 2 menu closed");
 }
@@ -521,6 +536,34 @@ void pause_frame() {
   g_pauseOurs = want;
 }
 
+uintptr_t weapon_def(int w);
+// Is the fire trigger down? For pistols a quick spam rarely lets the trigger all the way up, so there a clear move
+// back counts as a release and a clear move in as a new pull. Other guns: a simple threshold, so easing off a held
+// trigger does not interrupt automatic fire.
+bool p2_trigger(BYTE rt) {
+  static bool down = false;
+  static int peak = 0, low = 0;
+  const int v = rt;
+  const uintptr_t ch = at<uintptr_t>(0x141140c30);
+  const int w = ch ? at<int>(ch + 0xb0d8 + 0x330) : 0;
+  const uintptr_t d = w & 0xff ? weapon_def(w) : 0;
+  if (!d || at<int>(d + 0x58) != 5) return down = v > 30;
+  if (down) {
+    if (v > peak) peak = v;
+    if (v <= 30 || v < peak - 50) {
+      down = false;
+      low = v;
+    }
+  } else {
+    if (v < low) low = v;
+    if (v > 30 && (v > low + 35 || low <= 30)) {
+      down = true;
+      peak = v;
+    }
+  }
+  return down;
+}
+
 // Every rendered frame: read the pad, integrate look, run the stance and weapon-switch button logic.
 void pad_poll() {
   if (!g_xget) return;
@@ -533,6 +576,7 @@ void pad_poll() {
   if (g_p2.fake) {
     if (g_p2.fakeUntil && GetTickCount() >= g_p2.fakeUntil) g_p2.fakePad = XPad{};
     g_p2.pad = g_p2.fakePad;
+    if (g_p2.fakeTap) g_p2.pad.rt = (now / g_p2.fakeTap) & 1 ? 255 : g_p2.fakePad.rt;  // up only to the fake trigger value
   } else if (g_p2.index >= 0 && g_xget(DWORD(g_p2.index), &g_p2.pad) == ERROR_SUCCESS) {
     // second XInput pad
   } else if (hid_get(g_p2.pad)) {
@@ -568,6 +612,7 @@ void pad_poll() {
   }
   if (g_pauseOurs) {  // player 1 paused: do not turn or act until the game runs again
     g_p2.latched = 0;
+    g_inqN = 0;
     return;
   }
 
@@ -597,7 +642,7 @@ void pad_poll() {
   if (pressed & X_Y) g_p2.weapNext = true;
 
   uint32_t bits = 0;
-  if (p.rt > 30) bits |= 0x1;
+  if (p2_trigger(p.rt)) bits |= 0x1;
   if (p.lt > 30) bits |= 0x800 | 0x80000;
   if (b & X_X) bits |= 0x20;
   if (b & X_LB) bits |= 0x8000;
@@ -605,6 +650,15 @@ void pad_poll() {
   if (b & X_L3) bits |= 0x2 | 0x2000;
   if (b & X_R3) bits |= 0x4;
   g_p2.latched |= bits;
+
+  P2Input in{g_p2.latched, g_p2.pitch, g_p2.yaw, int8_t(stick(p.ly, 0.24f) * 127.f), int8_t(stick(p.lx, 0.24f) * 127.f)};
+  g_p2.latched = 0;
+  if (g_p2.stance == 1) in.buttons |= 0x200;
+  if (g_p2.stance == 2) in.buttons |= 0x100;
+  // slow motion or a long server frame: join frames with equal buttons, so no press or release is lost
+  if (g_inqN && (g_inqN == 40 || (g_inqN >= 12 && g_inq[g_inqN - 1].buttons == in.buttons))) g_inqN--;
+  g_inq[g_inqN++] = in;
+  g_inLast = in;
 }
 
 uintptr_t weapon_def(int w) { return at<uintptr_t>(0x1404e8e60 + uintptr_t(w & 0xff) * 8); }
@@ -662,34 +716,52 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
   if (g_p2.alt) c.buttons |= 0x400000;
 }
 
-void p2_build_cmd(UserCmd& c) {
+// One usercmd for player 2 from the input of one rendered frame. pick: run the weapon choice (once per server frame).
+void p2_build_cmd(UserCmd& c, const P2Input& in, bool pick) {
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-  const uintptr_t gc = ps;  // gclient starts with the playerState
-  if (!g_p2.angInit) {      // continue from the last angles the server has: no snap
-    g_p2.pitch = at<int>(gc + 0xad60) * (360.f / 65536.f);
-    g_p2.yaw = at<int>(gc + 0xad64) * (360.f / 65536.f);
-    g_p2.angInit = true;
-  }
-  if (at<int>(ps + 0xc) & 0x400) g_p2.stance = 0;  // respawn
   const float* delta = reinterpret_cast<const float*>(ps + 0x60);
-  float view = norm180(g_p2.pitch + delta[0]);
+  float view = norm180(in.pitch + delta[0]);
   if (view > 85.f) view = 85.f;
   if (view < -85.f) view = -85.f;
-  g_p2.pitch = view - delta[0];
-
-  c.buttons = g_p2.latched;
-  g_p2.latched = 0;
-  if (g_p2.stance == 1) c.buttons |= 0x200;
-  if (g_p2.stance == 2) c.buttons |= 0x100;
-  p2_weapon(ps, c);
-  c.angles[0] = int(g_p2.pitch * (65536.f / 360.f)) & 0xffff;
-  c.angles[1] = int(g_p2.yaw * (65536.f / 360.f)) & 0xffff;
-  c.gunPitch = view;
-  c.gunYaw = norm180(g_p2.yaw + delta[1]);
-  if (g_p2.connected) {
-    c.forward = int8_t(stick(g_p2.pad.ly, 0.24f) * 127.f);
-    c.right = int8_t(stick(g_p2.pad.lx, 0.24f) * 127.f);
+  c.buttons = in.buttons;
+  static int weapon = 0, offhand = 0, alt = 0;
+  if (pick) {
+    UserCmd w{};
+    p2_weapon(ps, w);
+    weapon = w.weapon;
+    offhand = w.offhand;
+    alt = w.buttons;
   }
+  c.weapon = weapon;
+  c.offhand = offhand;
+  c.buttons |= alt;
+  c.angles[0] = int((view - delta[0]) * (65536.f / 360.f)) & 0xffff;
+  c.angles[1] = int(in.yaw * (65536.f / 360.f)) & 0xffff;
+  c.gunPitch = view + g_p2.gunOff[0];
+  c.gunYaw = norm180(in.yaw + delta[1] + g_p2.gunOff[1]);
+  if (g_p2.connected) {
+    c.forward = in.forward;
+    c.right = in.right;
+  }
+}
+
+// Once per server frame, before the commands: first angles, respawn, pitch limits.
+void p2_begin_cmds() {
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  if (!g_p2.angInit) {  // continue from the last angles the server has: no snap
+    g_p2.pitch = at<int>(ps + 0xad60) * (360.f / 65536.f);
+    g_p2.yaw = at<int>(ps + 0xad64) * (360.f / 65536.f);
+    g_p2.angInit = true;
+    g_inqN = 0;  // queued before the angles were known
+    g_inLast = P2Input{0, g_p2.pitch, g_p2.yaw, 0, 0};
+  }
+  if (at<int>(ps + 0xc) & 0x400) g_p2.stance = 0;  // respawn
+  const float d = at<float>(ps + 0x60);
+  float view = norm180(g_p2.pitch + d);
+  if (view > 85.f) view = 85.f;
+  if (view < -85.f) view = -85.f;
+  g_p2.pitch = view - d;
+  if (!g_p2.connected) g_inLast.buttons = 0;
 }
 
 bool local_start(const char* map, bool survival) {
@@ -749,13 +821,22 @@ void hook_pull_input() {
   const uintptr_t ent0 = 0x140f57cf0, ent1 = 0x140f57f90;
   if (at<int>(0x14252f4b8) < 4 || at<int>(0x142530ac8) != 4 || !at<uint8_t>(ent1 + 0xb4)) return;
   UserCmd c{};
-  c.serverTime = at<int>(0x14252b62c);
-  if (c.serverTime <= at<int>(0x1425332ec)) c.serverTime = at<int>(0x1425332ec) + 1;
+  const int last = at<int>(0x1425332ec), now = at<int>(0x14252b62c) > last ? at<int>(0x14252b62c) : last + 1;
   g_p2Tick++;
-  p2_build_cmd(c);
+  p2_begin_cmds();
+  if (!g_inqN) g_inq[g_inqN++] = g_inLast;  // no frame was drawn since the last one: the buttons are still held
+  int n = g_inqN;
+  if (n > now - last) n = now - last;  // at least 1 ms each; the newest ones win
+  if (now - last > 200) n = 1;         // first command after a load
   if (at<uint8_t>(ent0 + 0xb4)) at<uint8_t>(ent0 + 0xb2) |= 2;
   at<uint8_t>(ent1 + 0xb2) &= ~2;
-  reinterpret_cast<ClientUsercmd_t>(va(0x140263750))(1, &c);
+  for (int i = 0; i < n; i++) {
+    c = UserCmd{};
+    c.serverTime = last + int((long long)(now - last) * (i + 1) / n);
+    p2_build_cmd(c, g_inq[g_inqN - n + i], i == 0);
+    reinterpret_cast<ClientUsercmd_t>(va(0x140263750))(1, &c);
+  }
+  g_inqN = 0;
   at<uint8_t>(ent1 + 0xb2) |= 2;
   at<uint8_t>(ent0 + 0xb2) &= ~2;
   at<uint8_t>(ent1 + 0xb2) &= ~2;
@@ -871,13 +952,17 @@ void set_split(int mode) {
 // rendered frame, so the camera and the gun always agree. Player 2's own stick input is added every frame; only the
 // server's part of the view (delta angles: scripted turns, recoil) is interpolated.
 struct P2Sample {
-  float pos[3], ang[3], delta[3], ads;
+  float pos[3], ang[3], delta[3], ads, vel[3];
+  int bob;
 };
 P2Sample g_smPrev{}, g_smCur{};
 bool g_smHave = false;
 int g_smTick = 0;
 int g_frame = 0;  // rendered frames
 float g_adsNow = 0.f;
+float g_gunOffAll[3] = {};  // gun angles minus view angles
+float g_velNow[3] = {};
+int g_bobNow = 0;  // walking bob cycle, 0..255
 
 double seconds_between(LARGE_INTEGER a, LARGE_INTEGER b) {
   static LARGE_INTEGER f{};
@@ -894,6 +979,8 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   memcpy(s.ang, reinterpret_cast<void*>(ps + 0x10c), 12);
   memcpy(s.delta, reinterpret_cast<void*>(ps + 0x60), 12);
   s.ads = at<float>(ps + 0x338);
+  memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
+  s.bob = at<uint8_t>(ps + 0x18);
   const int cg = at<int>(0x14052a074), tick = cg / 50;
   float d2 = 0;
   for (int i = 0; i < 3; i++) d2 += (s.pos[i] - g_smCur.pos[i]) * (s.pos[i] - g_smCur.pos[i]);
@@ -911,6 +998,8 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
     delta[i] = a.delta[i] + norm180(b.delta[i] - a.delta[i]) * f;
   }
   g_adsNow = a.ads + (b.ads - a.ads) * f;
+  for (int i = 0; i < 3; i++) g_velNow[i] = a.vel[i] + (b.vel[i] - a.vel[i]) * f;
+  g_bobNow = (a.bob + int(float((b.bob - a.bob) & 255) * f)) & 255;
   if (!g_p2.angInit || at<int>(ps + 4) >= 6) return;
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
   const float dy = norm180(g_p2.yaw + b.delta[1] - b.ang[1]), dp = norm180(g_p2.pitch + b.delta[0] - b.ang[0]);
@@ -920,6 +1009,64 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   if (pitch < -85.f) pitch = -85.f;
   angles[0] = pitch;
   angles[1] = norm180(g_p2.yaw + delta[1]);
+}
+
+float p2_ads();
+extern float g_motionIdle;
+extern int g_idleTime;
+extern bool g_sway;
+float g_rawAng[3] = {};   // view angles before the walking bob
+float g_viewBob[3] = {};  // what the bob adds to them
+
+float g_landDip = 0.f;  // depth of the dip after landing (negative), and when player 2 landed
+int g_landTime = 0;
+float p2_land_dip() {  // down over 150 ms, back up over 300 ms, as in 0x14006a640
+  const int t = at<int>(0x14052a074) - g_landTime;
+  if (!g_landTime || t <= 0 || t >= 450) return 0.f;
+  return t < 150 ? g_landDip * t / 150.f : g_landDip * (450 - t) / 300.f;
+}
+
+// Player 2's playerState with this frame's smoothed values, for the game's own motion code.
+uintptr_t p2_smooth_ps(uintptr_t ps) {
+  alignas(16) static uint8_t copy[0x1000];
+  memcpy(copy, reinterpret_cast<void*>(ps), sizeof copy);
+  memcpy(copy + 0x28, g_velNow, 12);
+  memcpy(copy + 0x10c, g_rawAng, 12);
+  *reinterpret_cast<float*>(copy + 0x338) = p2_ads();
+  copy[0x18] = uint8_t(g_bobNow);
+  *reinterpret_cast<int*>(copy + 0x494) = g_idleTime;
+  return reinterpret_cast<uintptr_t>(copy);
+}
+
+// Walking bob of the camera, and the sway of overlay scopes: what CG_OffsetFirstPersonView 0x14006a640 does for
+// player 1, with the game's own functions.
+void p2_view_bob(uintptr_t ps, float eye[3], float ang[3]) {
+  memcpy(g_rawAng, ang, sizeof g_rawAng);
+  memset(g_viewBob, 0, sizeof g_viewBob);
+  const int pm = at<int>(ps + 4);
+  if (!g_sway || pm == 2 || pm == 3 || pm >= 6 || (at<uint32_t>(ps + 0xac) & 0x201800)) return;
+  const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
+  if ((w & 0xff) && !at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8)) return;
+  const uintptr_t cps = p2_smooth_ps(ps);
+  struct alignas(16) ViewMotion {
+    uintptr_t ps;
+    int damageTime, time;
+    float damagePitch, damageRoll, speed, dt, idle;
+  } v{};
+  v.ps = cps;
+  v.time = at<int>(0x14052a074);
+  v.speed = reinterpret_cast<float(__fastcall*)(uintptr_t, int)>(va(0x1400106d0))(cps, v.time);
+  v.dt = at<int>(0x14052a070) * 0.001f;
+  v.idle = g_motionIdle;
+  if (w & 0xff) reinterpret_cast<void(__fastcall*)(ViewMotion*, float*)>(va(0x14002c1b0))(&v, g_viewBob);
+  for (int i = 0; i < 3; i++) ang[i] += g_viewBob[i];
+  const float phase = float(g_bobNow) / at<float>(0x1403e4160) * at<float>(0x1403e8e38) * 2.f + at<float>(0x1403e8e44);
+  using Bob_t = float(__fastcall*)(uintptr_t ps, float phase, float speed);
+  eye[2] += reinterpret_cast<Bob_t>(va(0x14002c850))(cps, phase, v.speed) + p2_land_dip();
+  const float side = reinterpret_cast<Bob_t>(va(0x14002c760))(cps, phase, v.speed);
+  float ax[9];
+  reinterpret_cast<void (*)(const float*, float*)>(va(0x1402bd1d0))(ang, ax);
+  for (int i = 0; i < 3; i++) eye[i] -= ax[3 + i] * side;  // to the right
 }
 
 bool p2_eye(float eye[3], float angles[3]) {
@@ -936,6 +1083,7 @@ bool p2_eye(float eye[3], float angles[3]) {
     if (frame != g_frame) {
       frame = g_frame;
       p2_smooth(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+      p2_view_bob(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
     }
     memcpy(eye, e, sizeof e);
     memcpy(angles, a, sizeof a);
@@ -1029,10 +1177,12 @@ bool install_ears() {
 
 float p2_ads();
 // ---- "!trace N": record N rendered frames of player 2's motion to mw3ss_trace.csv (choppiness checks) ----
-struct TraceRow { double t; int cg, dt, sv; float pos[3], ang[3], delta[3], cmd[2], eye[3], out[3], ads, adsOut; int anim, ef; DWORD th; };
+struct TraceRow { double t; int cg, dt, sv; float pos[3], ang[3], delta[3], cmd[2], eye[3], out[3], ads, adsOut; int anim, ef; DWORD th; float g1[3], g2[3]; };
 TraceRow* g_trace = nullptr;
 int g_traceN = 0, g_traceMax = 0;
 DWORD g_svThread = 0;
+extern bool g_camMove;
+extern float g_camAxis[9], g_camPos[3];
 void trace_frame(const float* eye, const float* ang) {
   if (g_traceN >= g_traceMax || !at<uintptr_t>(0x141140c30)) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -1049,18 +1199,28 @@ void trace_frame(const float* eye, const float* ang) {
   r.cmd[0] = g_p2.pitch; r.cmd[1] = g_p2.yaw;
   memcpy(r.eye, eye, 12); memcpy(r.out, ang, 12);
   r.ads = at<float>(ps + 0x338); r.adsOut = p2_ads();
+  for (int i = 0; i < 3; i++) {  // gun angles minus view angles: player 1, player 2 (last frame)
+    r.g1[i] = norm180(at<float>(0x140546a2c + i * 4) - at<float>(0x140539d60 + i * 4));
+    r.g2[i] = g_gunOffAll[i];
+  }
+  r.g1[2] = r.g2[2] = 0;
+  r.dt = at<int>(0x14052a070);
+  float ca[3];
+  reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(g_camAxis, ca);
+  if (g_camMove) r.g2[2] = norm180(ca[0]);  // camera bone pitch
+  r.g1[2] = norm180(at<float>(0x140539d60) - at<float>(0x14052a084 + 0x10c));
   r.anim = at<int>(ps + 0x1fc); r.ef = at<int>(ps + 0xac); r.th = g_svThread;
   if (g_traceN < g_traceMax) return;
   char path[MAX_PATH];
   snprintf(path, sizeof path, "%smw3ss_trace.csv", g_dir);
   if (FILE* o = fopen(path, "w")) {
-    fprintf(o, "t,cg,dt,sv,px,py,pz,ap,ay,ar,dp,dy,dr,cp,cy,ex,ey,ez,op,oy,or,ads,adsout,anim,ef,svth\n");
+    fprintf(o, "t,cg,dt,sv,px,py,pz,ap,ay,ar,dp,dy,dr,cp,cy,ex,ey,ez,op,oy,or,ads,adsout,anim,ef,svth,g1p,g1y,cam1,g2p,g2y,cam2\n");
     for (int i = 0; i < g_traceN; i++) {
       const TraceRow& q = g_trace[i];
-      fprintf(o, "%.2f,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%d,%x,%d\n",
+      fprintf(o, "%.2f,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%d,%x,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
               q.t, q.cg, q.dt, q.sv, q.pos[0], q.pos[1], q.pos[2], q.ang[0], q.ang[1], q.ang[2], q.delta[0], q.delta[1], q.delta[2],
               q.cmd[0], q.cmd[1], q.eye[0], q.eye[1], q.eye[2], q.out[0], q.out[1], q.out[2], q.ads, q.adsOut, q.anim, q.ef,
-              q.th == g_mainThread);
+              q.th == g_mainThread, q.g1[0], q.g1[1], q.g1[2], q.g2[0], q.g2[1], q.g2[2]);
     }
     fclose(o);
   }
@@ -1069,6 +1229,8 @@ void trace_frame(const float* eye, const float* ang) {
 
 float p2_ads();
 extern DWORD g_svThread;
+extern bool g_camMove;
+extern float g_camAxis[9], g_camPos[3];
 void pip_setup() {
   float eye[3], ang[3], axis[9];
   if (!p2_eye(eye, ang)) {
@@ -1076,6 +1238,15 @@ void pip_setup() {
     return;
   }
   reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, axis);
+  if (g_camMove && !g_camTest) {
+    float v[9];
+    memcpy(v, axis, sizeof v);
+    for (int r = 0; r < 3; r++) {
+      eye[r] += g_camPos[0] * v[r] + g_camPos[1] * v[3 + r] + g_camPos[2] * v[6 + r];
+      for (int c = 0; c < 3; c++)
+        axis[r * 3 + c] = g_camAxis[r * 3] * v[c] + g_camAxis[r * 3 + 1] * v[3 + c] + g_camAxis[r * 3 + 2] * v[6 + c];
+    }
+  }
   trace_frame(eye, ang);
   memcpy(g_ear2.pos, eye, sizeof eye);
   memcpy(g_ear2.axis, axis, sizeof axis);
@@ -1181,9 +1352,7 @@ alignas(16) uint8_t g_p2Pose[0x70];
 void* g_p2Model = nullptr;
 int g_p2LastTime = 0;
 float g_gunF = 27.f, g_gunR = 10.f, g_gunU = -6.f, g_gunAdsF = 14.f, g_gunAdsU = -4.1f, g_gunAdsR = 0.f;  // tune with "!gunpos F R U adsF adsU adsR"
-float g_bobPhase = 0.f;
 bool g_showGun = true;  // "!gun 0|1"
-LARGE_INTEGER g_bobLast{};
 
 uint32_t g_p2ModelWeapon = 0;
 // The gun and its attachments as DObj models, like CG_ChangeViewmodelDobj (0x140073cf0): optic in weapon bits 12-14
@@ -1225,10 +1394,12 @@ int g_p2AnimState = -1;                   // hand block +0x18: last weapon anima
 uint32_t g_p2LastWeapon = 0;              // 0x140539eb0: weapon of the last animation
 typedef void(__fastcall* SetAnim_t)(void* obj, uint32_t anim, float weight, float time, float rate, int, int, int);
 
+extern bool g_motionOn;
 void p2_gun_forget() {  // level change: the engine dropped the memory, do not free it
   memset(g_p2Obj, 0, sizeof g_p2Obj);
   g_p2Model = nullptr;
   g_p2Tree = nullptr;
+  g_motionOn = false;
 }
 void p2_gun_free() {
   if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
@@ -1258,6 +1429,42 @@ void p2_gun_start_anims(uint32_t w) {
   g_p2AnimState = -1;
   g_p2LastWeapon = w;
 }
+// Sounds marked in the hands animation (reload, bolt, weapon switch, knife): the game plays them for player 1 in
+// 0x1400731c0, right after advancing the animation. Same for player 2, from player 2's position.
+bool g_logNotes = false;
+void p2_anim_sounds(uintptr_t ps) {
+  struct Note { const char* name; uintptr_t pad; };
+  const Note* notes = nullptr;
+  const int n = reinterpret_cast<int(__fastcall*)(const Note**)>(va(0x1402f9100))(&notes);
+  if (n <= 0 || !notes) return;
+  const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
+  const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+  const uintptr_t wd = at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8);
+  if (!(w & 0xff) || !wd) return;
+  using Table_t = char(__fastcall*)(uint32_t, uint8_t, const uint16_t**, const uint16_t**);
+  using FindString_t = uint32_t(__fastcall*)(const char*);
+  using String_t = const char*(__fastcall*)(uint32_t);
+  using FindAlias_t = void*(__fastcall*)(const char*);
+  using Play_t = int(__fastcall*)(void* alias, int ent, const float* origin, int, int);
+  const uint16_t *marks = nullptr, *sounds = nullptr;
+  if (!reinterpret_cast<Table_t>(va(0x140026380))(w, alt, &marks, &sounds)) {
+    marks = *reinterpret_cast<const uint16_t**>(wd + 0x30);
+    sounds = *reinterpret_cast<const uint16_t**>(wd + 0x38);
+  }
+  if (!marks || !sounds) return;
+  for (int i = 0; i < n; i++) {
+    if (!notes[i].name) continue;
+    const uint32_t id = reinterpret_cast<FindString_t>(va(0x140255ab0))(notes[i].name);
+    for (int k = 0; id && k < 24 && marks[k]; k++) {
+      if (marks[k] != id || !sounds[k]) continue;
+      const char* name = reinterpret_cast<String_t>(va(0x140255a60))(sounds[k]);
+      void* alias = name ? reinterpret_cast<FindAlias_t>(va(0x1402bff70))(name) : nullptr;
+      if (g_logNotes) logf("p2 anim sound: %s -> %s%s", notes[i].name, name ? name : "?", alias ? "" : " (not loaded)");
+      if (alias) reinterpret_cast<Play_t>(va(0x140273fd0))(alias, 1, reinterpret_cast<const float*>(ps + 0x1c), 0, 1);
+    }
+  }
+}
+
 void p2_gun_animate(uintptr_t ps) {
   static uint8_t savedPs[0x400], savedHand[0x40];
   uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
@@ -1279,10 +1486,95 @@ void p2_gun_animate(uintptr_t ps) {
   memcpy(hand, savedHand, sizeof savedHand);
   memcpy(cgPs, savedPs, sizeof savedPs);
   reinterpret_cast<void(__fastcall*)(void*, float, int)>(va(0x1402f93f0))(g_p2Obj, at<int>(0x14052a070) * 0.001f, 1);
+  p2_anim_sounds(ps);
   reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_p2Obj);  // pose again this frame
 }
 
+// ---- Player 2's weapon motion: idle "breathing", lag when turning, walking bob, crouch tilt ----
+// The game's own code (BG weapon position, 0x14002c990) with player 2's state. Its input block, as CG_AddViewWeapon
+// 0x14006e990 fills it for player 1:
+struct alignas(16) WeaponMotion {
+  uintptr_t ps;
+  float speed, dt;     // +0x08 horizontal speed, +0x0c frame time in seconds
+  float idle;          // +0x10 idle amount, eased between stances
+  int time;            // +0x14
+  int damageTime;      // +0x18
+  float damage[2];     // +0x1c
+  float rot[3];        // +0x24 movement tilt
+  float move[3];       // +0x30 movement offset
+  float kick[3];       // +0x3c recoil angles
+  float kickVel[3];    // +0x48
+  float swayAng[3];    // +0x54 lag when turning
+  float swayPos[3];    // +0x60
+  float lastView[3];   // +0x6c
+  float bob[3];        // +0x78 output
+  int shockStart, shockLen, shockFade;  // +0x84 shell shock
+};
+static_assert(sizeof(WeaponMotion) == 0x90 && offsetof(WeaponMotion, lastView) == 0x6c, "layout of the game's block");
+WeaponMotion g_motion{};
+bool g_motionOn = false;
+int g_idleTime = 0;
+float g_motionIdle = 1.f;  // idle amount after the last frame
+bool g_sway = true;  // "!sway 0|1"
+
+// Turns view angles + eye into the gun's angles and position. ps: player 2's playerState.
+void p2_weapon_motion(uintptr_t ps, uint32_t w, const float eye[3], const float ang[3], float gunPos[3], float gunAng[3]) {
+  const uintptr_t cps = p2_smooth_ps(ps);
+  WeaponMotion& m = g_motion;
+  if (!g_motionOn) {
+    m = WeaponMotion{};
+    m.idle = 1.f;
+    memcpy(m.lastView, g_rawAng, sizeof m.lastView);
+    g_motionOn = true;
+  }
+  m.ps = cps;
+  m.dt = at<int>(0x14052a070) * 0.001f;
+  m.time = at<int>(0x14052a074);
+  m.speed = reinterpret_cast<float(__fastcall*)(uintptr_t, int)>(va(0x1400106d0))(cps, m.time);
+  m.shockFade = 3000;
+  reinterpret_cast<void(__fastcall*)(uintptr_t, float, int*)>(va(0x140018a50))(cps, m.dt, &g_idleTime);
+  *reinterpret_cast<int*>(cps + 0x494) = g_idleTime;
+  float off[4] = {}, rot[4] = {}, sway[9], view[9], gun[9];
+  reinterpret_cast<void(__fastcall*)(WeaponMotion*, float*, float*)>(va(0x14002c990))(&m, off, rot);
+  g_motionIdle = m.idle;
+  auto axis = reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0));
+  axis(rot, sway);
+  axis(ang, view);
+  for (int r = 0; r < 3; r++)
+    for (int c = 0; c < 3; c++) gun[r * 3 + c] = sway[r * 3] * view[c] + sway[r * 3 + 1] * view[3 + c] + sway[r * 3 + 2] * view[6 + c];
+  reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(gun, gunAng);
+  for (int i = 0; i < 3; i++) gunPos[i] = eye[i] + off[0] * view[i] + off[1] * view[3 + i] + off[2] * view[6 + i];
+  gunPos[2] += p2_land_dip() * at<float>(0x1403e524c);  // the gun dips further than the view
+  // While aiming down sights shots follow the gun, not the view (scopes drawn as an overlay move the view instead).
+  const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
+  const bool sights = p2_ads() > 0.f && reinterpret_cast<bool(__fastcall*)(uint32_t, uint8_t)>(va(0x140027ae0))(w, alt) &&
+                      !*reinterpret_cast<int*>(reinterpret_cast<uintptr_t(__fastcall*)(uint32_t, uint8_t)>(va(0x1400264c0))(w, alt) + 0x20);
+  for (int i = 0; i < 2; i++) g_p2.gunOff[i] = g_viewBob[i] + (sights ? norm180(gunAng[i] - ang[i]) : 0.f);
+}
+
+// The hands animations carry a camera bone (tag_camera) that moves the view: the knife lunge, some reloads. The game
+// moves player 1's camera with it (0x14006b786). Same for player 2: the bone's place relative to the gun is taken when
+// the gun is posed and applied to the camera on the next frame.
+float g_camAxis[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, g_camPos[3] = {};
+bool g_camMove = false;
+
+void p2_read_camera_bone(const float gunPos[3], const float gunAxis[9]) {
+  if (!g_p2Tree) return;
+  float ax[9], org[3];
+  using TagMatrix_t = int(__fastcall*)(void* pose, void* obj, uint32_t tag, float* axis, float* origin);
+  if (!reinterpret_cast<TagMatrix_t>(va(0x140040200))(g_p2Pose, g_p2Obj, at<uint16_t>(0x1413b8362), ax, org)) return;
+  for (int r = 0; r < 3; r++) {
+    g_camPos[r] = 0;
+    for (int k = 0; k < 3; k++) g_camPos[r] += (org[k] - gunPos[k]) * gunAxis[r * 3 + k];
+    for (int c = 0; c < 3; c++)
+      g_camAxis[r * 3 + c] = ax[r * 3] * gunAxis[c * 3] + ax[r * 3 + 1] * gunAxis[c * 3 + 1] + ax[r * 3 + 2] * gunAxis[c * 3 + 2];
+  }
+  g_camMove = true;
+}
+
 void p2_add_weapon() {
+  g_p2.gunOff[0] = g_p2.gunOff[1] = 0.f;
+  g_camMove = false;
   if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   const int now = at<int>(0x14052a074);
@@ -1331,30 +1623,26 @@ void p2_add_weapon() {
   if (g_p2Tree) p2_gun_animate(ps);
   float eye[3], ang[3], ax[9];
   if (!p2_eye(eye, ang)) return;
-  // a small walking bob from the horizontal speed
-  LARGE_INTEGER t;
-  QueryPerformanceCounter(&t);
-  const float dt = g_bobLast.QuadPart ? float(seconds_between(g_bobLast, t)) : 0.f;
-  g_bobLast = t;
-  const float vx = at<float>(ps + 0x28), vy = at<float>(ps + 0x2c);
-  float k = sqrtf(vx * vx + vy * vy) / 190.f;
-  if (k > 1.f) k = 1.f;
-  g_bobPhase += (dt < 0.1f ? dt : 0.1f) * (6.f + 4.f * k);
-  const float s = sinf(g_bobPhase);
   const float ads = p2_ads();
-  const float bobR = s * 0.35f * k * (1.f - ads), bobU = -fabsf(s) * 0.3f * k * (1.f - ads);
-  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, ax);  // forward, left, up
+  float gunPos[3], gunAng[3];
+  memcpy(gunPos, eye, sizeof eye);
+  memcpy(gunAng, ang, sizeof ang);
+  g_p2.gunOff[0] = g_p2.gunOff[1] = 0.f;
+  if (g_sway) p2_weapon_motion(ps, w, eye, ang, gunPos, gunAng);
+  for (int i = 0; i < 3; i++) g_gunOffAll[i] = norm180(gunAng[i] - ang[i]);
+  reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(gunAng, ax);  // forward, left, up
   // the animations place the hands relative to the eye; the static gun needs an offset
   const float F = g_p2Tree ? 0.f : g_gunF + (g_gunAdsF - g_gunF) * ads;
-  const float R = (g_p2Tree ? 0.f : g_gunR + (g_gunAdsR - g_gunR) * ads) + bobR;
-  const float U = (g_p2Tree ? 0.f : g_gunU + (g_gunAdsU - g_gunU) * ads) + bobU;
+  const float R = (g_p2Tree ? 0.f : g_gunR + (g_gunAdsR - g_gunR) * ads);
+  const float U = (g_p2Tree ? 0.f : g_gunU + (g_gunAdsU - g_gunU) * ads);
   memcpy(g_p2Pose, reinterpret_cast<void*>(va(0x140546a08)), 0x70);
   float* o = reinterpret_cast<float*>(g_p2Pose + 0x18);
   float* pa = reinterpret_cast<float*>(g_p2Pose + 0x24);
-  for (int i = 0; i < 3; i++) o[i] = eye[i] + ax[i] * F - ax[3 + i] * R + ax[6 + i] * U;
-  pa[0] = ang[0] + 0.4f * k * fabsf(s) * (1.f - ads);
-  pa[1] = ang[1];
-  pa[2] = ang[2];
+  for (int i = 0; i < 3; i++) o[i] = gunPos[i] + ax[i] * F - ax[3 + i] * R + ax[6 + i] * U;
+  pa[0] = gunAng[0];
+  pa[1] = gunAng[1];
+  pa[2] = gunAng[2];
+  p2_read_camera_bone(o, ax);
   const uint32_t fx = at<uint8_t>(at<uintptr_t>(0x1406402f8) + 0x10) ? 3u : 0u;
   reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_p2Obj, g_p2Pose, 0x7ff, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
 }
@@ -1690,7 +1978,25 @@ typedef void*(__fastcall* LastAlias_t)(uint8_t, uint32_t, uint8_t);
 void* __fastcall hook_last_alias(uint8_t pl, uint32_t w, uint8_t alt) {
   return reinterpret_cast<LastAlias_t>(va(0x140023df0))(pl || is_p2_cent(g_flashCent), w, alt);
 }
+// Landing: the view and gun dip after a jump. The game does this in CG_EntityEvent for player 1 only (events
+// 0x70..0x8e land, 0x8f..0xad hard land); player 2's character gets the same events.
+typedef void(__fastcall* EntityEvent_t)(int lc, uint8_t* cent, int event, uint8_t flags);
+EntityEvent_t g_origEntityEvent = nullptr;
+void __fastcall hook_entity_event(int lc, uint8_t* cent, int event, uint8_t flags) {
+  if (event >= 0x70 && event <= 0xad && is_p2_cent(cent)) {
+    int dip = *reinterpret_cast<int*>(cent + 0xe4);
+    if (event >= 0x8f) dip = reinterpret_cast<int(__fastcall*)(float)>(va(0x140010720))(float(dip));
+    if (dip > 0) {
+      g_landDip = -float(dip);
+      g_landTime = at<int>(0x14052a074);
+    }
+  }
+  g_origEntityEvent(lc, cent, event, flags);
+}
 bool install_sound() {
+  static const uint8_t ev[] = {0x48, 0x8b, 0xc4, 0x44, 0x89, 0x40, 0x18};  // just after the function's own null check
+  g_origEntityEvent = reinterpret_cast<EntityEvent_t>(detour(0x140042549, ev, sizeof ev, reinterpret_cast<void*>(hook_entity_event)));
+  if (!g_origEntityEvent) return false;
   bool ok = patch_call(0x140070edc, 0x140071130, reinterpret_cast<void*>(hook_flash_sound));
   ok = patch_call(0x140071166, 0x140023d70, reinterpret_cast<void*>(hook_fire_alias)) && ok;
   ok = patch_call(0x1400711d6, 0x140023df0, reinterpret_cast<void*>(hook_last_alias)) && ok;
@@ -1902,6 +2208,10 @@ void mod_command(char* line) {
     g_logCbuf = arg && *arg == '1';
   } else if (!strcmp(line, "!gun")) {
     g_showGun = !arg || *arg != '0';
+  } else if (!strcmp(line, "!faketap")) {
+    g_p2.fakeTap = arg ? atoi(arg) : 0;
+  } else if (!strcmp(line, "!sway")) {
+    g_sway = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunanim")) {
     g_gunAnim = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunpos")) {
@@ -1913,6 +2223,7 @@ void mod_command(char* line) {
     g_camTest = arg && *arg == '1';
   } else if (!strcmp(line, "!svcmdlog")) {
     g_logSvCmd = arg && *arg == '1';
+    g_logNotes = g_logSvCmd;
   } else if (!strcmp(line, "!pad")) {
     g_p2.forcedIndex = arg ? atoi(arg) : -1;
     g_p2.index = g_p2.forcedIndex >= 0 ? g_p2.forcedIndex : -1;
