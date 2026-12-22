@@ -675,6 +675,117 @@ void hook_draw_2d(int lc, float* org, float* axis) {
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
+// ---- Milestone 4: player 2's HUD, drawn in the bottom half after both 3D views, before menus/UI ----
+using DrawPic_t = void (*)(float x, float y, float w, float h, float s0, float t0, float s1, float t1, const float* rgba,
+                           void* material);
+using DrawText_t = void (*)(const char* text, int maxChars, void* font, float x, float y, float xScale, float yScale,
+                            float rotation, const float* rgba, int style);
+using ClipKey_t = unsigned long long (*)(unsigned weapon, char alt);
+using AmmoReserve_t = int (*)(uintptr_t ps, unsigned weapon, char alt);
+using FindAsset_t = void* (*)(int type, const char* name, int allowDefault);
+
+void hud_rect(float x, float y, float w, float h, const float* rgba) {
+  reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
+}
+
+void* hud_font() {
+  static void* font = nullptr;
+  if (!font) font = reinterpret_cast<FindAsset_t>(va(0x1400a5a20))(0x18, "fonts/hudbigfont", 0);
+  return font ? font : at<void*>(0x14064fe38);
+}
+
+void hud_text(const char* s, float x, float y, float scale, const float* rgba, bool alignRight = false) {
+  if (alignRight) x -= float(strlen(s)) * 21.f * scale;  // rough width; the font has no cheap measure call here
+  reinterpret_cast<DrawText_t>(va(0x1401d2520))(s, 0x7fffffff, hud_font(), x, y, scale, scale, 0.f, rgba, 3);
+}
+
+// "iw5_acr_sp" -> "ACR"
+void weapon_label(int w, char* out, size_t n) {
+  out[0] = 0;
+  const uintptr_t complete = at<uintptr_t>(0x1404e86e0 + uintptr_t(w & 0xff) * 8);
+  if (!complete) return;
+  const char* name = *reinterpret_cast<const char* const*>(complete);
+  if (!name) return;
+  if (!strncmp(name, "iw5_", 4)) name += 4;
+  size_t i = 0;
+  for (; name[i] && i + 1 < n; i++) out[i] = char(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+  out[i] = 0;
+  for (const char* suffix : {"_SP", "_MP", "_SO"}) {
+    const size_t l = strlen(out);
+    if (l > 3 && !strcmp(out + l - 3, suffix)) out[l - 3] = 0;
+  }
+}
+
+void draw_p2_hud() {
+  if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  if (!at<uintptr_t>(0x141140c30)) return;
+  const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
+  const float white[4] = {1, 1, 1, 0.85f}, shadow[4] = {0, 0, 0, 0.5f};
+
+  // Damage flash: red over the half when health drops, fading over ~0.6 s.
+  static int lastHealth = 0;
+  static DWORD flashAt = 0;
+  const int health = at<int>(ps + 0x160), maxHealth = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
+  if (health < lastHealth) flashAt = GetTickCount();
+  lastHealth = health;
+  const DWORD since = GetTickCount() - flashAt;
+  if (flashAt && since < 600) {
+    const float red[4] = {0.6f, 0, 0, 0.35f * (1.f - since / 600.f)};
+    hud_rect(0, y0, W, h, red);
+  }
+
+  if (health <= 0) {  // down or dead
+    const float c[4] = {1, 0.3f, 0.3f, 1};
+    hud_text("PLAYER 2 DOWN", W / 2 - 110, y0 + h / 2, 0.6f, c);
+    return;
+  }
+
+  // Crosshair: four short bars around the centre of the half (wider while not aiming).
+  const float cx = W / 2, cy = y0 + h / 2;
+  const float ads = at<float>(ps + 0x338);
+  if (ads < 0.5f) {
+    const float gap = 8.f, len = 7.f, t = 2.f;
+    hud_rect(cx - t / 2, cy - gap - len, t, len, white);
+    hud_rect(cx - t / 2, cy + gap, t, len, white);
+    hud_rect(cx - gap - len, cy - t / 2, len, t, white);
+    hud_rect(cx + gap, cy - t / 2, len, t, white);
+  }
+
+  // Health bar, bottom left.
+  const float bw = 180, bh = 7, bx = 24, by = H - 28;
+  float frac = float(health) / float(maxHealth);
+  if (frac > 1) frac = 1;
+  const float fill[4] = {frac < 0.35f ? 0.9f : 0.85f, frac < 0.35f ? 0.2f : 0.85f, frac < 0.35f ? 0.2f : 0.85f, 0.85f};
+  hud_rect(bx - 1, by - 1, bw + 2, bh + 2, shadow);
+  hud_rect(bx, by, bw * frac, bh, fill);
+
+  // Weapon and ammo, bottom right.
+  const int w = at<int>(ps + 0x330);
+  if (w & 0xff) {
+    const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
+    const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
+    int clip = 0;
+    for (int i = 0; i < 15; i++)
+      if (at<int>(ps + 0x3cc + i * 0xc) == int(key)) clip = at<int>(ps + 0x3cc + i * 0xc + 4);
+    const int reserve = reinterpret_cast<AmmoReserve_t>(va(0x14001fb20))(ps, unsigned(w), alt);
+    char label[48], ammo[32];
+    weapon_label(w, label, sizeof label);
+    snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
+    hud_text(ammo, W - 24, H - 22, 0.5f, white, true);
+    hud_text(label, W - 24, H - 50, 0.35f, white, true);
+  }
+
+  // Divider between the halves.
+  const float line[4] = {0, 0, 0, 1};
+  hud_rect(0, y0 - 1, W, 2, line);
+}
+
+void hook_scr_2d_begin() {  // 0x1400837fb: SCR_DrawScreenField's 2D setup after the 3D views
+  reinterpret_cast<Void_t>(va(0x1401d2930))();
+  draw_p2_hud();
+}
+
 bool install_m3() {
   bool ok = patch_call(0x140083793, 0x140068ed0, reinterpret_cast<void*>(hook_draw_active_frame));
   ok = patch_call(0x14006b83f, 0x140068a80, reinterpret_cast<void*>(hook_calc_fov)) && ok;
@@ -682,6 +793,7 @@ bool install_m3() {
   ok = patch_call(0x14005437e, 0x140054a00, reinterpret_cast<void*>(hook_pip_viewport)) && ok;
   ok = patch_call(0x1400546a6, 0x1402bbf30, reinterpret_cast<void*>(hook_pip_fov)) && ok;
   ok = patch_call(0x140054835, 0x140054de0, reinterpret_cast<void*>(hook_pip_bodies)) && ok;
+  ok = patch_call(0x1400837fb, 0x1401d2930, reinterpret_cast<void*>(hook_scr_2d_begin)) && ok;
   return ok;
 }
 
