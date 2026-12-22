@@ -1015,6 +1015,34 @@ float g_bobPhase = 0.f;
 bool g_showGun = true;  // "!gun 0|1"
 LARGE_INTEGER g_bobLast{};
 
+uint32_t g_p2ModelWeapon = 0;
+// The gun and its attachments as DObj models, like CG_ChangeViewmodelDobj (0x140073cf0): optic in weapon bits 12-14
+// (its reticle in 21-23), underbarrel in 15-16, others in 17-20. Returns the number of models.
+int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
+  int n = 0;
+  auto add = [&](void* m) {
+    if (m && n < 8) out[n++] = DObjModel{m, 0, 0, {}};
+  };
+  add(gun);
+  const uintptr_t wc = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
+  if (!wc) return n;
+  const uint32_t camo = (w >> 8) & 0xf;
+  auto raw = [](uintptr_t p) { return p ? *reinterpret_cast<uintptr_t*>(p) : 0; };
+  auto attachment = [&](uint32_t listOff, uint32_t i) { const uintptr_t l = raw(wc + listOff); return l ? raw(l + i * 8) : 0; };
+  auto view_model = [&](uintptr_t a) { const uintptr_t l = a ? raw(a + 0x28) : 0; return l ? raw(l + camo * 8) : 0; };
+  if (const uint32_t s = (w >> 12) & 7) {
+    const uintptr_t a = attachment(0x20, s - 1);
+    if (const uintptr_t m = view_model(a)) {
+      add(reinterpret_cast<void*>(m));
+      if (const uintptr_t r = raw(a + 0x30)) add(reinterpret_cast<void*>(raw(r + ((w >> 21) & 7) * 8)));
+    }
+  }
+  if (const uint32_t u = (w >> 15) & 3) add(reinterpret_cast<void*>(view_model(attachment(0x28, u - 1))));
+  for (uint32_t i = 0; i < 4; i++)
+    if ((w >> 17) & (1u << i)) add(reinterpret_cast<void*>(view_model(attachment(0x30, i))));
+  return n;
+}
+
 void p2_add_weapon() {
   if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -1035,13 +1063,20 @@ void p2_add_weapon() {
   if (!model)
     if (uintptr_t a = at<uintptr_t>(wd + 0x2f0)) model = at<void*>(a + ((w >> 8) & 0xf) * 8);
   if (!model) return;
-  if (model != g_p2Model) {  // weapon change: rebuild
+  if (model != g_p2Model || w != g_p2ModelWeapon) {  // weapon change: rebuild
     if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
     memset(g_p2Obj, 0, sizeof g_p2Obj);
-    DObjModel m{model, 0, 0, {}};
-    reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(&m, 1, nullptr, g_p2Obj, 0);
+    DObjModel m[8];
+    const int n = p2_gun_models(w, model, m);
+    reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, nullptr, g_p2Obj, 0);
+    // hide the parts this weapon does not have (every attachment is built into the gun model)
+    typedef void(__fastcall * HideTags_t)(void*, uint8_t, uint32_t);
+    typedef void(__fastcall * HideParts_t)(uint32_t, void*, uint32_t);
+    reinterpret_cast<HideTags_t>(va(0x14002a880))(g_p2Obj, uint8_t(w), 0);
+    reinterpret_cast<HideParts_t>(va(0x140029cc0))(w, g_p2Obj, 0);
     g_p2Model = model;
-    logf("p2 gun model: weapon %x", w);
+    g_p2ModelWeapon = w;
+    logf("p2 gun model: weapon %x, %d models", w, n);
   }
   float eye[3], ang[3], ax[9];
   if (!p2_eye(eye, ang)) return;
