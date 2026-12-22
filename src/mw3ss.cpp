@@ -1021,7 +1021,7 @@ uint32_t g_p2ModelWeapon = 0;
 int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
   int n = 0;
   auto add = [&](void* m) {
-    if (m && n < 8) out[n++] = DObjModel{m, 0, 0, {}};
+    if (m && n < 10) out[n++] = DObjModel{m, 0, 0, {}};
   };
   add(gun);
   const uintptr_t wc = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
@@ -1043,18 +1043,84 @@ int p2_gun_models(uint32_t w, void* gun, DObjModel* out) {
   return n;
 }
 
+// ---- Animated hands and gun ----
+// Player 2's own copy of the game's view weapon: hands + gun + attachments with an animation tree built from the
+// weapon's animations (like 0x140073cf0), driven by the game's own function (0x140075b40), which takes a playerState.
+// That function also reads a few player 1 globals; player 2's values are put there for the length of the call only.
+bool g_gunAnim = true;                    // "!gunanim 0": static gun only
+alignas(16) uint8_t g_p2Anims[0xe00];     // weapon info block (0x140539ec0 layout; animations at +0x28)
+void* g_p2Tree = nullptr;
+int g_p2AnimState = -1;                   // hand block +0x18: last weapon animation
+uint32_t g_p2LastWeapon = 0;              // 0x140539eb0: weapon of the last animation
+typedef void(__fastcall* SetAnim_t)(void* obj, uint32_t anim, float weight, float time, float rate, int, int, int);
+
+void p2_gun_forget() {  // level change: the engine dropped the memory, do not free it
+  memset(g_p2Obj, 0, sizeof g_p2Obj);
+  g_p2Model = nullptr;
+  g_p2Tree = nullptr;
+}
+void p2_gun_free() {
+  if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
+  if (g_p2Tree) reinterpret_cast<void(__fastcall*)(void*)>(va(0x14023f2e0))(g_p2Tree);
+  p2_gun_forget();
+}
+// Hands for the view weapon, or null when this weapon has no animations (then the static gun is used).
+void* p2_hands(uintptr_t wd, uint32_t w) {
+  const uintptr_t wc = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
+  if (!g_gunAnim || !wc) return nullptr;
+  const uintptr_t names = *reinterpret_cast<uintptr_t*>(wc + 0x38);
+  const char* idle = names ? *reinterpret_cast<const char**>(names + 8) : nullptr;
+  if (!idle || !*idle) return nullptr;
+  if (void* h = at<void*>(0x140539ec0)) return h;
+  return *reinterpret_cast<void**>(wd + 0x10);
+}
+void p2_gun_start_anims(uint32_t w) {
+  auto set = reinterpret_cast<SetAnim_t>(va(0x1402fd420));
+  reinterpret_cast<void(__fastcall*)(void*, int, int)>(va(0x1402fa810))(g_p2Tree, 0, 0);
+  set(g_p2Obj, 0, 1.f, 0.f, 1.f, 0, 1, 0);
+  set(g_p2Obj, 1, 1.f, 0.f, 1.f, 0, 1, 0);
+  const uintptr_t anims = *reinterpret_cast<uintptr_t*>(g_p2Tree);
+  if (*reinterpret_cast<uintptr_t*>(anims + 0x290) != *reinterpret_cast<uintptr_t*>(anims + 0x20)) {
+    set(g_p2Obj, 0x28, 1.f, 0.f, 0.f, 0, 1, 0);
+    reinterpret_cast<void(__fastcall*)(void*, uint32_t, float)>(va(0x1402fd920))(g_p2Tree, 0x28, 1.f);
+  }
+  g_p2AnimState = -1;
+  g_p2LastWeapon = w;
+}
+void p2_gun_animate(uintptr_t ps) {
+  static uint8_t savedPs[0x400], savedHand[0x40];
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  uint8_t* hand = reinterpret_cast<uint8_t*>(va(0x14054e0c0));
+  memcpy(savedPs, cgPs, sizeof savedPs);
+  memcpy(savedHand, hand, sizeof savedHand);
+  const uint32_t savedWeapon = at<uint32_t>(0x140539eb0);
+  memcpy(cgPs, reinterpret_cast<void*>(ps), sizeof savedPs);
+  memset(hand, 0, sizeof savedHand);
+  *reinterpret_cast<void**>(hand) = g_p2Obj;
+  *reinterpret_cast<void**>(hand + 8) = g_p2Tree;
+  *reinterpret_cast<int*>(hand + 0x18) = g_p2AnimState;
+  at<uint32_t>(0x140539eb0) = g_p2LastWeapon;
+  reinterpret_cast<void(__fastcall*)(int, uintptr_t, int)>(va(0x140075b40))(0, ps, 0);
+  g_p2AnimState = *reinterpret_cast<int*>(hand + 0x18);
+  g_p2LastWeapon = at<uint32_t>(0x140539eb0);
+  at<uint32_t>(0x140539eb0) = savedWeapon;
+  memcpy(hand, savedHand, sizeof savedHand);
+  memcpy(cgPs, savedPs, sizeof savedPs);
+  reinterpret_cast<void(__fastcall*)(void*, float, int)>(va(0x1402f93f0))(g_p2Obj, at<int>(0x14052a070) * 0.001f, 1);
+  reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_p2Obj);  // pose again this frame
+}
+
 void p2_add_weapon() {
   if (!g_local || at<int>(0x142530ac8) != 4 || !at<uintptr_t>(0x141140c30)) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   const int now = at<int>(0x14052a074);
   if (now < g_p2LastTime) {  // new level: the engine dropped its model memory; forget ours without freeing
-    memset(g_p2Obj, 0, sizeof g_p2Obj);
-    g_p2Model = nullptr;
+    p2_gun_forget();
   }
   g_p2LastTime = now;
   const int pm = at<int>(ps + 4);
   if (pm == 2 || pm == 3 || pm >= 6 || at<int>(ps + 0x160) <= 0 || (at<uint32_t>(ps + 0xac) & 0x201800)) return;
-  const uint32_t w = at<uint32_t>(ps + 0x330);
+  const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));  // a grenade while throwing one
   if (!(w & 0xff)) return;
   const uintptr_t wd = at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8);
   if (!wd) return;
@@ -1063,12 +1129,22 @@ void p2_add_weapon() {
   if (!model)
     if (uintptr_t a = at<uintptr_t>(wd + 0x2f0)) model = at<void*>(a + ((w >> 8) & 0xf) * 8);
   if (!model) return;
-  if (model != g_p2Model || w != g_p2ModelWeapon) {  // weapon change: rebuild
-    if (g_p2Model) reinterpret_cast<DObjFree_t>(va(0x1402f4540))(g_p2Obj);
-    memset(g_p2Obj, 0, sizeof g_p2Obj);
-    DObjModel m[8];
-    const int n = p2_gun_models(w, model, m);
-    reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, nullptr, g_p2Obj, 0);
+  if (model != g_p2Model || w != g_p2ModelWeapon || (g_p2Tree && !g_gunAnim)) {  // weapon change: rebuild
+    p2_gun_free();
+    DObjModel m[12];
+    int n = 0;
+    void* hands = p2_hands(wd, w);
+    if (hands) {
+      memset(g_p2Anims, 0, sizeof g_p2Anims);
+      reinterpret_cast<void(__fastcall*)(uint64_t, void*)>(va(0x1400701e0))(w, g_p2Anims);
+      g_p2Tree = reinterpret_cast<void*(__fastcall*)(void*)>(va(0x14023f2d0))(g_p2Anims + 0x28);
+      m[n++] = DObjModel{hands, 0, 0, {}};
+    }
+    const int gun = n;
+    n += p2_gun_models(w, model, m + n);
+    if (g_p2Tree) m[gun].boneName = at<uint16_t>(0x1413b835e);  // tag_weapon
+    reinterpret_cast<DObjCreate_t>(va(0x1402f4080))(m, n, g_p2Tree, g_p2Obj, 0);
+    if (g_p2Tree) p2_gun_start_anims(w);
     // hide the parts this weapon does not have (every attachment is built into the gun model)
     typedef void(__fastcall * HideTags_t)(void*, uint8_t, uint32_t);
     typedef void(__fastcall * HideParts_t)(uint32_t, void*, uint32_t);
@@ -1076,8 +1152,9 @@ void p2_add_weapon() {
     reinterpret_cast<HideParts_t>(va(0x140029cc0))(w, g_p2Obj, 0);
     g_p2Model = model;
     g_p2ModelWeapon = w;
-    logf("p2 gun model: weapon %x, %d models", w, n);
+    logf("p2 gun model: weapon %x, %d models%s", w, n, g_p2Tree ? ", animated" : "");
   }
+  if (g_p2Tree) p2_gun_animate(ps);
   float eye[3], ang[3], ax[9];
   if (!p2_eye(eye, ang)) return;
   // a small walking bob from the horizontal speed
@@ -1093,9 +1170,10 @@ void p2_add_weapon() {
   const float ads = p2_ads();
   const float bobR = s * 0.35f * k * (1.f - ads), bobU = -fabsf(s) * 0.3f * k * (1.f - ads);
   reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(ang, ax);  // forward, left, up
-  const float F = g_gunF + (g_gunAdsF - g_gunF) * ads;
-  const float R = g_gunR + (g_gunAdsR - g_gunR) * ads + bobR;
-  const float U = g_gunU + (g_gunAdsU - g_gunU) * ads + bobU;
+  // the animations place the hands relative to the eye; the static gun needs an offset
+  const float F = g_p2Tree ? 0.f : g_gunF + (g_gunAdsF - g_gunF) * ads;
+  const float R = (g_p2Tree ? 0.f : g_gunR + (g_gunAdsR - g_gunR) * ads) + bobR;
+  const float U = (g_p2Tree ? 0.f : g_gunU + (g_gunAdsU - g_gunU) * ads) + bobU;
   memcpy(g_p2Pose, reinterpret_cast<void*>(va(0x140546a08)), 0x70);
   float* o = reinterpret_cast<float*>(g_p2Pose + 0x18);
   float* pa = reinterpret_cast<float*>(g_p2Pose + 0x24);
@@ -1521,6 +1599,8 @@ void mod_command(char* line) {
     g_logCbuf = arg && *arg == '1';
   } else if (!strcmp(line, "!gun")) {
     g_showGun = !arg || *arg != '0';
+  } else if (!strcmp(line, "!gunanim")) {
+    g_gunAnim = !arg || *arg != '0';
   } else if (!strcmp(line, "!gunpos")) {
     if (arg) sscanf(arg, "%f %f %f %f %f %f", &g_gunF, &g_gunR, &g_gunU, &g_gunAdsF, &g_gunAdsU, &g_gunAdsR);
     logf("gun pos %.1f %.1f %.1f ads %.1f %.1f", g_gunF, g_gunR, g_gunU, g_gunAdsF, g_gunAdsU);
