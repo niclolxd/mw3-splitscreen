@@ -1,6 +1,7 @@
 // mw3ss.dll: MW3 split-screen mod for iw5sp.exe (Steam x64 build, see FEASIBILITY.md). Loaded by mw3ss.exe.
 // Milestone 0: logging, call-site hooks, and a command mailbox (mw3ss_cmd.txt next to the exe is executed as
 // console commands once per frame, then deleted) for driving tests from outside the game.
+#include <new>
 #include <windows.h>
 #include <math.h>
 #include <setupapi.h>
@@ -2742,7 +2743,9 @@ void draw_partner_tags(uintptr_t ps2, float top) {
 
 #ifdef MW3SS_TEST
 // Test builds only: a dot where player 2's aim assist aims, and how strong it is there (green: on the target).
+bool g_aimDot = false;  // "!aimdot 1"
 void draw_aim_dot(float top) {
+  if (!g_aimDot) return;
   AimTarget t;
   if (!g_aimAssist || g_p2Remote || !g_ear2Valid || !p2_best_target(t)) return;
   float d[3], v[3] = {};
@@ -3192,20 +3195,92 @@ struct BoostedXp {
 // player data; player 2's copy stands in only while the menu draws or handles a key, so nothing of it is ever saved.
 extern bool g_logSvCmd;
 char g_shopWant[64] = "";    // menu to open for player 2 on the next frame
-bool g_shopPopup = false;    // opened with "popupopen"
 bool g_shopOpen = false;     // player 2 is using a menu
+bool g_shopClose = false;    // the mission closes it
 char g_shopReply[8][256];    // choices waiting for the next server frame
 int g_shopReplies = 0;
 int g_shopIndex = 0;         // the menu's number in the script's list
 bool g_shopQuit = false;     // the script has been told the menu is closed
 
-struct ShopData {  // player 2's data in place of player 1's, for one call
+// Each player has menus of their own. The game has one set (which are open, the chosen row, what has the focus), kept
+// partly in the menus themselves. Player 1's is the one in place; player 2's is kept here and exchanged for it while
+// something is done with player 2's shop.
+struct P2Ui {
+  static constexpr int kMenus = 256, kItems = 8000;
+  int count = 0;  // menus loaded when this was made; 0: not in use
+  uint8_t stack[0x84];
+  int mode;
+  uint32_t flags[kMenus], items[kItems];
+  int cursor[kMenus];
+};
+P2Ui g_p2Ui;
+bool g_inP2Ui = false;
+constexpr uintptr_t kUi = 0x142605050;
+
+template <class F> void ui_each(F each) {  // each(menu number, menu, first item number or -1)
+  int item = 0;
+  for (int i = 0; i < at<int>(kUi + 0x1438) && i < P2Ui::kMenus; i++) {
+    const uintptr_t menu = at<uintptr_t>(kUi + 0x38 + uintptr_t(i) * 8);
+    if (!menu) continue;
+    const char* name = at<const char*>(menu + 8);
+    int first = -1;
+    if (name && strstr(name, "armory") && at<uintptr_t>(menu + 0xc0) && item + at<int>(menu + 0xb8) <= P2Ui::kItems) {
+      first = item;
+      item += at<int>(menu + 0xb8);
+    }
+    each(i, menu, first);
+  }
+}
+
+void p2_ui_make() {  // nothing open, nothing chosen
+  memset(g_p2Ui.stack, 0, sizeof g_p2Ui.stack);
+  g_p2Ui.mode = 0;
+  g_p2Ui.count = at<int>(kUi + 0x1438);
+  ui_each([](int i, uintptr_t menu, int first) {
+    g_p2Ui.flags[i] = at<uint32_t>(menu + 0x58) & ~6u;
+    g_p2Ui.cursor[i] = -1;
+    for (int k = 0; first >= 0 && k < at<int>(menu + 0xb8); k++)
+      g_p2Ui.items[first + k] = at<uint32_t>(at<uintptr_t>(at<uintptr_t>(menu + 0xc0) + uintptr_t(k) * 8) + 0x50) & ~2u;
+  });
+}
+
+template <class T> void exchange(T& a, T& b) {
+  const T t = a;
+  a = b;
+  b = t;
+}
+void p2_ui_exchange() {
+  uint8_t t[sizeof g_p2Ui.stack];
+  void* stack = reinterpret_cast<void*>(va(kUi + 0x1440));
+  memcpy(t, stack, sizeof t);
+  memcpy(stack, g_p2Ui.stack, sizeof t);
+  memcpy(g_p2Ui.stack, t, sizeof t);
+  exchange(at<int>(0x142615b20), g_p2Ui.mode);
+  ui_each([](int i, uintptr_t menu, int first) {
+    exchange(at<uint32_t>(menu + 0x58), g_p2Ui.flags[i]);
+    exchange(at<int>(at<uintptr_t>(menu) + 0xa8), g_p2Ui.cursor[i]);
+    for (int k = 0; first >= 0 && k < at<int>(menu + 0xb8); k++)
+      exchange(at<uint32_t>(at<uintptr_t>(at<uintptr_t>(menu + 0xc0) + uintptr_t(k) * 8) + 0x50), g_p2Ui.items[first + k]);
+  });
+}
+int p2_ui_open() {  // how many menus player 2 has open
+  int n;
+  memcpy(&n, g_p2Ui.stack + 0x80, 4);
+  return g_p2Ui.count ? n : 0;
+}
+
+struct ShopData {  // player 2's data and menus in place of player 1's, for one call
+  uint32_t keys[2];
   static constexpr size_t kSize = 0x1ffc;
   bool on;
   static uint8_t* local() { return reinterpret_cast<uint8_t*>(va(0x141f09989)); }
   static uint8_t* saved() { static uint8_t s[kSize]; return s; }
-  ShopData() : on(g_shopOpen && g_local && GetCurrentThreadId() == g_mainThread) {
+  ShopData() : on(g_shopOpen && !g_inP2Ui && g_p2Ui.count && g_local && GetCurrentThreadId() == g_mainThread) {
     if (!on) return;
+    g_inP2Ui = true;
+    keys[0] = at<uint32_t>(0x1406e2550);  // who has the keyboard: stays as it is for player 1
+    keys[1] = at<uint32_t>(0x1406e2554);
+    p2_ui_exchange();
     memcpy(saved(), local(), kSize);
     memcpy(local(), reinterpret_cast<void*>(va(0x14252d06c + 16000)), kSize);
     int xp;
@@ -3216,6 +3291,10 @@ struct ShopData {  // player 2's data in place of player 1's, for one call
   }
   ~ShopData() {
     if (!on) return;
+    p2_ui_exchange();
+    at<uint32_t>(0x1406e2550) = keys[0];
+    at<uint32_t>(0x1406e2554) = keys[1];
+    g_inP2Ui = false;
     memcpy(local(), saved(), kSize);
     menus_recalculate();
   }
@@ -3224,6 +3303,7 @@ struct ShopData {  // player 2's data in place of player 1's, for one call
 
 void shop_key(int key) {
   ShopData d;
+  if (!d.on) return;
   auto press = reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0));
   press(0, key, 1);
   press(0, key, 0);
@@ -3238,11 +3318,10 @@ void shop_server_cmd(const char* text) {
     if (g_logSvCmd || (name && strstr(name, "armory"))) logf("p2 menu: %s (%s)", name ? name : "?", text);
     if (name && strstr(name, "armory")) {
       snprintf(g_shopWant, sizeof g_shopWant, "%s", name);
-      g_shopPopup = popup;
       g_shopIndex = n;
     }
   } else if (g_shopOpen && !strncmp(text, "popupclose", 10)) {
-    reinterpret_cast<void(__fastcall*)(int, uint8_t)>(va(0x140299aa0))(0, 1);
+    g_shopClose = true;  // in shop_frame
   } else if (!strncmp(text, "popupclose", 10) || !strncmp(text, "closemenu", 9)) {
     g_shopWant[0] = 0;
   }
@@ -3250,7 +3329,7 @@ void shop_server_cmd(const char* text) {
 
 // The menu's answer, a console command queued by the menu: "cmd mr N choice". True when it was player 2's.
 bool shop_take_reply(const char* text) {
-  if (!g_shopOpen || strncmp(text, "cmd mr ", 7) || g_shopReplies >= 8) return false;
+  if (!g_inP2Ui || strncmp(text, "cmd mr ", 7) || g_shopReplies >= 8) return false;
   char* out = g_shopReply[g_shopReplies++];
   snprintf(out, sizeof g_shopReply[0], "%s", text + 4);
   if (char* e = strpbrk(out, "\r\n;")) *e = 0;
@@ -3306,7 +3385,7 @@ const char* raw_top_menu() {
   const char* name = m ? *reinterpret_cast<const char* const*>(m + 8) : nullptr;
   return name ? name : "";
 }
-bool shop_on_top() { return g_shopOpen && !game_menu_up() && strstr(raw_top_menu(), "armory"); }
+bool shop_on_top() { return g_shopOpen && p2_ui_open() > 0; }
 
 void draw_p2_shop() {
   if (!shop_on_top() || !g_split) return;
@@ -3326,7 +3405,7 @@ void draw_p2_shop() {
   g_halfTop = top;
   {
     ShopData d;
-    reinterpret_cast<IntFn_t>(va(0x14029d170))(0);
+    if (d.on) reinterpret_cast<IntFn_t>(va(0x14029d170))(0);
     at<int>(0x14260506c) = arrow;
   }
   g_halfTop = 0.f;
@@ -3336,14 +3415,14 @@ void draw_p2_shop() {
 using UiKey_t = void(__fastcall*)(int lc, int key, int down);
 UiKey_t g_origUiKey = nullptr;
 void __fastcall hook_ui_key(int lc, int key, int down) {  // 0x14029baa0
-  if (g_shopOpen || !g_local || !strstr(raw_top_menu(), "armory")) return g_origUiKey(lc, key, down);
+  if (g_inP2Ui || !g_local || !strstr(raw_top_menu(), "armory")) return g_origUiKey(lc, key, down);
   BoostedXp boost;
   g_origUiKey(lc, key, down);
 }
 
 void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's menus
   auto draw = reinterpret_cast<IntFn_t>(va(0x14029d170));
-  if (g_shopOpen || !strstr(raw_top_menu(), "armory")) return draw(lc);
+  if (g_inP2Ui || !strstr(raw_top_menu(), "armory")) return draw(lc);
   BoostedXp boost;
   if (!g_split) return draw(lc);
   static uint8_t saved[3][0x70], half[0x70];  // player 1's shop fits in the top half
@@ -3359,32 +3438,88 @@ void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's 
 
 void shop_end(const char* why) {
   g_shopOpen = false;
+  g_p2Ui.count = 0;
   g_p2.heldMask = g_p2.pad.buttons;  // the closing button must not also act in the game
   if (!g_shopQuit && g_shopReplies < 8) snprintf(g_shopReply[g_shopReplies++], sizeof g_shopReply[0], "mr %d quit", g_shopIndex);
   logf("p2 menu closed: %s", why);
+}
+
+// A shop list starts on its first row; the game picks "share $500", which comes first in the menu's item list. Going
+// back from a list returns to the row it was opened from.
+struct ShopRows {
+  uintptr_t last = 0;
+  int frames = 0, start = -1, seenN = 0;
+  struct { uintptr_t menu; int cursor; } seen[8] = {};
+};
+void shop_first_row(ShopRows& s) {
+  auto& [last, frames, start, seenN, seen] = s;
+  const uintptr_t dc = va(0x142605050);
+  const int n = at<int>(dc + 0x14c0);
+  const bool shop = g_local && at<int>(0x1406e2558) == 6 && n >= 1 && n <= 16 && strstr(raw_top_menu(), "armory");
+  if (!shop) {
+    last = 0;
+    seenN = 0;
+    return;
+  }
+  const uintptr_t menu = at<uintptr_t>(dc + 0x1440 + (n - 1) * 8);
+  int& cursor = at<int>(at<uintptr_t>(menu) + 0xa8);
+  if (menu != last) {
+    last = menu;
+    frames = 0;
+    start = -1;
+    for (int i = 0; i < seenN; i++)
+      if (seen[i].menu == menu) start = seen[i].cursor;
+    const int count = at<int>(menu + 0xb8);
+    const uintptr_t items = at<uintptr_t>(menu + 0xc0);
+    for (int i = 0; start < 0 && items && i < count && i < 512; i++) {
+      const uintptr_t item = at<uintptr_t>(items + i * 8);
+      const char* name = item ? at<const char*>(item) : nullptr;
+      if (name && strstr(name, "_POPUP_")) start = i;
+    }
+  }
+  if (start > 0 && frames < 3) {  // a few frames: rows become selectable when the menu has been worked out once
+    frames++;
+    if (cursor != start) {
+      cursor = start - 1;
+      auto next = reinterpret_cast<void*(__fastcall*)(uintptr_t, uintptr_t, int)>(va(0x1402ac5d0));
+      BoostedXp boost;  // (player 2's data already has it)
+      next(dc, menu, 1);
+    }
+    return;
+  }
+  int i = 0;
+  while (i < seenN && seen[i].menu != menu) i++;
+  if (i == seenN && seenN < 8) seenN++;
+  if (i < 8) seen[i] = {menu, cursor};
 }
 
 void shop_frame(bool inGame) {
   if (!inGame) {
     g_shopWant[0] = 0;
     g_shopOpen = false;
+    g_p2Ui.count = 0;
     g_shopReplies = 0;
     return;
   }
-  if (g_shopOpen) {
-    if (at<int>(0x142605050 + 0x14c0) == 0) shop_end("done");
-    else if (game_menu_up() && !g_p1Menu && strstr(raw_top_menu(), "armory")) shop_end("player 1 opened a shop");
+  if (g_shopOpen && g_shopClose) {
+    ShopData d;
+    if (d.on) reinterpret_cast<void(__fastcall*)(int, uint8_t)>(va(0x140299aa0))(0, 1);
   }
-  if (g_shopWant[0] && !g_shopOpen && !game_menu_up() && !g_menu.open && !load_wait()) {
+  g_shopClose = false;
+  if (g_shopOpen && p2_ui_open() == 0) shop_end("done");
+  if (g_shopWant[0] && !g_shopOpen && (!game_menu_up() || strstr(raw_top_menu(), "armory")) &&
+      !g_menu.open && !load_wait()) {
     char name[64];
     snprintf(name, sizeof name, "%s", g_shopWant);
     g_shopWant[0] = 0;
     g_shopOpen = true;
     g_shopQuit = false;
-    ShopData d;
-    if (g_shopPopup) reinterpret_cast<int(__fastcall*)(int, const char*, char)>(va(0x14029ce80))(0, name, 1);
-    else reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14029bfa0))(0, name);
-    reinterpret_cast<void(__fastcall*)(int, uint32_t)>(va(0x14007f310))(0, ~0x10u);
+    p2_ui_make();
+    {
+      ShopData d;
+      at<int>(0x142615b20) = 9;  // a mission's popup (0x14029ce80, without moving the mouse)
+      reinterpret_cast<void(__fastcall*)(uintptr_t, const char*)>(va(0x1402ad950))(va(kUi), name);
+    }
     logf("p2 menu open: %s", name);
   }
 }
@@ -3423,6 +3558,14 @@ void menu_frame() {
   }
   pause_frame();
   shop_frame(g_local && state == 6);
+  static ShopRows rows1, rows2;
+  shop_first_row(rows1);
+  if (g_shopOpen) {
+    ShopData d;
+    if (d.on) shop_first_row(rows2);
+  } else {
+    rows2 = ShopRows{};
+  }
   full_menu_frame(g_local && state == 6);
   if (g_local && state == 6) g_sawActive = true;
   if (g_local && g_p2Joined && state == 6 && !g_split && !g_menuFull) set_split(2);
@@ -3537,7 +3680,6 @@ void mod_command(char* line) {
     pdata_dump(arg);
   } else if (!strcmp(line, "!shop")) {  // test: open a menu for player 2
     snprintf(g_shopWant, sizeof g_shopWant, "%s", arg ? arg : "survival_armory_weapon");
-    g_shopPopup = true;
   } else if (!strcmp(line, "!flash")) {
     if (arg) sscanf(arg, "%d %d", &g_flashKind, &g_flashMask);
   } else if (!strcmp(line, "!csv") && arg) {  // log a table of the game
@@ -3552,6 +3694,29 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!level50")) {
     g_level50 = !arg || *arg != '0';
 #ifdef MW3SS_TEST
+  } else if (!strcmp(line, "!aimdot")) {
+    g_aimDot = arg && *arg == '1';
+  } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
+    reinterpret_cast<int(__fastcall*)(int, const char*, char)>(va(0x14029ce80))(0, arg, 1);
+  } else if (!strcmp(line, "!key1") && arg) {
+    reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0))(0, atoi(arg), 1);
+    reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0))(0, atoi(arg), 0);
+  } else if (!strcmp(line, "!key2") && arg) {
+    shop_key(atoi(arg));
+  } else if (!strcmp(line, "!rows")) {  // each player's open menu and chosen row
+    for (int p = 1; p <= 2; p++) {
+      const bool two = p == 2;
+      if (two && !g_shopOpen) break;
+      alignas(ShopData) char room[sizeof(ShopData)];
+      ShopData* d = two ? new (room) ShopData : nullptr;
+      const int n = at<int>(kUi + 0x14c0);
+      const uintptr_t m = n > 0 && n <= 16 ? at<uintptr_t>(kUi + 0x1440 + (n - 1) * 8) : 0;
+      const int cur = m ? at<int>(at<uintptr_t>(m) + 0xa8) : -1;
+      const uintptr_t it = cur >= 0 ? at<uintptr_t>(at<uintptr_t>(m + 0xc0) + cur * 8) : 0;
+      const char* name = it ? at<const char*>(it) : nullptr;
+      logf("rows: player %d open %d %s row %d %s", p, n, raw_top_menu(), cur, name ? name : "-");
+      if (d) d->~ShopData();
+    }
   } else if (!strcmp(line, "!rushwave")) {
     g_rushWave = arg ? atoi(arg) : 0;
 #endif
