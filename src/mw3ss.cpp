@@ -2145,6 +2145,16 @@ void p2_add_weapon() {
   reinterpret_cast<AddViewDObj_t>(va(0x1401d62c0))(g_p2Obj, g_p2Pose, 0x7ff, fx, eye, 0.f, at<uint8_t>(wd + 0x995));
 }
 
+// The camera sits inside the missile player 2 steers: its model is left out (of both views; its trail stays).
+using AddDObj_t = void(__fastcall*)(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale);
+void __fastcall hook_missile_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140040b40
+  if (g_local && g_split && at<uintptr_t>(0x141140c30)) {
+    const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    if ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == (ent & 0xffff)) return;
+  }
+  reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
+}
+
 void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, but not player 2's own
   if (g_camTest) return;  // clean comparison: no bodies, no gun
   auto orig = reinterpret_cast<IntIntFn_t>(va(0x140054de0));
@@ -2154,10 +2164,6 @@ void hook_pip_bodies(int lc, int flag) {  // 0x140054835: re-add player bodies, 
   }
   const uint8_t b = at<uint8_t>(0x14054ed34);
   if (!g_p2Remote) at<uint8_t>(0x14054ed34) = b & ~1;  // seen from outside through a drone or missile
-  // The camera sits inside the missile: leave its model out of player 2's picture.
-  const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-  if (g_p2Remote && (at<uint32_t>(rps + 0x10) & 2) && at<uint32_t>(rps + 0x44) < 0x7fe)
-    reinterpret_cast<void(__fastcall*)(uint32_t)>(va(0x1401d68e0))(at<uint32_t>(rps + 0x44));
   orig(lc, flag);
   at<uint8_t>(0x14054ed34) = b;
   if (g_showGun) p2_add_weapon();
@@ -2305,6 +2311,22 @@ float hud_width(const char* s, float scale) {
 
 // Player 2's "press X to ..." prompt (the game's own is CG_DrawCursorhint near 0x14004fc84, for player 1 only). The
 // server puts it in each player's state: +0x1b4 kind (5 = weapon), +0x1b8 hint string or -1, +0x1bc entity.
+// The picture of the gun on the ground, under the prompt (0x14004f...: icons by weapon at 0x14050be20, their shape in the
+// weapon's data: 0 square, 1 two to one, 2 four to one).
+void draw_pickup_picture(uintptr_t ps, float cx, float top, float k) {
+  const int ent = at<int>(ps + 0x1bc);
+  if (at<int>(ps + 0x1b4) != 5 || at<int>(ps + 0x1b8) >= 0 || ent < 0 || ent >= 0x7fe) return;
+  const uintptr_t cent = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
+  const uint32_t w = at<uint32_t>(cent + 0x158);
+  const uintptr_t def = w & 0xff ? at<uintptr_t>(0x1404e8e60 + (w & 0xff) * 8) : 0;
+  void* icon = def ? at<void*>(0x14050be20 + ((w & 0xff) + 4) * 8) : nullptr;
+  if (!icon || at<uint8_t>(cent + 0xdc) == 3) return;
+  const int shape = at<uintptr_t>(def + 0x328) ? at<int>(def + 0x330) : at<uintptr_t>(def + 0x318) ? at<int>(def + 0x320) : 0;
+  const float width = (shape ? 64.f : 32.f) * k, height = (shape == 2 ? 16.f : 32.f) * k;
+  const float white[4] = {1, 1, 1, 0.9f};
+  reinterpret_cast<DrawPic_t>(va(0x1401d2090))(cx - width / 2, top, width, height, 0, 0, 1, 1, white, icon);
+}
+
 bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   using Localize_t = const char* (*)(const char*);
   using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
@@ -2350,6 +2372,7 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   if (name[0]) {
     if (k && out[k - 1] != ' ') put(" ");
     put(name);
+    if (k > 5 && !_strnicmp(out, "press", 5)) memcpy(out, out[1] == 'R' ? "HOLD " : "Hold ", 5);  // see hook_use
   }
   out[k] = 0;
   return k > 0;
@@ -2445,8 +2468,17 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
   static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};  // slots: up, down, left, right
   const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f}, dim[4] = {1, 1, 1, 0.28f};
   uint32_t weapon[4] = {};
+  uint8_t mode[4] = {};  // 1: the second mode (grenade launcher, underbarrel shotgun) of the gun in hand
   bool any = false;
+  const uint32_t held = at<uint32_t>(ps + 0x330);
+  const bool altOn = at<uint32_t>(ps + 0x334) & 0x8000;
   for (int i = 0; i < 4; i++) {
+    if (at<int>(ps + 0x4dc + i * 4) == 2 && (held & 0xff) && weapon_def(int(held)) &&
+        reinterpret_cast<uint8_t(__fastcall*)(uint64_t)>(va(0x1400271d0))(held)) {
+      weapon[i] = held;
+      mode[i] = 1;
+      any = true;
+    }
     if (at<int>(ps + 0x4dc + i * 4) != 1) continue;
     const uint32_t w = at<uint32_t>(ps + 0x4ec + i * 4);
     if (!(w & 0xff) || !weapon_def(int(w))) continue;
@@ -2459,12 +2491,12 @@ void draw_equipment(uintptr_t ps, float cx, float cy) {
   hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
   for (int i = 0; i < 4; i++) {
     const uint32_t w = weapon[i];
-    const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, 0) : 0;
-    const float* c = !w ? dim : ammo <= 0 ? none : at<uint32_t>(ps + 0x330) == w ? sel : normal;
+    const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, mode[i]) : 0;
+    const float* c = !w ? dim : ammo <= 0 ? none : held == w && (!mode[i] || altOn) ? sel : normal;
     hud_rect(cx - s / 2 + dx[i] * (s + 1), cy - s / 2 + dy[i] * (s + 1), s, s, c);
     if (!w) continue;
-    void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, 0);
-    const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, 0) != 0;
+    void* icon = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, mode[i]);
+    const bool wide = reinterpret_cast<int(__fastcall*)(uint32_t, uint8_t)>(va(0x140023170))(w, mode[i]) != 0;
     const float h = wide ? 22.f : 29.f, width = wide ? 44.f : 29.f, off = 13.f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
     const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
@@ -2517,7 +2549,8 @@ void menus_recalculate() {
 // (0x1402abb70) from the HUD's menu list 0x14062d000. Called while player 2's state, area and camera are in place.
 void paint_p2_hud_menus() {
   static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
-                                      "unlock_hint", "armory_unlock_hint"};
+                                      "unlock_hint", "armory_unlock_hint",
+                                      "vehiclehud"};  // the last: boxes around targets (drone, missile)
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
   if (count < 1 || count > 640) return;
@@ -2540,7 +2573,13 @@ void paint_p2_hud_menus() {
     const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
     if (!name) continue;
     for (const char* want : names)
-      if (!strcmp(name, want)) reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
+      if (!strcmp(name, want)) {
+        // target boxes are left out inside the extra camera's picture, which is all of player 2's half (0x140068780)
+        const uint8_t extra = at<uint8_t>(0x14054ce60);
+        if (!strcmp(name, "vehiclehud")) at<uint8_t>(0x14054ce60) = 0;
+        reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
+        at<uint8_t>(0x14054ce60) = extra;
+      }
   }
   g_halfTop = 0.f;
   memcpy(data, savedData, sizeof savedData);
@@ -2814,6 +2853,7 @@ void draw_p2_hud() {
   if (!g_menu.open && p2_prompt(ps, prompt, sizeof prompt)) {
     const float s = 0.36f * H / 720.f;
     hud_text(prompt, cx - hud_width(prompt, s) / 2, y0 + h * 0.68f, s, white);
+    draw_pickup_picture(ps, cx, y0 + h * 0.68f + 8 * H / 720.f, H / 720.f);
   }
 
   draw_health_bar(ps, H);
@@ -3035,6 +3075,19 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
     c->buttons = int(raw & ~held);
   }
   return c;
+}
+
+// A tap of X reloads, holding it picks a gun up. The hold time is one setting for the whole game, which IW-Pad sets for
+// player 1's device (0 for the keyboard): use player 2's own while player 2 is being handled.
+void __fastcall hook_use(uintptr_t ent) {  // 0x14011ffeb
+  auto use = reinterpret_cast<void(__fastcall*)(uintptr_t)>(va(0x140175c90));
+  const uintptr_t dvar = at<uintptr_t>(0x14114a9d0), gc = at<uintptr_t>(0x141140c30);
+  if (!g_local || ent != va(0x140f57cf0) + 0x2a0 || !dvar || !gc) return use(ent);
+  int& hold = *reinterpret_cast<int*>(dvar + 0x10);
+  const int was = hold;
+  hold = at<int>(gc + 0xb0d8 + 0x1b4) == 5 ? 250 : 0;  // only for things on the ground
+  use(ent);
+  hold = was;
 }
 
 bool install_svcmd() {
@@ -3880,6 +3933,8 @@ DWORD WINAPI init(void*) {
   logf("listener hooks: %s", install_ears() ? "ok" : "FAILED");
   logf("server command hook: %s", install_svcmd() ? "ok" : "FAILED");
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
+  logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
+  logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   settings_load();
   logf("xinput: %s", pad_init() ? "ok" : "not found");
   return 0;
