@@ -953,9 +953,9 @@ void pad_poll() {
   stick2(p.lx, p.ly, 0.2f, mx, my);
   const bool mounted = at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800);
   // behind a turret as IW-Pad has it for player 1: much slower while aiming, besides the zoom (measured)
-  const float scale = (mounted ? 1.f - 0.81f * p2_ads() : p.lt > 30 ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
+  const float scale = (mounted ? 1.f - 0.81f * p2_ads() : p.lt > 30 ? 0.33f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
   const float step = dt < 0.1f ? dt : 0.1f;
-  if (mounted) {  // a gentler start, as measured for player 1 there
+  {  // a gentler start, as measured for player 1
     const float r = sqrtf(rx * rx + ry * ry), k = r > 0.f ? powf(r > 1.f ? 1.f : r, 0.35f) : 0.f;
     rx *= k;
     ry *= k;
@@ -3664,7 +3664,11 @@ void draw_p2_crosshair(uintptr_t ps) {
   }
   const float ads = p2_ads();
   if (ads >= 1.f || !arms) {
-    reinterpret_cast<float(__fastcall*)(int)>(va(0x14003eb50))(0);  // the scope picture only
+    // the scope picture only; the black around it goes to the edges of the whole screen (0x14003e410): kept to this half
+    using Clip_t = void(__fastcall*)(int x, int y, int w, int h);
+    reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, vid_h() / 2, vid_w(), vid_h() - vid_h() / 2);
+    reinterpret_cast<float(__fastcall*)(int)>(va(0x14003eb50))(0);
+    reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, 0, vid_w(), vid_h());
   } else {
     float scale = 1.f, in = 1.f, out = 1.f;
     if (ads > 0.f) {  // the arms close in while the gun comes up
@@ -4787,6 +4791,9 @@ void draw_p2_hud() {
       draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
   }
   if (g_fx.hideHud) return;  // the mission turned player 2's HUD off
+  // a scope lies under the rest of the HUD, as for player 1: its black surround hid the map
+  const bool scoped = !g_menu.open && !g_p2Remote && p2_ads() >= 1.f && at<int>(ps + 0x160) > 0;
+  if (scoped) draw_p2_crosshair(ps);
   if (!g_menu.open) draw_p2_script_hud(ps);  // with the map
   if (!g_menu.open) draw_p2_messages(y0, W, h);
   if (g_survivalMap && !g_menu.open && !g_p2Remote && !g_fx.hideMap && !player_flashed(ps))
@@ -4814,7 +4821,7 @@ void draw_p2_hud() {
   }
 
   const float cx = W / 2;
-  if (!g_menu.open && !g_p2Remote) draw_p2_crosshair(ps);
+  if (!g_menu.open && !g_p2Remote && !scoped) draw_p2_crosshair(ps);
 
   char prompt[320];
   if (!g_menu.open && p2_prompt(ps, prompt, sizeof prompt)) {

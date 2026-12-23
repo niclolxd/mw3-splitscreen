@@ -7,6 +7,8 @@
 - Player 2 on mounted guns and hacked turrets (Firewall): follows the stick at once again (slow since v0.3.0), aiming zooms
   in as for player 1, and nothing pulls the view aside any more.
 - Player 2 behind a mounted gun or turret: the picture no longer slides on after looking up or down.
+- Player 2 looking through a sniper scope no longer turns player 1's half black, and keeps the minimap.
+- Player 2 turns as player 1 does: a light push on the stick is gentler, and aiming is slower.
 - Player 2: the film grain of cameras moves (it was a still grey veil); the turret turns as slowly while aiming as player 1's.
 
 ## v0.3.1 (2026-12-22)
