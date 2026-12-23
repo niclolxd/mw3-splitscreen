@@ -6,6 +6,7 @@
 - Night vision: lamps no longer turn into white blobs that hide half the picture (both players).
 - Player 2 on mounted guns and hacked turrets (Firewall): follows the stick at once again (slow since v0.3.0), aiming zooms
   in as for player 1, and nothing pulls the view aside any more.
+- Player 2: the film grain of cameras moves (it was a still grey veil); the turret turns as slowly while aiming as player 1's.
 
 ## v0.3.1 (2026-12-22)
 

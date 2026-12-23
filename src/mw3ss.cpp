@@ -716,6 +716,7 @@ bool p2_trigger(BYTE rt) {
 // of them). What the console game did with them is gone, so this part is new: slower look near a target, following it
 // while the player moves, and a short pull onto it when starting to aim down sights.
 bool g_aimAssist = true;  // player 2's pause menu; kept in mw3ss.cfg
+float p2_ads();
 extern float g_rawAng[3];
 extern bool g_p2Remote;
 bool p2_eye_now(float out[3]);
@@ -949,9 +950,15 @@ void pad_poll() {
   float rx, ry, mx, my;
   stick2(p.rx, p.ry, 0.2f, rx, ry);
   stick2(p.lx, p.ly, 0.2f, mx, my);
-  const bool mounted = at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800);  // slowed by its zoom alone
-  const float scale = (p.lt > 30 && !mounted ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
+  const bool mounted = at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800);
+  // behind a turret as IW-Pad has it for player 1: much slower while aiming, besides the zoom (measured)
+  const float scale = (mounted ? 1.f - 0.81f * p2_ads() : p.lt > 30 ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
   const float step = dt < 0.1f ? dt : 0.1f;
+  if (mounted) {  // a gentler start, as measured for player 1 there
+    const float r = sqrtf(rx * rx + ry * ry), k = r > 0.f ? powf(r > 1.f ? 1.f : r, 0.35f) : 0.f;
+    rx *= k;
+    ry *= k;
+  }
   float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
   // not on mounted guns and hacked turrets: starting to aim there pulled the view to the nearest enemy
@@ -1264,7 +1271,8 @@ void p2_begin_cmds() {
   // against each other, and the dive at the start of Survival tipped up and down.
   const int pm = at<int>(ps + 4);
   const float view = norm180(g_p2.pitch + d);
-  if (pm != 1 && pm != 7 && (view > 85.f || view < -85.f)) g_p2.pitch = (view > 0.f ? 85.f : -85.f) - d;
+  const bool carried = (pm == 1 || pm == 7) && !(at<uint32_t>(ps + 0xac) & 0x1800);  // not behind a mounted gun or turret
+  if (!carried && (view > 85.f || view < -85.f)) g_p2.pitch = (view > 0.f ? 85.f : -85.f) - d;
   if (!g_p2.connected) g_inLast.buttons = 0;
 }
 
@@ -1742,7 +1750,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
     for (int i = 0; i < g_smN; i++)
       if (g_sm[i].steered) return;  // the game's angles, all the way through
   float pitch = norm180(g_p2.pitch + delta[0]);
-  const float cap = pmType == 1 ? 89.9f : 85.f;
+  const float cap = pmType == 1 && !(at<uint32_t>(ps + 0xac) & 0x1800) ? 89.9f : 85.f;  // turrets stop at 85, too
   if (pitch > cap) pitch = cap;
   if (pitch < -cap) pitch = -cap;
   angles[0] = pitch;
@@ -4158,6 +4166,29 @@ void hud_light(const float* eye, const float* angles, uint32_t* seen) {
   reinterpret_cast<void(__fastcall*)(const float*, const float*, const float*, const float*, const float*)>(va(0x1401d1980))(diffuse, v[0], v[1], v[2], v[3]);
 }
 
+// Film grain of cameras. Its material takes place and size of the noise from a clock that only runs inside player 1's view:
+// for player 2 it stood still, a grey veil. The noise picture alone, in a copy of a plain picture's material, is moved here.
+float g_grain[2] = {1.05f, 256.f};  // strength, height of the noise picture on the screen (it is three times as wide); "!grain STRENGTH SIZE"
+void draw_p2_grain(float alpha) {
+  static uint64_t mine[32];
+  static uint64_t from = 0;
+  auto find = reinterpret_cast<const uint64_t*(__fastcall*)(const char*, int)>(va(0x1401c4ba0));
+  const uint64_t *plain = find("white", 7), *grain = find("overlay_grain", 7);
+  if (!plain || !grain || !grain[13]) return;
+  if (from != grain[13] || mine[12] != plain[12] || mine[15] != plain[15]) {
+    memcpy(mine, plain, 0x88);
+    mine[13] = from = grain[13];  // its table of textures
+  }
+  static uint32_t seed = 1;
+  seed = seed * 1664525u + 1013904223u;
+  const float W = float(vid_w()), y0 = float(vid_h() / 2), h = float(vid_h()) - y0, size = g_grain[1] * hud_k() / 1.5f;
+  const float u = float(seed >> 24) / 256.f, v = float((seed >> 16) & 255) / 256.f;
+  alpha *= g_grain[0];
+  const float c[4] = {1, 1, 1, alpha > 1.f ? 1.f : alpha};
+  reinterpret_cast<void (*)(float, float, float, float, float, float, float, float, const float*, void*)>(va(0x1401d2090))(
+      0, y0, W, h, u, v, u + W / (size * 3.f), v + h / size, c, mine);
+}
+
 void draw_p2_script_hud(uintptr_t ps) {
   if (!g_scriptHud) return;
   static uint8_t savedPs[kPsSize], savedPlace[3][0x70], half[0x70], savedView[0x48];
@@ -4187,6 +4218,13 @@ void draw_p2_script_hud(uintptr_t ps) {
     int* e = reinterpret_cast<int*>(cgPs + kHudOffset + i * kHudSize);
     if (!e[0]) break;
     if (e[0] == 13) continue;  // a marker in the world: x, y, z are world coordinates
+    if (e[0] == 4 && (e[12] & 0xff000000) && at<uint16_t>(0x1406dff62 + uintptr_t(0x11df + e[0x13]) * 2)) {
+      const char* picture = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(0x11df + e[0x13]);
+      if (picture && !strcmp(picture, "overlay_grain")) {
+        draw_p2_grain(float(uint32_t(e[12]) >> 24) / 255.f);
+        e[12] &= 0xffffff;
+      }
+    }
     float* q = reinterpret_cast<float*>(e);
     q[2] += shift(e[11]);
     q[25] += shift(e[27]);  // where it is moving from
@@ -6485,6 +6523,9 @@ void mod_command(char* line) {
     if (const char* more = strchr(arg, ' ')) ms = atoi(more);
     g_p1Fake = XPad{};
     g_p1Fake.buttons = WORD(b);
+    int sx = 0, sy = 0;  // "!p1pad BUTTONS MS RX RY LT"
+    int lt = 0;
+    if (sscanf(arg, "%*x %*d %d %d %d", &sx, &sy, &lt) >= 2) g_p1Fake.rx = SHORT(sx), g_p1Fake.ry = SHORT(sy), g_p1Fake.lt = BYTE(lt);
     g_p1FakeUntil = GetTickCount() + DWORD(ms);
   } else if (!strcmp(line, "!p1key") && arg) {
     g_p1Key = atoi(arg);
@@ -6513,6 +6554,8 @@ void mod_command(char* line) {
     }
   } else if (!strcmp(line, "!p1hid") && arg) {
     g_p1Hid = *arg == '1';
+  } else if (!strcmp(line, "!grain") && arg) {
+    sscanf(arg, "%f %f", &g_grain[0], &g_grain[1]);
   } else if (!strcmp(line, "!nvglow") && arg) {
     sscanf(arg, "%f %f", &g_nightGlow[0], &g_nightGlow[1]);
   } else if (!strcmp(line, "!glow") && arg) {  // width of player 2's glow, 1 = as player 1's
