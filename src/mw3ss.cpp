@@ -717,6 +717,7 @@ bool p2_trigger(BYTE rt) {
 // while the player moves, and a short pull onto it when starting to aim down sights.
 bool g_aimAssist = true;  // player 2's pause menu; kept in mw3ss.cfg
 float p2_ads();
+int p2_camera_turret();
 extern float g_rawAng[3];
 extern bool g_p2Remote;
 bool p2_eye_now(float out[3]);
@@ -2136,7 +2137,44 @@ bool p2_eye(float eye[3], float angles[3]) {
         const uintptr_t obj = reinterpret_cast<uintptr_t(__fastcall*)(int, int)>(va(0x140246870))(at<uint16_t>(cent + 0x160), 0);
         float at0[3];
         using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
-        if (obj && reinterpret_cast<TagOrigin_t>(va(0x1400403f0))(va(cent), obj, at<uint16_t>(0x1413b8360), at0)) memcpy(e, at0, 12);
+        if (obj && reinterpret_cast<TagOrigin_t>(va(0x1400403f0))(va(cent), obj, at<uint16_t>(0x1413b8360), at0)) {
+          memcpy(e, at0, 12);
+          // The gun as other players see it follows a tenth of a second later, and the eye swung on after the view had
+          // stopped. The eye keeps its place on the gun; the gun is turned to where player 2 looks now.
+          using TagMatrix_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* axis, float* origin);
+          float gun[9], pivot[3], look[9];
+          if (reinterpret_cast<TagMatrix_t>(va(0x140040200))(va(cent), obj, at<uint16_t>(0x1413b833a), gun, pivot)) {  // tag_aim
+            // Some only tilt with the view and do not turn, the cameras of Firewall for one: known by the gun not coming
+            // round although the view has been still for a while.
+            float now[3] = {a[0], a[1], 0.f}, at1[3];
+            reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(gun, at1);
+            static uint32_t which = 0x7ff;
+            static bool turns = true;
+            static float lastYaw = 0.f;
+            static int stillFrom = 0;
+            const int cg0 = at<int>(0x14052a074);
+            if (which != at<uint32_t>(tps + 0x180)) which = at<uint32_t>(tps + 0x180), turns = p2_camera_turret() < 0, stillFrom = cg0;
+            if (fabsf(norm180(a[1] - lastYaw)) > 0.05f || cg0 < stillFrom) stillFrom = cg0;
+            lastYaw = a[1];
+            if (cg0 - stillFrom > 400 && fabsf(norm180(a[1] - at1[1])) > 2.f) turns = false;
+            if (!turns) now[1] = at1[1];
+            reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(now, look);
+            const float same = gun[0] * look[0] + gun[1] * look[1] + gun[2] * look[2];
+            float on[3];
+            for (int k = 0; k < 3; k++) on[k] = (at0[0] - pivot[0]) * gun[k * 3] + (at0[1] - pivot[1]) * gun[k * 3 + 1] + (at0[2] - pivot[2]) * gun[k * 3 + 2];
+            if (same > 0.5f)
+              for (int i = 0; i < 3; i++) e[i] = pivot[i] + look[i] * on[0] + look[3 + i] * on[1] + look[6 + i] * on[2];
+#ifdef MW3SS_TEST
+            static int said = 0;
+            if (const int cg = at<int>(0x14052a074); cg - said > 700 || cg < said) {
+              said = cg;
+              float ga[3];
+              reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(gun, ga);
+              logf("turret eye: gun %.2f %.2f %.2f, look %.2f %.2f %.2f, on the gun %.2f %.2f %.2f, moved by %.2f %.2f %.2f", ga[0], ga[1], ga[2], a[0], a[1], a[2], on[0], on[1], on[2], e[0] - at0[0], e[1] - at0[1], e[2] - at0[2]);
+            }
+#endif
+          }
+        }
       }
     }
     memcpy(eye, e, sizeof e);
