@@ -2729,6 +2729,19 @@ float p2_fov() {
   if (const uintptr_t me = g_local && at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0; me) {
     const uint32_t gun = reinterpret_cast<uint32_t(__fastcall*)(uintptr_t)>(va(0x140072200))(me) & 0xff;
     const uintptr_t def = gun ? at<uintptr_t>(0x1404e8e60 + uintptr_t(gun) * 8) : 0;
+    // the AC-130: the left stick zooms, forward for closer, between the gun's two limits (0x140069700)
+    static float view = 0.f;
+    static int frame = -1;
+    if (def && at<int>(def + 0x580) == 2 && at<float>(def + 0x8b8) > 1.f) {
+      const float closest = at<float>(def + 0x8b4), widest = at<float>(def + 0x8b8);
+      if (view < 1.f) view = widest;
+      if (frame != g_frame) view -= float(at<int>(0x14052a070)) * 0.001f * float(g_inLast.forward) / 127.f * at<float>(def + 0x8b0);
+      frame = g_frame;
+      view = view < closest ? closest : view > widest ? widest : view;
+      if (g_fx.fovNow > 1.f) g_p2LookZoom = view / g_fx.fovNow;
+      return view * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
+    }
+    view = 0.f;
     if (def && at<int>(def + 0x580) != 2 && at<float>(def + 0x8a8) > 1.f) {
       const float ads = p2_ads(), wide = at<float>(def + 0x8a8), close = at<float>(def + 0x8ac);
       const float view = close > 1.f ? wide * (1.f - ads) + close * ads : wide;
@@ -6687,9 +6700,9 @@ void mod_command(char* line) {
     if (const char* more = strchr(arg, ' ')) ms = atoi(more);
     g_p1Fake = XPad{};
     g_p1Fake.buttons = WORD(b);
-    int sx = 0, sy = 0;  // "!p1pad BUTTONS MS RX RY LT"
+    int sx = 0, sy = 0, lx = 0, ly = 0;  // "!p1pad BUTTONS MS RX RY LT LX LY"
     int lt = 0;
-    if (sscanf(arg, "%*x %*d %d %d %d", &sx, &sy, &lt) >= 2) g_p1Fake.rx = SHORT(sx), g_p1Fake.ry = SHORT(sy), g_p1Fake.lt = BYTE(lt);
+    if (sscanf(arg, "%*x %*d %d %d %d %d %d", &sx, &sy, &lt, &lx, &ly) >= 2) g_p1Fake.rx = SHORT(sx), g_p1Fake.ry = SHORT(sy), g_p1Fake.lt = BYTE(lt), g_p1Fake.lx = SHORT(lx), g_p1Fake.ly = SHORT(ly);
     g_p1FakeUntil = GetTickCount() + DWORD(ms);
   } else if (!strcmp(line, "!p1key") && arg) {
     g_p1Key = atoi(arg);
