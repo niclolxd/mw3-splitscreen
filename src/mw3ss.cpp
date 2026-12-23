@@ -231,6 +231,7 @@ struct P2Pad {
   int sel = 0;
   bool alt = false;
   DWORD lastSwitch = 0, lastPoll = 0, lastScan = 0;
+  bool altAuto = false;  // the second mode was not asked for by the player: stay in the one the gun comes up in
   WORD heldMask = 0;       // buttons held when the pause menu closed: ignored until released
   int fakeTap = 0;    // "!faketap MS": the fake trigger goes on and off every MS
   bool fake = false;  // "!fakepad": test input from the mailbox instead of XInput
@@ -1032,6 +1033,7 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
   const int inHand = at<int>(ps + 0x330);
   const bool inAlt = at<int>(ps + 0x334) & 0x8000;
   if ((inHand & 0xff) && at<int>(weapon_def(inHand) + 0x60) == 0) g_p2.back = inHand;
+  if (g_p2.altAuto && inHand == g_p2.sel) g_p2.alt = inAlt;  // guns with a hybrid sight start in their second mode
   const bool met = inHand == g_p2.sel && inAlt == g_p2.alt, gone = weapon_slot(ps, g_p2.sel) < 0;
   if ((met && now - g_p2.lastSwitch > 300) || (gone && now - g_p2.lastSwitch > 1000) || now - g_p2.lastSwitch > 6000) {
     g_p2.sel = at<int>(ps + 0x330);
@@ -1051,6 +1053,7 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
     if (best) {
       g_p2.sel = best;
       g_p2.alt = false;
+      g_p2.altAuto = true;
       g_p2.lastSwitch = now;
       g_p2.weapNext = false;
     } else {
@@ -1075,6 +1078,7 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
       if (held && w != cur) {
         g_p2.sel = w;
         g_p2.alt = weapon_alt(ps, w);
+        g_p2.altAuto = true;
         g_p2.lastSwitch = now;
       } else if (held) {  // pressed again: back to the gun
         bool have = false;
@@ -1082,6 +1086,7 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
         if (have) {
           g_p2.sel = g_p2.back;
           g_p2.alt = weapon_alt(ps, g_p2.back);
+          g_p2.altAuto = true;
           g_p2.lastSwitch = now;
         } else {
           g_p2.weapNext = true;
@@ -1092,12 +1097,14 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
       if (isAlt || weapon_has_alt(cur)) {
         g_p2.sel = cur;
         g_p2.alt = !isAlt;
+        g_p2.altAuto = false;
         g_p2.lastSwitch = now;
       } else {  // another gun has the launcher: take that one
         for (int k = 0; k < 15; k++)
           if (const int w = at<int>(ps + 0x234 + k * 4); weapon_has_alt(w)) {
             g_p2.sel = w;
             g_p2.alt = true;
+            g_p2.altAuto = false;
             g_p2.lastSwitch = now;
             break;
           }
@@ -1120,11 +1127,13 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
     bool done = blocked;
     if (!done && g_p2.alt && curDef && !at<uint8_t>(curDef + 0x9a9)) {  // from the launcher back to the gun it is on
       g_p2.alt = false;
+      g_p2.altAuto = false;
       g_p2.lastSwitch = now;
       done = true;
     } else if (!done && selType != 0 && selType != 4 && weapon_slot(ps, g_p2.back) >= 0) {  // from equipment back to the gun
       g_p2.sel = g_p2.back;
       g_p2.alt = weapon_alt(ps, g_p2.back);
+      g_p2.altAuto = true;
       g_p2.lastSwitch = now;
       done = true;
     }
@@ -1135,6 +1144,7 @@ void p2_weapon(uintptr_t ps, UserCmd& c) {
       if (d && at<int>(d + 0x60) == type && w != g_p2.sel) {
         g_p2.sel = w;
         g_p2.alt = weapon_alt(ps, w);
+        g_p2.altAuto = true;
         g_p2.lastSwitch = now;
         break;
       }
@@ -3979,7 +3989,7 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   const float k = hud_k();
   draw_grenades(ps, right, bottom - 74 * k);
   const int w = at<int>(ps + 0x330);
-  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172 * k, bottom - 43 * k);
+  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 150 * k, bottom - 33 * k);
   const float white[4] = {1, 1, 1, 0.85f};
   const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
   const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
@@ -3999,13 +4009,13 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   else if (const int k = weapon_slot(ps, w); k >= 0 && at<uint8_t>(ps + 0x270 + k * 0xc + 1)) snprintf(ammo, sizeof ammo, "%d | %d / %d", left, clip, reserve);
   else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
   if (at<int>(weapon_def(w) + 0x54) == 4) ammo[0] = 0;  // a riot shield has none
-  float dpad = right - 172 * k;
+  float dpad = right - 150 * k;
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
     const float a = hud_width(ammo, 0.5f * k);
     // a long name (sight and launcher in it) must not cover the D-pad: smaller first, then the D-pad makes room
     const float room = 106 * k;  // up to the number beside the right item
     float size = 0.35f, l = hud_width(label, size * k);
-    if (l > room) {
+    if (l > room) {  // the D-pad reaches in under the name
       size *= room / l < 0.72f ? 0.72f : room / l;
       l = hud_width(label, size * k);
       if (l > room) dpad -= l - room;
@@ -4017,7 +4027,7 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
     hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, low ? red : white);
     hud_text(label, right - l, bottom - 50 * k, size * k, white);
   }
-  draw_equipment(ps, dpad, bottom - 43 * k);
+  draw_equipment(ps, dpad, bottom - 33 * k);
 }
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
@@ -4480,7 +4490,12 @@ void draw_p2_menu() {
 
 // What people say, for both players: at the bottom of the whole screen and in the size of the normal game, not small in
 // player 1's half. Painted here the game's own layout for the full screen is in place.
+int g_subtitleWidth = 0;  // the game's own, put back afterwards
 void draw_subtitles() {
+  if (!g_local && g_subtitleWidth) {
+    *reinterpret_cast<int*>(at<uintptr_t>(0x14062cf60) + 0x10) = g_subtitleWidth;
+    g_subtitleWidth = 0;
+  }
   if (!g_split || !g_local || at<int>(0x142530ac8) != 4 || !client_strings_ready()) return;
   const uintptr_t dc = 0x14062d000;
   const int count = at<int>(dc + 0x1438);
@@ -4488,9 +4503,26 @@ void draw_subtitles() {
     const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
     const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
     if (!name || strcmp(name, "subtitles")) continue;
+    const uintptr_t item = *reinterpret_cast<int*>(menu + 0xb8) > 0 ? **reinterpret_cast<uintptr_t**>(menu + 0xc0) : 0;
+    if (!item) return;
+    // over half a screen the normal size is too much: smaller, and in longer lines (the width they are broken at)
+    float& scale = *reinterpret_cast<float*>(item + 0xe0);
+    const float was = scale;
+    int& width = *reinterpret_cast<int*>(at<uintptr_t>(0x14062cf60) + 0x10);
+    if (!g_subtitleWidth) g_subtitleWidth = width;
+    width = 540;  // clear of the D-pad
+    scale = was * 0.61f;
+    // and down to the edge; in Survival armour and perks are there
+    float *y = reinterpret_cast<float*>(item + 0xc), *y2 = reinterpret_cast<float*>(item + 0x20);
+    const float yWas = *y, y2Was = *y2, down = g_survivalMap ? 0.f : 31.f;
+    *y += down;
+    *y2 += down;
     g_subtitles = true;
     reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
     g_subtitles = false;
+    scale = was;
+    *y = yWas;
+    *y2 = y2Was;
     return;
   }
 }
@@ -4816,6 +4848,7 @@ void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
       if (w > 0) {
         g_p2.sel = w;
         g_p2.alt = at<uintptr_t>(0x141140c30) && weapon_alt(at<uintptr_t>(0x141140c30) + 0xb0d8, w);
+        g_p2.altAuto = true;
         g_p2.lastSwitch = GetTickCount();
         g_p2.weapNext = false;
         logf("p2 scripted weapon switch: %d", w);
