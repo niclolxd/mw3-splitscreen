@@ -854,12 +854,20 @@ void p1_menu_watch() {
 #ifdef MW3SS_TEST
 void gone_test();
 #endif
+bool g_p1Zoom = false;  // player 1 clicked R3: told to the mission in the server frame
 void pad_poll() {
 #ifdef MW3SS_TEST
   gone_test();
 #endif
   p1_menu_watch();
   if (!g_xget) return;
+  {  // IW-Pad binds R3 to "+melee", the keyboard's key is "+melee_zoom": scopes with a second zoom listen for that one
+    static bool was = false;
+    XPad mine;
+    const bool down = g_local && at<int>(0x1406e2558) == 6 && !game_menu_up() && p1_xget(0, &mine) == ERROR_SUCCESS && (mine.buttons & X_R3);
+    if (down && !was) g_p1Zoom = true;
+    was = down;
+  }
   const DWORD now = GetTickCount();
   static bool iwpadOurs = false;
   if (!iwpadOurs && (iwpadOurs = take_iwpad())) {
@@ -1048,6 +1056,7 @@ void pad_poll() {
       if (k.command == 11) p2_script_key(51);  // +activate
       if (k.command == 23) p2_script_key(72);  // togglecrouch
     }
+  if (pressed & X_R3) p2_script_key(27);  // +melee_zoom: the second zoom of some scopes; on the keyboard it is the melee key
 
   uint32_t bits = 0;
   static bool fireWas = false, aimWas = false;
@@ -4082,11 +4091,31 @@ void p1_key_name(char* out, size_t size) {
 
 // Prompts in player 2's half name player 2's buttons, not player 1's keys. Called where the game turns "[{+binding}]"
 // into a key name.
+// The picture of player 2's button for a command of the game; null when it has none.
+const char* p2_mark_of(const char* binding) {
+  static const struct { const char *start, *ps, *xbox; } names[] = {
+      {"+activate", "SQUARE", "X"},      {"+usereload", "SQUARE", "X"},     {"+reload", "SQUARE", "X"},
+      {"+gostand", "CROSS", "A"},        {"+stance", "CIRCLE", "B"},        {"+togglecrouch", "CIRCLE", "B"},
+      {"toggleprone", "CIRCLE", "B"},      {"togglecrouch", "CIRCLE", "B"},      {"+prone", "CIRCLE", "B"},
+      {"+throw", "L2", "LT"},             {"+speed", "L2", "LT"},             {"+holdbreath", "L3", "L3"},
+      {"weapnext", "TRIANGLE", "Y"},     {"+frag", "R1", "RB"},             {"+smoke", "L1", "LB"},
+      {"+attack", "R2", "RT"},           {"+speed_throw", "L2", "LT"},      {"+toggleads", "L2", "LT"},
+      {"+melee", "R3", "R3"}, {"+changezoom", "R3", "R3"},            {"+sprint", "L3", "L3"},           {"+breath", "L3", "L3"},
+      {"+actionslot 1", "D-PAD UP", "D-PAD UP"},     {"+actionslot 2", "D-PAD DOWN", "D-PAD DOWN"},
+      {"+actionslot 3", "D-PAD LEFT", "D-PAD LEFT"}, {"+actionslot 4", "D-PAD RIGHT", "D-PAD RIGHT"},
+  };
+  for (const auto& n : names)
+    if (!strncmp(binding, n.start, strlen(n.start))) return button_mark(n.xbox, g_p2.index < 0 && !g_p2.fake);
+  return nullptr;
+}
 extern float g_halfTop;
 bool g_p2Text = false;  // player 2's script HUD is being drawn
 using KeyName_t = int(__fastcall*)(int lc, const char* binding, char* out, int size);
 int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   const int r = reinterpret_cast<KeyName_t>(va(0x1402adb00))(lc, binding, out, size);
+#ifdef MW3SS_TEST
+  { static std::string said; const std::string now = std::string(g_p2Text ? "p2 " : "p1 ") + (binding ? binding : "-") + " = " + (out ? out : "-"); if (said.find("|" + now + "|") == std::string::npos && said.size() < 4000) said += "|" + now + "|", logf("key name: %s", now.c_str()); }
+#endif
   if (GetCurrentThreadId() != g_mainThread || !binding) return r;
   // driving and boats: the left stick
   const bool move = !strncmp(binding, "+forward", 8) || !strncmp(binding, "+back", 5) || !strncmp(binding, "+move", 5);
@@ -4104,37 +4133,22 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
     p1_key_name(out, size_t(size));
     return r;
   }
-  const bool ps = g_p2.index < 0 && !g_p2.fake;
-  static const struct { const char *start, *ps, *xbox; } names[] = {
-      {"+activate", "SQUARE", "X"},      {"+usereload", "SQUARE", "X"},     {"+reload", "SQUARE", "X"},
-      {"+gostand", "CROSS", "A"},        {"+stance", "CIRCLE", "B"},        {"+togglecrouch", "CIRCLE", "B"},
-      {"toggleprone", "CIRCLE", "B"},      {"togglecrouch", "CIRCLE", "B"},      {"+prone", "CIRCLE", "B"},
-      {"+throw", "L2", "LT"},             {"+speed", "L2", "LT"},             {"+holdbreath", "L3", "L3"},
-      {"weapnext", "TRIANGLE", "Y"},     {"+frag", "R1", "RB"},             {"+smoke", "L1", "LB"},
-      {"+attack", "R2", "RT"},           {"+speed_throw", "L2", "LT"},      {"+toggleads", "L2", "LT"},
-      {"+melee", "R3", "R3"},            {"+sprint", "L3", "L3"},           {"+breath", "L3", "L3"},
-      {"+actionslot 1", "D-PAD UP", "D-PAD UP"},     {"+actionslot 2", "D-PAD DOWN", "D-PAD DOWN"},
-      {"+actionslot 3", "D-PAD LEFT", "D-PAD LEFT"}, {"+actionslot 4", "D-PAD RIGHT", "D-PAD RIGHT"},
-  };
-  for (const auto& n : names)
-    if (!strncmp(binding, n.start, strlen(n.start))) {
-      snprintf(out, size_t(size), "%s", button_mark(n.xbox, ps));
-      return r;
-    }
+  if (const char* mark = p2_mark_of(binding)) snprintf(out, size_t(size), "%s", mark);
   return r;
 }
 
 // The same for the hints that ask for a key by its command (climb, hold breath).
 int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  // calls of 0x1402b0050
   const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
+#ifdef MW3SS_TEST
+  { static std::string said; const std::string now = std::string(g_p2Text ? "p2 " : "p1 ") + (binding ? binding : "-") + " = " + (out ? out : "-"); if (said.find("|" + now + "|") == std::string::npos && said.size() < 4000) said += "|" + now + "|", logf("key of: %s", now.c_str()); }
+#endif
   if (GetCurrentThreadId() != g_mainThread || !binding) return n;
   if (!g_p2Text) {
     if (n) p1_key_name(out, size_t(size));
     return n;
   }
-  const bool ps = g_p2.index < 0 && !g_p2.fake;
-  if (!strcmp(binding, "+gostand")) snprintf(out, size_t(size), "%s", button_mark("A", ps));
-  else if (!strcmp(binding, "+holdbreath")) snprintf(out, size_t(size), "%s", button_mark("L3", ps));
+  if (const char* mark = p2_mark_of(binding)) snprintf(out, size_t(size), "%s", mark);
   return n;
 }
 
@@ -5976,6 +5990,10 @@ void shop_send_replies() {  // from the server frame
     reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, s);
   }
 #endif
+  if (g_p1Zoom) {
+    g_p1Zoom = false;
+    reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, "n 27");
+  }
   if (g_p1Ready) {
     g_p1Ready = false;
     reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x14012b2a0))(0, "n 80");
