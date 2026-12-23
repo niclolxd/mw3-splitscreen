@@ -1,5 +1,21 @@
 # Changes
 
+## Unreleased
+
+**For both players:** subtitles once, at the bottom of the screen; the D-pad sits beside the ammo, clear of long gun
+names; prompts name the one button or key in use.
+
+**Player 2 now also has:** fog, snow and other effects meant for one player, the openings of missions (drawing the gun),
+the look of a badly hurt player, markers of objectives with the distance, objective texts, a crosshair that turns red over
+enemies, turning slowed by zoomed sights, the shaking of the Predator missile. Both players can be dazed or flashed at once.
+
+**Fixed:** hybrid sights changed by themselves; things a mission hides from player 2 were drawn; the lobby set only one of
+three difficulty settings; START while loading could turn split screen off; settings of Survival stayed on in the next
+mission; when a controller drops out the game waits, nobody is left in a menu they cannot close, and each player keeps
+their own controller.
+
+All sixteen Spec Ops missions have been started in split screen, not played to the end.
+
 ## v0.2.1 (2026-12-22)
 
 - Predator missile of player 2: the camera stays in front of the missile (it slid into it at lower frame rates), has the

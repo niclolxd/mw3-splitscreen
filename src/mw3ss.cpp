@@ -2428,6 +2428,27 @@ void pip_follow() {
       if (g_mount.turns) axis[r * 3 + c] = g_mount.axis[r * 3] * body[c] + g_mount.axis[r * 3 + 1] * body[3 + c] + g_mount.axis[r * 3 + 2] * body[6 + c];
     }
   }
+  // Shaking: explosions and launches as on foot, and the missile's own, stronger the faster it is (0x14006b880).
+  float shake[3] = {};
+  p2_shake(e, shake);
+  if (g_mount.turns && at<int>(cent + 0xdc) % 256 == 3) {
+    const float* size = reinterpret_cast<const float*>(at<uintptr_t>(0x140640180) + 0x10);
+    const float* often = reinterpret_cast<const float*>(at<uintptr_t>(0x140640188) + 0x10);
+    const float* range = reinterpret_cast<const float*>(at<uintptr_t>(0x140640190) + 0x10);
+    const float lo = range[0] > 0.f ? range[0] : 0.f, hi = range[1] > lo ? range[1] : lo + 1.f;
+    float speed = 0;
+    for (int i = 0; i < 3; i++) speed += at<float>(cent + 0x104 + i * 4) * at<float>(cent + 0x104 + i * 4);
+    speed = sqrtf(speed);
+    speed = (speed < lo ? lo : speed > hi ? hi : speed) / hi;
+    const float t = float(at<int>(0x140534ea0)) / 1000.f * 3.14159265f;
+    for (int i = 0; i < 3; i++) shake[i] += sinf(t * often[i]) * size[i] * speed;
+  }
+  if (shake[0] != 0.f || shake[1] != 0.f || shake[2] != 0.f) {
+    float turned[3];
+    reinterpret_cast<void(__fastcall*)(const float*, float*)>(va(0x1402b7970))(axis, turned);
+    for (int i = 0; i < 3; i++) turned[i] += shake[i];
+    reinterpret_cast<AnglesToAxis_t>(va(0x1402bd1d0))(turned, axis);
+  }
   memcpy(g_lastRemote, e, 12);
   memcpy(g_ear2.pos, e, 12);
   memcpy(g_ear2.axis, axis, sizeof axis);
@@ -4291,8 +4312,21 @@ void __fastcall hook_pip_fog(int lc) {  // 0x14005483c
   if (g_split && view > 0 && view < 4 && !g_fx.ownFog) {
     memcpy(reinterpret_cast<void*>(va(0x141887ff4 + view * 0x118)), reinterpret_cast<void*>(va(0x141887ff4)), 0x118);
     at<int>(0x141888454 + view * 4) = at<int>(0x141888454);
+    // Thermal cameras have a fog of their own on many maps (0x14006c450); it follows player 1's view. When only one of the
+    // two looks through one, player 2 gets the other fog: the thermal one, or the normal one the game has put aside.
+    const bool mine = at<uint8_t>(0x14054dd18), theirs = at<uint8_t>(0x140547920);
+    if (mine != theirs && at<uint8_t>(0x140547929)) {
+      uint8_t* to = reinterpret_cast<uint8_t*>(va(0x1418880d4 + view * 0x118));
+      memcpy(to, reinterpret_cast<void*>(va(mine ? 0x140547964 : 0x14054792c)), 0x38);
+      memset(to, 0, 8);  // no fading over
+    }
   }
   reinterpret_cast<IntFn_t>(va(0x1401da600))(lc);
+  // no fog in the missile, and none in thermal pictures on maps without a fog of their own for them (0x14006a9b0)
+  if (g_split && g_local && at<uintptr_t>(0x141140c30)) {
+    const bool missile = at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 2;
+    if (missile || (at<uint8_t>(0x14054dd18) && !at<uint8_t>(0x140547929))) reinterpret_cast<Void_t>(va(0x1401d6ae0))();
+  }
 }
 // Which cameras show an effect meant for some players only (snow around a player, for instance): the game asks this about
 // player 1; player 2 looks through the extra camera, bit 2.
