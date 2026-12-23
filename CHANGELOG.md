@@ -14,6 +14,9 @@ three difficulty settings; START while loading could turn split screen off; sett
 mission; when a controller drops out the game waits, nobody is left in a menu they cannot close, and each player keeps
 their own controller.
 
+The game also waits when player 1's controller drops out. After a restart player 2's view no longer spins, and the dive into
+a Survival map is steady. Playing alone, the ammo and the D-pad are back at the ring in the corner.
+
 All sixteen Spec Ops missions have been started in split screen, not played to the end.
 
 ## v0.2.1 (2026-12-22)

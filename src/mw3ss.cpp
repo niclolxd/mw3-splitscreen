@@ -2041,8 +2041,8 @@ bool p2_eye(float eye[3], float angles[3]) {
       const float rawPitch = a[0];
       const int dbgCg = at<int>(0x14052a074), dbgN = g_smN;
 #endif
-      const float rawZ = e[2];
-      float bobPitch = 0, turnPitch = 0;
+      [[maybe_unused]] const float rawZ = e[2];
+      [[maybe_unused]] float bobPitch = 0, turnPitch = 0;
       const bool was = g_p2Remote;
       const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
       g_p2Remote = p2_remote_view(rps, e, a);
@@ -3242,7 +3242,52 @@ void show_revive_icon(int* list, int partner, uintptr_t partnerPs) {
 using MenuPaint_t = char(__fastcall*)(uintptr_t dc, uintptr_t menu);
 MenuPaint_t g_origMenuPaint = nullptr;
 bool g_subtitles = false;  // being painted for both players, see draw_subtitles
+void draw_equipment(uintptr_t ps, float cx, float cy, float fade = 1.f);
+// Playing alone with IW-Pad's console style HUD. IW-Pad moves the ammo 30 units towards the middle to fit the stance figure
+// between it and the ring, which leaves a hole; and from the second level on its D-pad stays out of the ring, because
+// it goes on using the first level's items. The ammo goes back to the ring, the figure above it, and the D-pad is drawn here.
+struct SoloMove { uintptr_t menu; float dx, dy; };
+void solo_shift(const SoloMove& m, float sign) {
+  *reinterpret_cast<float*>(m.menu + 0x10) += m.dx * sign;
+  *reinterpret_cast<float*>(m.menu + 0x14) += m.dy * sign;
+  const int count = *reinterpret_cast<int*>(m.menu + 0xb8);
+  const uintptr_t* items = *reinterpret_cast<uintptr_t* const*>(m.menu + 0xc0);
+  for (int i = 0; items && i < count && i < 32; i++) {
+    *reinterpret_cast<float*>(items[i] + 8) += m.dx * sign;
+    *reinterpret_cast<float*>(items[i] + 0xc) += m.dy * sign;
+  }
+}
+float g_soloFade = 1.f;     // how far the ammo has faded away, as the game does after a while
+bool g_soloLayout = false;  // IW-Pad has moved the ammo: its console style HUD is on
 char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
+  if (!g_split && dc == va(0x14062d000)) {
+    const char* name = *reinterpret_cast<const char* const*>(menu + 8);
+    const float x = *reinterpret_cast<float*>(menu + 0x10);
+    SoloMove m{menu, 0.f, 0.f};
+    if (name && !strcmp(name, "weaponinfo")) {
+      g_soloLayout = x == -28.f;
+      if (g_soloLayout) m.dx = 30.f;
+    } else if (name && !strcmp(name, "stance") && x == -146.f) {
+      m.dx = 62.f;
+      m.dy = -62.f;
+    } else if (name && !strcmp(name, "dpad") && g_soloLayout && *reinterpret_cast<int*>(menu + 0xb8) > 0) {
+      const uintptr_t first = **reinterpret_cast<uintptr_t* const*>(menu + 0xc0);
+      if (*reinterpret_cast<int*>(first + 0x198) != 1) {  // not placed by IW-Pad
+        const float k = float(vid_h()) / 480.f;
+        const float right = float(vid_w()) * (1.f + *reinterpret_cast<float*>(at<uintptr_t>(0x1407172b0) + 0x10)) / 2.f;
+        const float bottom = float(vid_h()) * (1.f + *reinterpret_cast<float*>(at<uintptr_t>(0x1407172b8) + 0x10)) / 2.f;
+        if (g_soloFade > 0.01f) draw_equipment(va(0x14052a084), right - 43.f * k, bottom - 26.f * k, g_soloFade);  // the middle of the ring (compassv2)
+        return 0;
+      }
+    }
+    if (m.dx != 0.f || m.dy != 0.f) {
+      solo_shift(m, 1.f);
+      const char done = g_origMenuPaint(dc, menu);
+      solo_shift(m, -1.f);
+      if (m.dy == 0.f && *reinterpret_cast<int*>(menu + 0xb8) > 0) g_soloFade = *reinterpret_cast<float*>(**reinterpret_cast<uintptr_t* const*>(menu + 0xc0) + 0x64);
+      return done;
+    }
+  }
   if (g_split && dc == va(0x14062d000)) {
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
     // the game's own pause overlay (objectives, a second map) would cover player 1's HUD while player 2 has the menu
@@ -3523,9 +3568,9 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
 
 // Equipment (claymores, C4, air support, ...) around one small D-pad: every item sits at the direction that selects it,
 // with its count. Drawn only when there is something on it. cx, cy: middle of the D-pad.
-void draw_equipment(uintptr_t ps, float cx, float cy) {
+void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
   static const int dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};  // slots: up, down, left, right
-  const float normal[4] = {1, 1, 1, 0.9f}, sel[4] = {1, 0.85f, 0.3f, 1}, none[4] = {1, 0.35f, 0.3f, 0.5f}, dim[4] = {1, 1, 1, 0.28f};
+  const float normal[4] = {1, 1, 1, 0.9f * fade}, sel[4] = {1, 0.85f, 0.3f, fade}, none[4] = {1, 0.35f, 0.3f, 0.5f * fade}, dim[4] = {1, 1, 1, 0.28f * fade};
   uint32_t weapon[4] = {};
   uint8_t mode[4] = {};  // 1: the second mode (grenade launcher, underbarrel shotgun) of the gun in hand
   void* special[4] = {};  // a picture the mission puts on a slot instead, e.g. while a bought squad is on its way
