@@ -4293,6 +4293,60 @@ void draw_p2_grain(int which, float alpha) {
       0, y0, W, h, u, v, u + W / (size * 3.f), v + h / size, c, mine);
 }
 
+// The mission explains the AC-130 (zoom, weapons, enhanced imaging) to player 1 only. As the gunner player 2 gets the same
+// three texts, as items like the mission's own: list is player 2's HUD items as they are about to be drawn.
+void p2_gunner_hints(uintptr_t ps, int* list) {
+  static const char* const texts[3] = {"AC130_HINT_ZOOM", "AC130_HINT_CYCLE_WEAPONS", "AC130_HINT_ENHANCED_VISION"};
+  static int level = -1, step = 0, since = 0, index[3];
+  static bool done = false;
+  const int now = at<int>(0x14052a074), id = at<int>(0x14252b5c4);
+  const int ent = p2_camera_turret();
+  const uintptr_t def = ent >= 0 ? at<uintptr_t>(0x1404e8e60 + uintptr_t(at<uint8_t>(0x14054eb58 + uintptr_t(ent) * 0x1a8)) * 8) : 0;
+  if (!def || at<int>(def + 0x580) != 2 || at<int>(ps + 4) >= 6) return;
+  if (id != level || now < since - 10000) {
+    level = id;
+    step = 0;
+    since = now + 8000;
+    done = false;
+    for (int t = 0; t < 3; t++) {
+      index[t] = -1;
+      for (int i = 0; i < 0x200 && index[t] < 0; i++) {
+        const char* s = at<uint16_t>(0x1406dff62 + uintptr_t(0xb2 + i) * 2) ? reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(0xb2 + i) : nullptr;
+        if (s && !strcmp(s, texts[t])) index[t] = i;
+      }
+    }
+  }
+  if (step > 2 || now < since) return;
+  const bool did = step == 0 ? g_inLast.forward > 60 || g_inLast.forward < -60 : g_p2.prev & (step == 1 ? X_Y : X_X);
+  if (!done && (did || now - since > 9500)) {
+    done = true;
+    since = now;
+  }
+  float alpha = done ? 1.f - float(now - since) / 400.f : float(now - since) / 500.f;
+  if (done && alpha <= 0.f) {
+    step++;
+    since = now + 600;
+    done = false;
+    return;
+  }
+  alpha = (alpha > 1.f ? 1.f : alpha) * (0.675f + 0.275f * cosf(float(now) * 3.14159f / 750.f));
+  if (index[step] < 0) return;
+  int n = 0;
+  while (n < 255 && list[n * 42]) n++;
+  if (n >= 255) return;
+  int* e = list + n * 42;
+  memset(e, 0, 2 * 42 * 4);
+  e[0] = 1;
+  reinterpret_cast<float*>(e)[2] = -68.f;
+  e[4] = 0x7ff;
+  reinterpret_cast<float*>(e)[5] = 2.f;
+  e[10] = 5;
+  e[11] = 0x22;
+  e[12] = int(uint32_t(alpha * 255.f) << 24 | 0xffffffu);
+  e[33] = index[step];
+  e[41] = 7;
+}
+
 void draw_p2_script_hud(uintptr_t ps) {
   if (!g_scriptHud) return;
   static uint8_t savedPs[kPsSize], savedPlace[3][0x70], half[0x70], savedView[0x48];
@@ -4302,6 +4356,7 @@ void draw_p2_script_hud(uintptr_t ps) {
   memcpy(savedPs, cgPs, kPsSize);
   memcpy(cgPs, reinterpret_cast<void*>(ps), kPsSize);
   show_revive_icon(reinterpret_cast<int*>(cgPs + kHudOffset), 0, at<uintptr_t>(0x141140c30));
+  p2_gunner_hints(ps, reinterpret_cast<int*>(cgPs + kHudOffset));
 
   // The area is the bottom half. Its own top is ignored by the game, so shift the anchors (top and bottom safe edges,
   // centre) and, for items without an anchor (vertical modes 0 and 4..6: raw or full-screen), the items themselves.
@@ -6721,6 +6776,12 @@ void mod_command(char* line) {
     at<int>(ps + 0x14c)++;
   } else if (!strcmp(line, "!join")) {  // as after "SPLIT SCREEN" in the menu
     g_p2Joined = true;
+  } else if (!strcmp(line, "!cs") && arg) {  // where a text stands in the list of config strings
+    for (int i = 0; i < 0x1a00; i++)
+      if (at<uint16_t>(0x1406dff62 + uintptr_t(i) * 2)) {
+        const char* s = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(i);
+        if (s && strstr(s, arg)) logf("cs %x: %s", i, s);
+      }
   } else if (!strcmp(line, "!guns")) {  // what both players carry, and whether its sight is thermal
     for (int p = 0; p < 2 && at<uintptr_t>(0x141140c30); p++)
       for (int i = 0; i < 15; i++) {
