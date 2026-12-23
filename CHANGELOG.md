@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fixed a rare crash when a match is restarted** (seen in Survival).
 - Player 1: the button for the night vision goggles always works. The game itself missed most presses at high frame rates.
 - Night vision: lamps no longer turn into white blobs that hide half the picture (both players).
 - Player 2 on mounted guns and hacked turrets (Firewall): follows the stick at once again (slow since v0.3.0), aiming zooms

@@ -851,7 +851,13 @@ void p1_menu_watch() {
   g_p1MenuAt = GetTickCount();
 }
 
+#ifdef MW3SS_TEST
+void gone_test();
+#endif
 void pad_poll() {
+#ifdef MW3SS_TEST
+  gone_test();
+#endif
   p1_menu_watch();
   if (!g_xget) return;
   const DWORD now = GetTickCount();
@@ -3491,6 +3497,7 @@ char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
 }
 
 
+bool map_settings_gone();
 void hook_draw_2d(int lc, float* org, float* axis) {
   auto orig = reinterpret_cast<CgDraw2D_t>(va(0x140039f40));
   if (!g_split) {
@@ -3498,6 +3505,7 @@ void hook_draw_2d(int lc, float* org, float* axis) {
     return;
   }
   if (g_pass == 2) return;  // player 2's HUD comes in Milestone 4
+  if (g_local && map_settings_gone()) return;  // the match is being restarted
   static uint8_t saved[3][0x70], top[0x70];
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
   if (g_local && at<uintptr_t>(0x141140c30))
@@ -4514,7 +4522,48 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
 // frames while the server still has the old HUD lists: drawing player 2's then reads null names.
+// Text 0x889 (a setting of the map) is read by the game without a look whether it is there (0x1400384a0). It is on every
+// map while a match runs; without it the table is being emptied for a restart.
+#ifdef MW3SS_TEST
+DWORD g_goneUntil = 0;
+void gone_test() {
+  static DWORD since = 0;  // the setting has to be there on every map
+  static bool said = false;
+  if (at<int>(0x1406e2558) != 6 || at<uint16_t>(0x1406dff62 + 0x889 * 2) || GetTickCount() < g_goneUntil) since = GetTickCount(), said = false;
+  else if (!said && GetTickCount() - since > 1500) said = true, logf("FAILED: this map has no setting 0x889");
+  constexpr int kFirst = 0x92, kCount = 0x1a00 - 0x92;
+  static uint16_t was[kCount];
+  static bool gone = false;
+  uint16_t* list = &at<uint16_t>(0x1406dff62 + kFirst * 2);
+  if (GetTickCount() < g_goneUntil) {
+    if (!gone) memcpy(was, list, sizeof was), memset(list, 0, sizeof was), gone = true;
+  } else if (gone) {
+    memcpy(list, was, sizeof was);
+    gone = false;
+  }
+}
+#endif
+bool map_settings_gone() {
+  return at<int>(0x1406e2558) == 6 && !at<uint16_t>(0x1406dff62 + 0x889 * 2);
+}
+// Every text and picture name of the map comes from 0x140078c20, which gives nothing for an entry that is gone; most of
+// the game reads the answer without a look. While the table is empty the answer is an empty text.
+const char* __fastcall hook_map_string(uint32_t id) {  // 0x140078c2e
+  if (!id && g_local && !at<uint16_t>(0x1406dff62 + 0x889 * 2)) return "";
+  return reinterpret_cast<const char*(__fastcall*)(uint32_t)>(va(0x140255a60))(id);
+}
+// The two calls of 0x1400384a0, for either player: nothing to draw in that moment.
+void __fastcall hook_marker(int lc, int kind, uintptr_t a, uintptr_t b, uintptr_t c) {  // 0x140052f83, 0x140053275
+  if (!at<uint16_t>(0x1406dff62 + 0x889 * 2)) return;
+  reinterpret_cast<void(__fastcall*)(int, int, uintptr_t, uintptr_t, uintptr_t)>(va(0x1400384a0))(lc, kind, a, b, c);
+}
+// The same with the texts of HUD items: one that is gone is empty, not a crash.
+const char* __fastcall hook_hud_words(const char* text, const char* what, int mode) {  // 0x1400473d6, 0x140048213
+  if (!text) return "";
+  return reinterpret_cast<const char*(__fastcall*)(const char*, const char*, int)>(va(0x140289a60))(text, what, mode);
+}
 bool client_strings_ready() {
+  if (map_settings_gone()) return false;
   if (at<int>(0x1406e2558) != 6 || !at<uint16_t>(0x1406dff62 + 0x91 * 2)) return false;
   const int* e = reinterpret_cast<const int*>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x548);
   for (int i = 0; i < 256 && e[0]; i++, e += 0xa8 / 4)
@@ -5217,6 +5266,11 @@ bool install_m3() {
   if (!patch_call(0x14005478e, 0x14006c680, reinterpret_cast<void*>(hook_pip_grade))) logf("hurt look: FAILED");
   if (!patch_call(0x14006b838, 0x14006c680, reinterpret_cast<void*>(hook_grade))) logf("night vision glow: FAILED");
   if (!patch_call(0x1401d82df, 0x1401dabc0, reinterpret_cast<void*>(hook_pip_lights))) logf("sun of the extra camera: FAILED");
+  if (!patch_call(0x140078c2e, 0x140255a60, reinterpret_cast<void*>(hook_map_string))) logf("map strings during a restart: FAILED");
+  for (const uintptr_t site : {0x1400473d6, 0x140048213})
+    if (!patch_call(site, 0x140289a60, reinterpret_cast<void*>(hook_hud_words))) logf("HUD texts during a restart: FAILED");
+  for (const uintptr_t site : {0x140052f83, 0x140053275})
+    if (!patch_call(site, 0x1400384a0, reinterpret_cast<void*>(hook_marker))) logf("markers during a restart: FAILED");
   static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
   g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen)));
   static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
@@ -5698,6 +5752,9 @@ unsigned __fastcall hook_pdata_set(DataRef* ref, uintptr_t* buffer, void* change
   if (ref->offset == kXpOffset) {
     const int client = data_client(buffer);
     if (client >= 0 && g_local && g_xpBoost[client] > 0) value -= g_xpBoost[client];
+#ifdef MW3SS_TEST
+    if (client == 0 && g_local) value = at<int>(0x14252d06c + kXpOffset);  // matches of the tests leave the real XP as it is
+#endif
   }
   return reinterpret_cast<SetInt_t>(va(0x1402c1890))(ref, buffer, changed, value);
 }
@@ -6782,6 +6839,8 @@ void mod_command(char* line) {
         const char* s = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(i);
         if (s && strstr(s, arg)) logf("cs %x: %s", i, s);
       }
+  } else if (!strcmp(line, "!gone") && arg) {  // takes the map setting away for a moment, as a restart does
+    g_goneUntil = GetTickCount() + DWORD(atoi(arg));
   } else if (!strcmp(line, "!guns")) {  // what both players carry, and whether its sight is thermal
     for (int p = 0; p < 2 && at<uintptr_t>(0x141140c30); p++)
       for (int i = 0; i < 15; i++) {
