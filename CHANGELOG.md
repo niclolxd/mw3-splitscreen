@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.2.1 (2026-12-22)
 
 - Predator missile of player 2: the camera stays in front of the missile (it slid into it at lower frame rates), has the
   same zoom as for player 1, and no longer jumps to the ground at launch. The drone circles evenly and its own plane does
