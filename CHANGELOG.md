@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.3.1 (2026-12-22)
 
 **Fixed (new in v0.3.0):** after a menu or at the start of a mission, player 1's gun left its second mode by itself (hybrid
 sight, grenade launcher).
