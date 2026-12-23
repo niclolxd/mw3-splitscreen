@@ -249,6 +249,7 @@ struct P2Input {
 P2Input g_inq[40];
 int g_inqN = 0;
 P2Input g_inLast{};
+float g_sentAng[48][2] = {};  // the last view angles sent, one per picture
 bool g_logCmds = false;  // "!cmdlog 0|1"
 
 // PlayStation controllers read directly over HID (DualSense / DualSense Edge / DualShock 4, USB or Bluetooth), for
@@ -948,11 +949,13 @@ void pad_poll() {
   float rx, ry, mx, my;
   stick2(p.rx, p.ry, 0.2f, rx, ry);
   stick2(p.lx, p.ly, 0.2f, mx, my);
-  const float scale = (p.lt > 30 ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
+  const bool mounted = at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800);  // slowed by its zoom alone
+  const float scale = (p.lt > 30 && !mounted ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
   const float step = dt < 0.1f ? dt : 0.1f;
   float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
-  p2_aim_assist(p, lookYaw, lookPitch, step);
+  // not on mounted guns and hacked turrets: starting to aim there pulled the view to the nearest enemy
+  if (!mounted) p2_aim_assist(p, lookYaw, lookPitch, step);
   // in the missile the stick steers; in the drone before that it looks around
   if (g_p2Remote && at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 2)) lookYaw = lookPitch = 0;
   if (at<uintptr_t>(0x141140c30)) {
@@ -1056,6 +1059,10 @@ void pad_poll() {
   if (g_inqN && (g_inqN == 40 || (g_inqN >= 12 && g_inq[g_inqN - 1].buttons == in.buttons))) g_inqN--;
   g_inq[g_inqN++] = in;
   g_inLast = in;
+  static int sent = 0;
+  g_sentAng[sent][0] = in.pitch;
+  g_sentAng[sent][1] = in.yaw;
+  sent = (sent + 1) % 48;
 }
 
 uintptr_t weapon_def(int w) { return at<uintptr_t>(0x1404e8e60 + uintptr_t(w & 0xff) * 8); }
@@ -1623,9 +1630,12 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   s.guess = false;
   s.steered = false;
   if (at<int>(ps + 4) == 1) {
-    const float up = norm180(g_inLast.pitch + at<float>(ps + 0x60) - at<float>(ps + 0x10c));
-    const float side = norm180(g_inLast.yaw + at<float>(ps + 0x64) - at<float>(ps + 0x110));
-    s.steered = up > 1.f || up < -1.f || side > 1.f || side < -1.f;
+    // The angles in the player's last command: the mission has put others there when they are none of those the stick sent
+    // lately. (Not a comparison with the newest: that is always ahead while the stick moves, and made turrets lag.)
+    const float up = at<int>(ps + 0xad60) * (360.f / 65536.f), side = at<int>(ps + 0xad64) * (360.f / 65536.f);
+    s.steered = true;
+    for (int i = 0; i < 48 && s.steered; i++)
+      s.steered = fabsf(norm180(g_sentAng[i][0] - up)) > 0.5f || fabsf(norm180(g_sentAng[i][1] - side)) > 0.5f;
   }
   s.step = g_p2Tick;
   s.stepTime = s.time / 50 * 50;
@@ -2655,6 +2665,17 @@ float p2_base_fov() {
 float p2_fov() {
   float fov = g_fx.fovNow = p2_base_fov();
   g_p2LookZoom = 1.f;
+  // Behind a mounted gun or a hacked turret: the gun's own view, and a closer one while aiming (0x1400696c8).
+  if (const uintptr_t me = g_local && at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0; me) {
+    const uint32_t gun = reinterpret_cast<uint32_t(__fastcall*)(uintptr_t)>(va(0x140072200))(me) & 0xff;
+    const uintptr_t def = gun ? at<uintptr_t>(0x1404e8e60 + uintptr_t(gun) * 8) : 0;
+    if (def && at<int>(def + 0x580) != 2 && at<float>(def + 0x8a8) > 1.f) {
+      const float ads = p2_ads(), wide = at<float>(def + 0x8a8), close = at<float>(def + 0x8ac);
+      const float view = close > 1.f ? wide * (1.f - ads) + close * ads : wide;
+      if (g_fx.fovNow > 1.f) g_p2LookZoom = view / g_fx.fovNow;
+      return view * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
+    }
+  }
   if (g_fx.turretFov > 1.f && at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800))
     return g_fx.turretFov * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
   if (g_p2Remote) {  // the missile camera uses the zoom of the control unit in hand
