@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.3.0 (2026-12-22)
 
 **For both players:** subtitles once, at the bottom of the screen; the D-pad sits beside the ammo, clear of long gun
 names; prompts name the one button or key in use.
@@ -15,7 +15,8 @@ mission; when a controller drops out the game waits, nobody is left in a menu th
 their own controller.
 
 The game also waits when player 1's controller drops out. After a restart player 2's view no longer spins, and the dive into
-a Survival map is steady. Choosing "Resume" with A no longer makes player 1 jump. Playing alone, the ammo and the D-pad are back at the ring in the corner.
+a Survival map is steady. Choosing "Resume" with A no longer makes player 1 jump.
+Playing alone, the ammo and the D-pad are back at the ring in the corner.
 
 All sixteen Spec Ops missions have been started in split screen, not played to the end.
 
