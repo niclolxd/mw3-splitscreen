@@ -1,5 +1,23 @@
 # Changes
 
+## v0.3.4 (2026-12-23)
+
+- With the mod installed, a single controller works everywhere again when you are not playing split screen: in the menus, in
+  solo play and in the campaign. A PlayStation controller could be dead there, and so could the one left on after a split-screen round.
+- With only one controller you can also leave the split-screen lobby again with B.
+- When player 1 plays with keyboard and mouse, player 2's controller no longer moves both soldiers.
+- A controller that switches itself off while the game is paused is noticed afterwards: the game waits until it is back.
+- PlayStation controllers over Bluetooth: DualShock 4 should work now, and a DualSense in its simple mode should no longer hold
+  D-pad up. (Not tried with real controllers yet.)
+- AC-130 with player 1 as the gunner: switching the enhanced imaging took the colours out of player 2's picture.
+- Survival: restarting while player 2 is in a shop no longer leaves player 2 stuck in it.
+- Changing an option during a mission no longer saves the wider subtitles for solo play.
+- The lobby panel should fit on 4:3 screens.
+- Hit and Run: player 2's picture was jerky during the helicopter ride, and on the submarine it did not rock with the waves as
+  player 1's does.
+- "Press X to pick up" could show for player 1 with a controller while the hint faded out; it is "Hold X".
+- Player 2's minimap moves smoothly. Its middle, and with it everything on the map, jumped 20 times a second.
+
 ## v0.3.3 (2026-12-23)
 
 - Player 2 now sees the texts a mission types out letter by letter, such as the countdown "Help arriving in" of Little Bros.
