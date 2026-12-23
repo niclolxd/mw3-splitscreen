@@ -2835,14 +2835,45 @@ void p2_add_weapon() {
 // The camera sits inside the missile player 2 steers: its model is left out (of both views; its trail stays).
 using AddDObj_t = void(__fastcall*)(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale);
 // The missile or drone player 2 looks out of.
+#ifdef MW3SS_TEST
+void near_log(uintptr_t obj, uintptr_t pose, uint32_t ent, uintptr_t from) {  // what is drawn close to the camera of a drone or missile
+  if (!g_p2Remote) return;
+  float d = 0;
+  const float* o = reinterpret_cast<const float*>(pose + 0x18);
+  for (int i = 0; i < 3; i++) d += (o[i] - g_ear2.pos[i]) * (o[i] - g_ear2.pos[i]);
+  if (d > 1500.f * 1500.f) return;
+  static uint32_t seen[64];
+  static int n = 0;
+  const uint32_t key = (ent & 0xffff) | uint32_t(from) << 16;
+  for (int i = 0; i < n; i++)
+    if (seen[i] == key) return;
+  if (n < 64) seen[n++] = key;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  logf("near camera: ent %x from +%llx, %.0f away, type %d; looking from %x / %x", ent, (unsigned long long)from, sqrtf(d), *reinterpret_cast<int*>(pose + 0xe4) & 0xff, at<int>(ps + 0x19c), at<int>(ps + 0x44));
+}
+#endif
 bool p2_inside(uint32_t ent) {
   if (!g_local || !g_split || !at<uintptr_t>(0x141140c30)) return false;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   ent &= 0xffff;
   return ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == ent) || ((at<uint32_t>(ps + 0x14) & 4) && at<uint32_t>(ps + 0x19c) == ent);
 }
+// The drone is several things: the camera and, drawn as a vehicle of its own, the plane around it.
+bool p2_drone_part(uintptr_t pose) {
+  if (!g_local || !g_split || !at<uintptr_t>(0x141140c30)) return false;
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+  const uint32_t ent = at<uint32_t>(ps + 0x19c);
+  if (!(at<uint32_t>(ps + 0x14) & 4) || ent >= 0x7ff) return false;
+  const float* o = reinterpret_cast<const float*>(pose + 0x18);
+  float d = 0;
+  for (int i = 0; i < 3; i++) d += (o[i] - at<float>(0x14054ea18 + uintptr_t(ent) * 0x1a8 + i * 4)) * (o[i] - at<float>(0x14054ea18 + uintptr_t(ent) * 0x1a8 + i * 4));
+  return d < 300.f * 300.f;
+}
 void __fastcall hook_missile_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140040b40
-  if (p2_inside(ent)) return;
+#ifdef MW3SS_TEST
+  near_log(obj, pose, ent, reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - va(0));
+#endif
+  if (p2_inside(ent) || p2_drone_part(pose)) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
 
@@ -2857,6 +2888,9 @@ int p2_camera_turret() {
   return def && (at<int>(def + 0x580) == 2 || (at<uint32_t>(ps + 0x10) & 8)) ? int(ent) : -1;  // 8: thermal camera
 }
 void __fastcall hook_turret_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140041836
+#ifdef MW3SS_TEST
+  near_log(obj, pose, ent, reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - va(0));
+#endif
   if (int(ent & 0xffff) == p2_camera_turret() || p2_inside(ent)) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
@@ -5878,7 +5912,7 @@ DWORD WINAPI init(void*) {
   logf("thermal colors: %s", patch_call(0x1401d8038, 0x1401d8910, reinterpret_cast<void*>(hook_pip_thermal_colors)) ? "ok" : "FAILED");
   logf("menu cursor: %s", patch_call(0x14029d60a, 0x14028c2b0, reinterpret_cast<void*>(hook_menu_cursor)) ? "ok" : "FAILED");
   logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
-  for (const uintptr_t site : {0x140041915, 0x1400419d9, 0x140041b0b})  // vehicles and moving things of the mission
+  for (const uintptr_t site : {0x14002e7a8, 0x140041915, 0x1400419d9, 0x140041b0b, 0x1402d9b31})  // vehicles and moving things of the mission
     if (!patch_call(site, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model))) logf("drone model: FAILED");
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");

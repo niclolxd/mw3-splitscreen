@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Predator missile of player 2: the camera stays in front of the missile (it slid into it at lower frame rates), has the
+  same zoom as for player 1, and no longer jumps to the ground at launch. The drone circles evenly and its own plane does
+  not come into view. Player 1 no longer sees player 2's target boxes.
 - Player 2 walks smoothly: the position is now even on every frame (it stopped and jumped several times a second, most
   visible at 60 fps).
 - A match no longer ends with "server is not available" when the game cannot reach its online service.
