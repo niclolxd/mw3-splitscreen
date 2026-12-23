@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Player 1: the button for the night vision goggles always works. The game itself missed most presses at high frame rates.
+- Night vision: lamps no longer turn into white blobs that hide half the picture (both players).
 
 ## v0.3.1 (2026-12-22)
 

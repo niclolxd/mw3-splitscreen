@@ -4875,6 +4875,18 @@ bool p2_night(float* part) {
   return on || other;
 }
 
+// Night vision: the game's own glow (strength 15.7, everything else has about 1) turns every lamp into a white blob that
+// hides half the picture. Much weaker and narrower, for both players.
+float g_nightGlow[2] = {0.8f, 6.f};  // strength, width; "!nvglow STRENGTH WIDTH"
+void night_glow(uintptr_t view) {
+  float &strength = *reinterpret_cast<float*>(view + 0xd0), &width = *reinterpret_cast<float*>(view + 0xd4);
+  if (strength > g_nightGlow[0]) strength = g_nightGlow[0];
+  if (width > g_nightGlow[1]) width = g_nightGlow[1];
+}
+void hook_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, float part, float scale) {  // 0x14006b838: player 1
+  reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float)>(va(0x14006c680))(lc, view, visions, night, part, scale);
+  if (night) night_glow(view);
+}
 void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, float part, float scale) {  // 0x14005478e
   using Grade_t = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float);
   static float hurt = 0.f;
@@ -4906,12 +4918,14 @@ void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night,
     }
   }
 #endif
+  if (night) night_glow(view);
   if (g_split) *reinterpret_cast<uint8_t*>(visions + 0xe3a) = 0;  // or the game takes it for a fade of its own
 }
 
 bool install_m3() {
   if (!patch_call(0x14005482c, 0x1401d5ee0, reinterpret_cast<void*>(hook_pip_staged))) logf("hidden things: FAILED");
   if (!patch_call(0x14005478e, 0x14006c680, reinterpret_cast<void*>(hook_pip_grade))) logf("hurt look: FAILED");
+  if (!patch_call(0x14006b838, 0x14006c680, reinterpret_cast<void*>(hook_grade))) logf("night vision glow: FAILED");
   static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
   g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen)));
   static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
@@ -6478,6 +6492,8 @@ void mod_command(char* line) {
     }
   } else if (!strcmp(line, "!p1hid") && arg) {
     g_p1Hid = *arg == '1';
+  } else if (!strcmp(line, "!nvglow") && arg) {
+    sscanf(arg, "%f %f", &g_nightGlow[0], &g_nightGlow[1]);
   } else if (!strcmp(line, "!glow") && arg) {  // width of player 2's glow, 1 = as player 1's
     g_glowPart = float(atof(arg));
   } else if (!strcmp(line, "!turnlog")) {
