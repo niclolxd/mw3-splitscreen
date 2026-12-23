@@ -395,9 +395,16 @@ bool g_p1Keyboard = false;  // player 1 chose split screen with the keyboard or 
 #ifdef MW3SS_TEST
 XPad g_p1Fake{};
 DWORD g_p1FakeUntil = 0;
+bool g_p1Hid = false;  // "!p1hid 1": the PlayStation pad plays player 1 (with "!fakepad 0" for player 2)
+bool hid_get(XPad& p);
 #endif
 DWORD WINAPI p1_xget(DWORD i, XPad* out) {
 #ifdef MW3SS_TEST
+  if (i == 0 && g_p1Hid && hid_get(*out)) {
+    static DWORD n = 0;
+    out->packet = ++n;
+    return ERROR_SUCCESS;
+  }
   if (i == 0 && GetTickCount() < g_p1FakeUntil) {
     *out = g_p1Fake;
     static DWORD packet = 0;
@@ -4844,6 +4851,9 @@ void hook_pip_staged(uint32_t client, char all) {  // 0x14005482c
 // The look of a badly hurt player (vision set "near_death"), eased in and out as for player 1 (0x1400555xx).
 // Night vision goggles of player 2: the game asks this about player 1's state (0x14006bed0: on, 0x14006dc10: how far the
 // picture has faded while they go on or off), so player 2's is put in its place for the two questions.
+#ifdef MW3SS_TEST
+float g_glowPart = 1.f;
+#endif
 bool p2_night(float* part) {
   static uint8_t saved[0x600];
   uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
@@ -4877,6 +4887,9 @@ void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night,
     *reinterpret_cast<float*>(visions + 0xe3c) = hurt;
     night = p2_night(&part);
     *reinterpret_cast<uint8_t*>(view + 0x4f03) = night;
+#ifdef MW3SS_TEST
+    scale *= g_glowPart;
+#endif
     scale *= 480.f;  // the glow's width is in lines of a 480 line picture; the extra camera gives it as a part of the height
   }
   reinterpret_cast<Grade_t>(va(0x14006c680))(lc, view, visions, night, part, scale);
@@ -5208,6 +5221,11 @@ UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
   stanceWas = stanceKey;
   lastStance = now;
   UserCmd* c = reinterpret_cast<CreateCmd_t>(va(0x14007e1e0))(out, lc);
+  // The goggles button is set in one command only, that is for one picture. The game itself looks 20 times a second and
+  // missed it at high frame rates: keep it down until it has been seen. It counts once, when it goes down.
+  static DWORD goggles = 0;
+  if (c && (c->buttons & 0x40000)) goggles = GetTickCount() + 90;
+  if (c && goggles && GetTickCount() < goggles) c->buttons |= 0x40000;
   if (held && c) {
     const uint32_t raw = uint32_t(c->buttons);
     // the controller part sends the press to the game some frames after the menu closed: only then look what is held
@@ -6453,6 +6471,15 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!slots")) {  // what is on the D-pad: type 3 is night vision
     const uintptr_t two = at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0;
     for (int i = 0; i < 4; i++) logf("slot %d: p1 type %d, p2 type %d", i, at<int>(0x14052a084 + 0x4dc + i * 4), two ? at<int>(two + 0x4dc + i * 4) : -1);
+  } else if (!strcmp(line, "!goggles") && arg && at<uintptr_t>(0x141140c30)) {  // both players: night vision on or off
+    for (int p = 0; p < 2; p++) {
+      int& flags = at<int>(at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8 + 0x334);
+      flags = *arg == '1' ? flags | 0x40 : flags & ~0x40;
+    }
+  } else if (!strcmp(line, "!p1hid") && arg) {
+    g_p1Hid = *arg == '1';
+  } else if (!strcmp(line, "!glow") && arg) {  // width of player 2's glow, 1 = as player 1's
+    g_glowPart = float(atof(arg));
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
