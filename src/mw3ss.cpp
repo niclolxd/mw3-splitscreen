@@ -106,7 +106,8 @@ DWORD g_mainThread = 0;  // the game thread that draws frames
 // ---- function detours ----
 // Copies the first `n` bytes of the function (whole instructions, no RIP-relative ones: checked per hook against
 // `expect`) to a trampoline that jumps back, and puts a 5-byte jmp to `hook` at the function start.
-void* detour(uintptr_t fn, const uint8_t* expect, size_t n, void* hook) {
+// "orig" gets the way back before the jump is written: the game is running already and may call the function at any moment.
+void* detour(uintptr_t fn, const uint8_t* expect, size_t n, void* hook, void* orig) {
   auto p = reinterpret_cast<uint8_t*>(va(fn));
   if (memcmp(p, expect, n) != 0) {
     logf("detour %llx: unexpected bytes", (unsigned long long)fn);
@@ -121,12 +122,21 @@ void* detour(uintptr_t fn, const uint8_t* expect, size_t n, void* hook) {
   const uintptr_t back = reinterpret_cast<uintptr_t>(p) + n;
   memcpy(tramp + n + 6, &back, 8);
   void* stub = make_stub(hook);
+  if (!stub) return nullptr;
+  *reinterpret_cast<void* volatile*>(orig) = tramp;
   const intptr_t rel = reinterpret_cast<intptr_t>(stub) - (reinterpret_cast<intptr_t>(p) + 5);
   DWORD old;
   VirtualProtect(p, n, PAGE_EXECUTE_READWRITE, &old);
-  p[0] = 0xE9;
-  *reinterpret_cast<int32_t*>(p + 1) = static_cast<int32_t>(rel);
-  for (size_t i = 5; i < n; i++) p[i] = 0x90;
+  uint8_t now[8];  // the jump in one write
+  memcpy(now, p, 8);
+  now[0] = 0xE9;
+  const int32_t rel32 = static_cast<int32_t>(rel);
+  memcpy(now + 1, &rel32, 4);
+  for (size_t i = 5; i < n && i < 8; i++) now[i] = 0x90;
+  uint64_t all;
+  memcpy(&all, now, 8);
+  *reinterpret_cast<volatile uint64_t*>(p) = all;
+  for (size_t i = 8; i < n; i++) p[i] = 0x90;
   VirtualProtect(p, n, old, &old);
   FlushInstructionCache(GetCurrentProcess(), p, n);
   return tramp;
@@ -1608,9 +1618,9 @@ bool install_m1() {
   static const uint8_t pullInput[] = {0x48, 0x89, 0x5c, 0x24, 0x08};
   static const uint8_t svFrame[] = {0x40, 0x57, 0x48, 0x83, 0xec, 0x20};
   static const uint8_t drop[] = {0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0xca};
-  g_origPullInput = reinterpret_cast<Void_t>(detour(0x140120860, pullInput, sizeof pullInput, reinterpret_cast<void*>(hook_pull_input)));
-  g_origSvFrame = reinterpret_cast<SvFrame_t>(detour(0x14026b970, svFrame, sizeof svFrame, reinterpret_cast<void*>(hook_sv_frame)));
-  g_origDrop = reinterpret_cast<DropClient_t>(detour(0x140263900, drop, sizeof drop, reinterpret_cast<void*>(hook_drop)));
+  g_origPullInput = reinterpret_cast<Void_t>(detour(0x140120860, pullInput, sizeof pullInput, reinterpret_cast<void*>(hook_pull_input), &g_origPullInput));
+  g_origSvFrame = reinterpret_cast<SvFrame_t>(detour(0x14026b970, svFrame, sizeof svFrame, reinterpret_cast<void*>(hook_sv_frame), &g_origSvFrame));
+  g_origDrop = reinterpret_cast<DropClient_t>(detour(0x140263900, drop, sizeof drop, reinterpret_cast<void*>(hook_drop), &g_origDrop));
   return g_origPullInput && g_origSvFrame && g_origDrop;
 }
 
@@ -2426,9 +2436,9 @@ bool install_ears() {
   static const uint8_t play[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08};
   static const uint8_t place[] = {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18};
   static const uint8_t atten[] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x40};
-  g_origSndPlay = reinterpret_cast<SndPlay_t>(detour(0x140274100, play, sizeof play, reinterpret_cast<void*>(hook_snd_play)));
-  g_origSndPlace = reinterpret_cast<SndPlace_t>(detour(0x14030e740, place, sizeof place, reinterpret_cast<void*>(hook_snd_place)));
-  g_origSndAtten = reinterpret_cast<SndAtten_t>(detour(0x140270870, atten, sizeof atten, reinterpret_cast<void*>(hook_snd_atten)));
+  g_origSndPlay = reinterpret_cast<SndPlay_t>(detour(0x140274100, play, sizeof play, reinterpret_cast<void*>(hook_snd_play), &g_origSndPlay));
+  g_origSndPlace = reinterpret_cast<SndPlace_t>(detour(0x14030e740, place, sizeof place, reinterpret_cast<void*>(hook_snd_place), &g_origSndPlace));
+  g_origSndAtten = reinterpret_cast<SndAtten_t>(detour(0x140270870, atten, sizeof atten, reinterpret_cast<void*>(hook_snd_atten), &g_origSndAtten));
   const bool ok = patch_call(0x14030e8e8, 0x140009eb0, reinterpret_cast<void*>(hook_snd_listener));
   return ok && g_origSndPlay && g_origSndPlace && g_origSndAtten;
 }
@@ -5447,9 +5457,9 @@ bool install_m3() {
   for (const uintptr_t site : {0x140052f83, 0x140053275})
     if (!patch_call(site, 0x1400384a0, reinterpret_cast<void*>(hook_marker))) logf("markers during a restart: FAILED");
   static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
-  g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen)));
+  g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen), &g_origCopyScreen));
   static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
-  g_origDrawOld = reinterpret_cast<DrawCommand_t>(detour(0x1401868f0, drawOld, sizeof drawOld, reinterpret_cast<void*>(hook_draw_old)));
+  g_origDrawOld = reinterpret_cast<DrawCommand_t>(detour(0x1401868f0, drawOld, sizeof drawOld, reinterpret_cast<void*>(hook_draw_old), &g_origDrawOld));
   if (!g_origCopyScreen || !g_origDrawOld || !patch_call(0x1401bc250, 0x1401b9d00, reinterpret_cast<void*>(hook_before_reset))) logf("old picture: FAILED");
   bool ok = patch_call(0x140083793, 0x140068ed0, reinterpret_cast<void*>(hook_draw_active_frame));
   ok = patch_call(0x14006b83f, 0x140068a80, reinterpret_cast<void*>(hook_calc_fov)) && ok;
@@ -5650,7 +5660,7 @@ void __fastcall hook_entity_event(int lc, uint8_t* cent, int event, uint8_t flag
 }
 bool install_sound() {
   static const uint8_t ev[] = {0x48, 0x8b, 0xc4, 0x44, 0x89, 0x40, 0x18};  // just after the function's own null check
-  g_origEntityEvent = reinterpret_cast<EntityEvent_t>(detour(0x140042549, ev, sizeof ev, reinterpret_cast<void*>(hook_entity_event)));
+  g_origEntityEvent = reinterpret_cast<EntityEvent_t>(detour(0x140042549, ev, sizeof ev, reinterpret_cast<void*>(hook_entity_event), &g_origEntityEvent));
   if (!g_origEntityEvent) return false;
   bool ok = patch_call(0x140070edc, 0x140071130, reinterpret_cast<void*>(hook_flash_sound));
   if (!patch_call(0x1400431e1, 0x140070b40, reinterpret_cast<void*>(hook_brass))) logf("casings: FAILED");
@@ -5801,9 +5811,9 @@ void __fastcall hook_use(uintptr_t ent) {  // 0x14011ffeb
 
 bool install_svcmd() {
   static const uint8_t fire[] = {0x40, 0x55, 0x53, 0x56, 0x57};
-  if (!(g_origFire = reinterpret_cast<FireWeapon_t>(detour(0x14016bf50, fire, sizeof fire, reinterpret_cast<void*>(hook_fire))))) return false;
+  if (!(g_origFire = reinterpret_cast<FireWeapon_t>(detour(0x14016bf50, fire, sizeof fire, reinterpret_cast<void*>(hook_fire), &g_origFire)))) return false;
   static const uint8_t prologue[] = {0x48, 0x89, 0x74, 0x24, 0x18};
-  g_origSvAddCmd = reinterpret_cast<SvAddCmd_t>(detour(0x14026b810, prologue, sizeof prologue, reinterpret_cast<void*>(hook_sv_add_cmd)));
+  g_origSvAddCmd = reinterpret_cast<SvAddCmd_t>(detour(0x14026b810, prologue, sizeof prologue, reinterpret_cast<void*>(hook_sv_add_cmd), &g_origSvAddCmd));
   return g_origSvAddCmd != nullptr;
 }
 
@@ -6866,30 +6876,30 @@ void __fastcall hook_game_error(int kind, const char* text, uintptr_t a, uintptr
 
 bool install_m5() {
   static const uint8_t error[] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20};
-  g_origError = reinterpret_cast<GameError_t>(detour(0x14023c700, error, sizeof error, reinterpret_cast<void*>(hook_game_error)));
+  g_origError = reinterpret_cast<GameError_t>(detour(0x14023c700, error, sizeof error, reinterpret_cast<void*>(hook_game_error), &g_origError));
   logf("game errors: %s", g_origError ? "ok" : "FAILED");
   logf("online check: %s", patch_call(0x1401f2010, 0x1401f2a50, reinterpret_cast<void*>(hook_online_check)) ? "ok" : "FAILED");
   for (const uintptr_t site : {0x1400837a8, 0x1400838c1, 0x140083917})
     if (!patch_call(site, 0x14029d170, reinterpret_cast<void*>(hook_ui_refresh))) return false;
   static const uint8_t key[] = {0x48, 0x89, 0x6c, 0x24, 0x10};
-  g_origUiKey = reinterpret_cast<UiKey_t>(detour(0x14029baa0, key, sizeof key, reinterpret_cast<void*>(hook_ui_key)));
+  g_origUiKey = reinterpret_cast<UiKey_t>(detour(0x14029baa0, key, sizeof key, reinterpret_cast<void*>(hook_ui_key), &g_origUiKey));
   if (!g_origUiKey || !patch_call(0x140155b9b, 0x1402c0bd0, reinterpret_cast<void*>(hook_pdata_get)) ||
       !patch_call(0x140155d54, 0x1402c1890, reinterpret_cast<void*>(hook_pdata_set)))
     return false;
   static const uint8_t paint[] = {0x48, 0x89, 0x5c, 0x24, 0x20, 0x57};
-  g_origMenuPaint = reinterpret_cast<MenuPaint_t>(detour(0x1402abb70, paint, sizeof paint, reinterpret_cast<void*>(hook_menu_paint)));
+  g_origMenuPaint = reinterpret_cast<MenuPaint_t>(detour(0x1402abb70, paint, sizeof paint, reinterpret_cast<void*>(hook_menu_paint), &g_origMenuPaint));
   static const uint8_t text[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10}, width[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};
-  g_origUiText = reinterpret_cast<UiText_t>(detour(0x14029a2b0, text, sizeof text, reinterpret_cast<void*>(hook_ui_text)));
-  g_origUiWidth = reinterpret_cast<UiWidth_t>(detour(0x14029fb10, width, sizeof width, reinterpret_cast<void*>(hook_ui_width)));
-  g_origUiWidthStyle = reinterpret_cast<UiWidthStyle_t>(detour(0x14029fb80, width, sizeof width, reinterpret_cast<void*>(hook_ui_width_style)));
+  g_origUiText = reinterpret_cast<UiText_t>(detour(0x14029a2b0, text, sizeof text, reinterpret_cast<void*>(hook_ui_text), &g_origUiText));
+  g_origUiWidth = reinterpret_cast<UiWidth_t>(detour(0x14029fb10, width, sizeof width, reinterpret_cast<void*>(hook_ui_width), &g_origUiWidth));
+  g_origUiWidthStyle = reinterpret_cast<UiWidthStyle_t>(detour(0x14029fb80, width, sizeof width, reinterpret_cast<void*>(hook_ui_width_style), &g_origUiWidthStyle));
   logf("shop labels: %s", g_origUiText && g_origUiWidth && g_origUiWidthStyle ? "ok" : "FAILED");
   if (!g_origMenuPaint) return false;
   static const uint8_t rect[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x63, 0x44, 0x24, 0x30};
   if (!patch_call(0x1402b07ae, 0x1402adb00, reinterpret_cast<void*>(hook_key_name))) return false;
-  g_origApplyRect = reinterpret_cast<ApplyRect_t>(detour(0x14008d020, rect, sizeof rect, reinterpret_cast<void*>(hook_apply_rect)));
+  g_origApplyRect = reinterpret_cast<ApplyRect_t>(detour(0x14008d020, rect, sizeof rect, reinterpret_cast<void*>(hook_apply_rect), &g_origApplyRect));
   if (!g_origApplyRect) return false;
   static const uint8_t cbuf[] = {0x48, 0x89, 0x5c, 0x24, 0x08};
-  g_origCbuf = reinterpret_cast<Cbuf_AddText_t>(detour(kCbufAddText, cbuf, sizeof cbuf, reinterpret_cast<void*>(hook_cbuf)));
+  g_origCbuf = reinterpret_cast<Cbuf_AddText_t>(detour(kCbufAddText, cbuf, sizeof cbuf, reinterpret_cast<void*>(hook_cbuf), &g_origCbuf));
   if (!patch_call(0x14008393c, 0x1401d2930, reinterpret_cast<void*>(hook_ui_draw))) return false;
   return g_origCbuf != nullptr;
 }
@@ -7260,6 +7270,8 @@ DWORD WINAPI init(void*) {
     logf("no stub memory near the module");
     return 0;
   }
+  settings_load();  // before the hooks: they are called from the moment they are in place
+  logf("xinput: %s", pad_init() ? "ok" : "not found");
   bool ok = patch_call(kSiteDrawScreenField, kScrDrawScreenField, reinterpret_cast<void*>(hook_draw_screen_field));
   logf("frame hook: %s", ok ? "ok" : "FAILED (unsupported build?)");
   logf("player 2 hooks: %s", install_m1() ? "ok" : "FAILED");
@@ -7283,8 +7295,8 @@ DWORD WINAPI init(void*) {
   logf("missile model: %s", patch_call(0x140040b40, 0x1401d5840, reinterpret_cast<void*>(hook_missile_model)) ? "ok" : "FAILED");
   logf("stairs: %s", patch_call(0x14011facf, 0x140016620, reinterpret_cast<void*>(hook_server_pmove)) ? "ok" : "FAILED");
   static const uint8_t raw[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}, wide[] = {0x48, 0x89, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08};
-  g_origWidth = reinterpret_cast<RawWidth_t>(detour(0x1401b80f0, wide, sizeof wide, reinterpret_cast<void*>(hook_text_width)));
-  g_origText = reinterpret_cast<RawText_t>(detour(0x1401d1790, raw, sizeof raw, reinterpret_cast<void*>(hook_text)));
+  g_origWidth = reinterpret_cast<RawWidth_t>(detour(0x1401b80f0, wide, sizeof wide, reinterpret_cast<void*>(hook_text_width), &g_origWidth));
+  g_origText = reinterpret_cast<RawText_t>(detour(0x1401d1790, raw, sizeof raw, reinterpret_cast<void*>(hook_text), &g_origText));
   logf("button pictures: %s", g_origWidth && g_origText ? "ok" : "FAILED");
   bool keys = true;
   for (const uintptr_t site : {0x14004fd2dull, 0x14004fd97ull, 0x14004fdc1ull, 0x14004fe3aull, 0x140052079ull, 0x140051d21ull})
@@ -7295,8 +7307,7 @@ DWORD WINAPI init(void*) {
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
   logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
                                  patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");
-  settings_load();
-  logf("xinput: %s", pad_init() ? "ok" : "not found");
+  logf("ready");
   return 0;
 }
 

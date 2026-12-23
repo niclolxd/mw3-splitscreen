@@ -1,8 +1,9 @@
 # Changes
 
-## Unreleased
+## v0.3.5 (2026-12-23)
 
 - The rows of the split-screen lobby (difficulty, role, ready) can be clicked with the mouse.
+- Closed a gap of a few milliseconds while the mod loads into the running game, in which the game could crash at the start.
 
 ## v0.3.4 (2026-12-23)
 
