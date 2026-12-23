@@ -194,7 +194,7 @@ SvFrame_t g_origSvFrame = nullptr;  // SV_Frame 0x14026b970
 DropClient_t g_origDrop = nullptr;  // drop remote client 0x140263900
 int g_p2Tick = 0;
 extern DWORD g_svThread;
-bool g_p2Joined = false;  // player 2 pressed START at the menus
+bool g_p2Joined = false;  // "SPLIT SCREEN" was chosen in the Special Ops menu
 bool g_survivalMap = false;  // the running local mission is a Survival map
 extern int g_xpBoost[2];
 
@@ -837,7 +837,7 @@ DWORD g_p1MenuAt = 0;   // when a menu was last open
 void p1_menu_watch() {
   if (at<int>(0x1406e2558) != 6 || !game_menu_up()) return;
   if (g_p1HeldStance < 0) g_p1HeldStance = at<int>(0x1406e26fc);
-  g_p1Held = ~uint32_t(0x100 | 0x200 | 0x1000);  // all but the stance
+  g_p1Held = ~uint32_t(0x100 | 0x200 | 0x1000 | 0x400000);  // all but the stance and the gun's second mode, which is no button
   g_p1MenuAt = GetTickCount();
 }
 
@@ -901,7 +901,7 @@ void pad_poll() {
   g_p2.heldMask &= p.buttons;
   const WORD b = p.buttons & ~g_p2.heldMask, pressed = b & ~g_p2.prev, released = g_p2.prev & ~b;
   g_p2.prev = b;
-  if (const int state = at<int>(0x1406e2558); state != 6) {  // at the menus: START joins or leaves split screen
+  if (const int state = at<int>(0x1406e2558); state != 6) {  // at the menus
     if (state <= 1 && !g_local) lobby_pad_menu(pressed);  // not while a mission loads
     return;
   }
@@ -2342,7 +2342,45 @@ void p2_fx_command(const char* text, bool all) {  // server thread
   }
   logf("p2 effect%s: %.120s", all ? " (all)" : "", text);
 }
+// Ringing in the ears after a flashbang (0x14005ff20), which the game plays for player 1 only. Both hear the same
+// speakers: while player 1 is dazed, too, the game's own is enough, and the other sounds are not turned down for player 2.
+void p2_ringing() {
+  static int endAt = 0;  // when the closing sound was started, on the game's clock
+  static bool on = false;
+  using Alias_t = uintptr_t(__fastcall*)(const char*);
+  using Play_t = uintptr_t(__fastcall*)(uintptr_t, int, const float*, int, int);
+  using Blend_t = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, float, float, int, const float*, int, int);
+  const float* nowhere = reinterpret_cast<const float*>(va(0x140438e70));
+  const int now = at<int>(0x14052a074);
+  const uintptr_t ps = at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0;
+  const int start = ps ? at<int>(ps + 0x51c) : 0, length = ps ? at<int>(ps + 0x520) : 0, gone = now - start;
+  const int start1 = at<int>(0x14052a084 + 0x51c), length1 = at<int>(0x14052a084 + 0x520);
+  const bool one = start1 && now >= start1 && now < start1 + length1;
+  const uintptr_t def = start && gone >= 0 && gone < length + 5000 ? reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518)) : 0;
+  if (!g_split || !g_local || !def || !at<uint8_t>(def + 0x20) || one) {
+    on = false;
+    endAt = 0;
+    return;
+  }
+  auto alias = reinterpret_cast<Alias_t>(va(0x1402bff70));
+  const int fade = at<int>(def + 0x248), left = fade - gone + at<int>(def + 0x24c) + length;
+  if (left > 0) {
+    const float quiet = fade == 0 || fade < left ? 0.f : 1.f - float(left) / float(fade);
+    reinterpret_cast<Blend_t>(va(0x140273960))(alias(reinterpret_cast<const char*>(va(def) + 0x21)), alias(reinterpret_cast<const char*>(va(def) + 0x61)), quiet, 1.f, 0x7ff, nowhere, 0, 1);
+    if (!on) logf("p2 ringing");
+    on = true;
+  }
+  const int end = start + at<int>(def + 0x24c) + length;
+  if (now >= end && on && endAt != end) {
+    endAt = end;
+    reinterpret_cast<Play_t>(va(0x140273fd0))(alias(reinterpret_cast<const char*>(va(def) + 0xa1)), 0x7ff, nowhere, now - end, 1);
+    logf("p2 ringing: end sound");
+  }
+  if (left <= 0) on = false;
+}
+
 void p2_fx_frame() {
+  p2_ringing();
   const int now = at<int>(0x14052a074);
   p2_fx_level();
   for (int i = 0; i < g_fx.soundN; i++) {  // numbers of the level's sound list
@@ -2968,25 +3006,45 @@ void p2_read_camera_bone(const float gunPos[3], const float gunAxis[9]) {
 
 // Muzzle flash in player 2's own view: the weapon's first-person flash effect at the muzzle of their gun. The game
 // plays it for player 1 only, on player 1's gun (0x14006e040).
-int g_p2Shots = 0;  // shots since the gun was last drawn (counted in hook_flash_sound)
+int g_p2Shot[2] = {};   // shots since the gun was last drawn, right and left gun (counted in hook_flash_sound)
+int g_p2Brass[2] = {};  // casings thrown out by the bolt or pump (hook_brass)
+void p2_shots_forget() { g_p2Shot[0] = g_p2Shot[1] = g_p2Brass[0] = g_p2Brass[1] = 0; }
 bool g_logFlash = false;
 int g_flashKind = 1;  // "!flash KIND [MASK]": 0 off, 1 first-person effect, 2 world effect
 int g_flashMask = 4;  // cameras that see it, one bit each: the extra camera (player 2) is number 2 (0x14050bde4)
 void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
-  if (!g_p2Shots) return;
-  g_p2Shots = 0;
-  if (!g_flashKind) return;
   const uint8_t alt = (at<uint32_t>(ps + 0x334) >> 15) & 1;
-  // the weapon's first-person flash, or the one other characters show
-  void* fx = reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(g_flashKind == 1 ? 0x14002ab60 : 0x14002bdb0))(w, alt);
-  const uint32_t tag = reinterpret_cast<uint16_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140026f00))(w, alt);
-  float axis[9], org[3];
   using TagMatrix_t = int(__fastcall*)(void* pose, void* obj, uint32_t tag, float* axis, float* origin);
-  const bool found = fx && reinterpret_cast<TagMatrix_t>(va(0x140040200))(g_p2Pose, g_p2Obj, tag, axis, org);
-  if (g_logFlash) logf("p2 flash: effect %s, muzzle %s", fx ? "yes" : "none", found ? "found" : "missing");
-  if (!found) return;
   using PlayFx_t = void(__fastcall*)(int clientMask, void* fx, int time, const float* origin, const float* axis);
-  reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(g_flashMask, fx, at<int>(0x14062ca40), org, axis);
+  using Effect_t = void*(__fastcall*)(uint32_t, uint8_t);
+  for (int hand = 0; hand < 2; hand++) {
+    const bool left = hand == 1 && g_left.made;
+    void *obj = left ? static_cast<void*>(g_left.obj) : g_p2Obj, *pose = left ? static_cast<void*>(g_left.pose) : g_p2Pose;
+    float axis[9], org[3];
+    if (g_p2Shot[hand] && g_flashKind) {
+      // the weapon's first-person flash, or the one other characters show
+      void* fx = reinterpret_cast<Effect_t>(va(g_flashKind == 1 ? 0x14002ab60 : 0x14002bdb0))(w, alt);
+      const uint32_t tag = reinterpret_cast<uint16_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140026f00))(w, alt);
+      const bool found = fx && reinterpret_cast<TagMatrix_t>(va(0x140040200))(pose, obj, tag, axis, org);
+      if (g_logFlash) logf("p2 flash: hand %d effect %s, muzzle %s", hand, fx ? "yes" : "none", found ? "found" : "missing");
+      if (found) reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(g_flashMask, fx, at<int>(0x14062ca40), org, axis);
+    }
+    // the casing: with the shot, or with the bolt for guns worked by hand (0x140070d20, 0x140070b40)
+    const bool bolt = reinterpret_cast<uint8_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140027c80))(w, alt) != 0;
+    if ((g_p2Shot[hand] && !bolt) || g_p2Brass[hand]) {
+      void* fx = at<uint8_t>(at<uintptr_t>(0x14062cde0) + 0x10) ? reinterpret_cast<Effect_t>(va(0x14002ac80))(w, alt) : nullptr;
+      const bool found = fx && reinterpret_cast<TagMatrix_t>(va(0x140040200))(pose, obj, at<uint16_t>(0x1413b8340), axis, org);  // tag_brass
+      if (g_logFlash) logf("p2 casing: hand %d effect %s, place %s", hand, fx ? "yes" : "none", found ? "found" : "missing");
+      if (found) reinterpret_cast<PlayFx_t>(va(0x1400d9e40))(g_flashMask, fx, at<int>(0x14062ca40), org, axis);
+    }
+  }
+  p2_shots_forget();
+}
+bool is_p2_cent(const uint8_t* c);
+// The casing of a gun worked by hand, some time after the shot.
+void __fastcall hook_brass(int lc, uint8_t* es, uint32_t ev, uint8_t alt) {  // 0x1400431e1
+  if (is_p2_cent(es - 0xdc)) g_p2Brass[reinterpret_cast<int64_t(__fastcall*)(uint32_t)>(va(0x140025920))(ev) == 1]++;
+  reinterpret_cast<void(__fastcall*)(int, uint8_t*, uint32_t, uint8_t)>(va(0x140070b40))(lc, es, ev, alt);
 }
 
 void p2_add_weapon() {
@@ -3121,7 +3179,7 @@ void p2_add_weapon() {
   // Behind a scope that fills the screen the gun and its flash are not shown (0x14006e990).
   const uintptr_t sight = reinterpret_cast<uintptr_t(__fastcall*)(uint32_t, uint8_t)>(va(0x1400264c0))(w, altMode);
   if (g_zoomPart > 0.f && sight && (*reinterpret_cast<uintptr_t*>(sight) || *reinterpret_cast<int*>(sight + 0x20))) {
-    g_p2Shots = 0;
+    p2_shots_forget();
     return;
   }
   if (g_p2KnifeBlood) {
@@ -3599,7 +3657,8 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
   uint32_t weapon[4] = {};
   uint8_t mode[4] = {};  // 1: the second mode (grenade launcher, underbarrel shotgun) of the gun in hand
   void* special[4] = {};  // a picture the mission puts on a slot instead, e.g. while a bought squad is on its way
-  bool any = false;
+  bool goggles[4] = {}, any = false;
+  const bool gogglesOn = at<uint32_t>(ps + 0x334) & 0x40;
   const uint32_t held = at<uint32_t>(ps + 0x330);
   const bool altOn = at<uint32_t>(ps + 0x334) & 0x8000;
   for (int i = 0; i < 4; i++) {
@@ -3608,6 +3667,11 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
         reinterpret_cast<uint64_t(__fastcall*)(int, int, char*, int)>(va(0x140053cf0))(0, at<int>(ps + 0x504 + i * 4), name, sizeof name)) {
       special[i] = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(name, 7);
       any |= special[i] != nullptr;
+    }
+    if (!special[i] && at<int>(ps + 0x4dc + i * 4) == 3) {  // night vision goggles
+      special[i] = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))("hud_icon_nvg", 7);
+      goggles[i] = true;
+      any = true;
     }
     if (at<int>(ps + 0x4dc + i * 4) == 2 && (held & 0xff) && weapon_def(int(held)) &&
         reinterpret_cast<uint8_t(__fastcall*)(uint64_t)>(va(0x1400271d0))(held)) {
@@ -3624,16 +3688,17 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
   }
   if (!any) return;
   const float f = hud_k(), s = 6.f * f, gap = s + f;
+  if (g_split && (weapon[1] || special[1])) cy -= 13.f * f;  // room for the lower picture above the edge
   hud_rect(cx - s / 2, cy - s / 2, s, s, dim);
   for (int i = 0; i < 4; i++) {
     const uint32_t w = weapon[i];
     const int ammo = w ? reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140020390))(ps, w, mode[i]) : 0;
     const float* c = !w ? dim : ammo <= 0 ? none : held == w && (!mode[i] || altOn) ? sel : normal;
-    hud_rect(cx - s / 2 + dx[i] * gap, cy - s / 2 + dy[i] * gap, s, s, special[i] ? normal : c);
+    hud_rect(cx - s / 2 + dx[i] * gap, cy - s / 2 + dy[i] * gap, s, s, special[i] ? goggles[i] && gogglesOn ? sel : normal : c);
     if (special[i]) {
       const float p = 29.f * f, off = 13.f * f;
       const float x = dx[i] < 0 ? cx - off - p : dx[i] > 0 ? cx + off : cx - p / 2, y = dy[i] < 0 ? cy - off - p : dy[i] > 0 ? cy + off : cy - p / 2;
-      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, p, p, 0, 0, 1, 1, normal, special[i]);
+      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, p, p, 0, 0, 1, 1, goggles[i] && gogglesOn ? sel : normal, special[i]);
       continue;
     }
     if (!w) continue;
@@ -3769,6 +3834,7 @@ void capital_place(void* font, float* middle, float* height) {
 float button_room(char id, void* font) { return button_height(font) * (button_aspect(id) + 0.12f); }
 
 // "Reload" becomes "Press X to reload" with the player's button, as on consoles.
+void p1_key_name(char* out, size_t size);
 const char* reload_hint(const char* s) {
   // player 1 has to hold the button to take a gun from the ground (a controller also reloads with it)
   if (s && g_local && !g_p2Text && !strncmp(s, "Press \x01", 7) && GetCurrentThreadId() == g_mainThread && p1_on_pad() &&
@@ -3779,12 +3845,18 @@ const char* reload_hint(const char* s) {
     snprintf(hold, sizeof hold, "Hold %s", s + 6);
     return hold;
   }
-  if (!g_reloadHint || !s || GetCurrentThreadId() != g_mainThread || (!g_p2Text && !p1_on_pad())) return s;
+  if (!g_reloadHint || !s || GetCurrentThreadId() != g_mainThread || !*s) return s;
   using Localize_t = const char* (*)(const char*);
   const char* word = reinterpret_cast<Localize_t>(va(0x14029f120))("PLATFORM_RELOAD");
   if (!word || _stricmp(s, word)) return s;
-  static char out[128];
+  static char out[320];
   const char* key = button_mark("X", g_p2Text && g_p2.index < 0 && !g_p2.fake);
+  char keyboard[256] = "";
+  if (!g_p2Text && !p1_on_pad()) {  // the keyboard's key
+    if (!reinterpret_cast<int(__fastcall*)(int, const char*, char*, int)>(va(0x1402b0050))(0, "+reload", keyboard, sizeof keyboard) || !keyboard[0]) return s;
+    p1_key_name(keyboard, sizeof keyboard);
+    key = keyboard;
+  }
   if (!_stricmp(word, "Reload")) snprintf(out, sizeof out, "Press %s to reload", key);
   else snprintf(out, sizeof out, "%s %s", key, word);
   return out;
@@ -3916,7 +3988,7 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
     return r;
   }
   if (!g_p2Text) {
-    if (g_local) p1_key_name(out, size_t(size));
+    p1_key_name(out, size_t(size));
     return r;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -3944,7 +4016,7 @@ int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  
   const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
   if (GetCurrentThreadId() != g_mainThread || !binding) return n;
   if (!g_p2Text) {
-    if (g_local && n) p1_key_name(out, size_t(size));
+    if (n) p1_key_name(out, size_t(size));
     return n;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -4770,6 +4842,29 @@ void hook_pip_staged(uint32_t client, char all) {  // 0x14005482c
   else add(client, all);
 }
 // The look of a badly hurt player (vision set "near_death"), eased in and out as for player 1 (0x1400555xx).
+// Night vision goggles of player 2: the game asks this about player 1's state (0x14006bed0: on, 0x14006dc10: how far the
+// picture has faded while they go on or off), so player 2's is put in its place for the two questions.
+bool p2_night(float* part) {
+  static uint8_t saved[0x600];
+  uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
+  uint8_t &thermal = at<uint8_t>(0x140547920), &missile = at<uint8_t>(0x140547921);
+  const uint8_t thermalWas = thermal, missileWas = missile;
+  memcpy(saved, cgPs, sizeof saved);
+  memcpy(cgPs, reinterpret_cast<void*>(va(at<uintptr_t>(0x141140c30) + 0xb0d8)), sizeof saved);
+  thermal = at<uint8_t>(0x14054dd18);
+  missile = g_p2Remote;
+  const bool on = reinterpret_cast<uint64_t(__fastcall*)(int)>(va(0x14006bed0))(0) & 0xff;
+  *part = reinterpret_cast<float(__fastcall*)(int)>(va(0x14006dc10))(0);
+  const bool other = at<uint32_t>(0x14052a084 + 0x10) & 0x800;
+  memcpy(cgPs, saved, sizeof saved);
+  thermal = thermalWas;
+  missile = missileWas;
+  static bool was = false;
+  if (on != was) logf("p2 night vision %s", on ? "on" : "off");
+  was = on;
+  return on || other;
+}
+
 void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, float part, float scale) {  // 0x14005478e
   using Grade_t = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float);
   static float hurt = 0.f;
@@ -4780,9 +4875,24 @@ void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night,
     hurt = hurt < 0.f ? 0.f : hurt > 1.f ? 1.f : hurt;
     *reinterpret_cast<uint8_t*>(visions + 0xe3a) = hurt > 0.f;
     *reinterpret_cast<float*>(visions + 0xe3c) = hurt;
-    part = 1.f;
+    night = p2_night(&part);
+    *reinterpret_cast<uint8_t*>(view + 0x4f03) = night;
+    scale *= 480.f;  // the glow's width is in lines of a 480 line picture; the extra camera gives it as a part of the height
   }
   reinterpret_cast<Grade_t>(va(0x14006c680))(lc, view, visions, night, part, scale);
+#ifdef MW3SS_TEST
+  if (const int cg = at<int>(0x14052a074); cg > 1400 && cg < 2800) {
+    static int said = 0;
+    if (cg - said > 90 || cg < said) {
+      said = cg;
+      for (uintptr_t v : {va(0x140534e48), view}) {
+        auto f = [&](int o) { return *reinterpret_cast<float*>(v + o); };
+        logf("glow %s cg %d on %d: %.3f %.3f %.3f %.3f %.3f | film %d %.3f %.3f %.3f %.3f | blur %.2f | ef4 %.3f f03 %d f14 %.3f f00 %x", v == view ? "p2" : "p1", cg, *reinterpret_cast<uint8_t*>(v + 0x84), f(0x88), f(0x8c), f(0x90), f(0x94), f(0x98),
+             *reinterpret_cast<uint8_t*>(v + 0xc4), f(0xc8), f(0xcc), f(0xd0), f(0xd4), f(0x5c), f(0x4ef4), *reinterpret_cast<uint8_t*>(v + 0x4f03), f(0x4f14), *reinterpret_cast<int*>(v + 0x4f00));
+      }
+    }
+  }
+#endif
   if (g_split) *reinterpret_cast<uint8_t*>(visions + 0xe3a) = 0;  // or the game takes it for a fade of its own
 }
 
@@ -4818,7 +4928,7 @@ typedef void(__fastcall* FlashSound_t)(int, uint8_t*, int, uint16_t, void*, uint
 void __fastcall hook_flash_sound(int lc, uint8_t* cent, int ev, uint16_t tag, void* dobj, uint32_t w, uint8_t alt, uint8_t pl, int hand) {
   g_flashCent = cent;
   if (is_p2_cent(cent)) {
-    g_p2Shots++;
+    g_p2Shot[hand == 1]++;
     p2_kick_shot(at<uintptr_t>(0x141140c30) + 0xb0d8, hand == 1 ? 1 : 0);
   }
   g_flashHand = hand;
@@ -4996,6 +5106,7 @@ bool install_sound() {
   g_origEntityEvent = reinterpret_cast<EntityEvent_t>(detour(0x140042549, ev, sizeof ev, reinterpret_cast<void*>(hook_entity_event)));
   if (!g_origEntityEvent) return false;
   bool ok = patch_call(0x140070edc, 0x140071130, reinterpret_cast<void*>(hook_flash_sound));
+  if (!patch_call(0x1400431e1, 0x140070b40, reinterpret_cast<void*>(hook_brass))) logf("casings: FAILED");
   ok = patch_call(0x140071166, 0x140023d70, reinterpret_cast<void*>(hook_fire_alias)) && ok;
   ok = patch_call(0x1400711d6, 0x140023df0, reinterpret_cast<void*>(hook_last_alias)) && ok;
   return ok;
@@ -5954,12 +6065,7 @@ bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: 
   return true;
 }
 void lobby_pad_menu(WORD pressed) {  // player 2's pad at the menus
-  if (pressed & X_START) {
-    g_p2Joined = !g_p2Joined;
-    g_lobby.ready[1] = false;
-    lobby_reset();
-    logf("player 2 %s", g_p2Joined ? "joined" : "left");
-  } else if (lobby_page()) {
+  if (lobby_page()) {
     if (pressed & X_A) g_lobby.ready[1] = !g_lobby.ready[1];
     if (pressed & X_B) g_lobby.ready[1] = false;
   }
@@ -6123,17 +6229,6 @@ void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "playe
   }
   if (at<int>(0x1406e2558) > 1 || !g_xget) return;  // in a mission or loading one
   if (lobby_page()) lobby_draw();
-  const char* msg = nullptr;
-  char line[160];
-  const char* start = button_mark("START", g_p2.index < 0 && !g_p2.fake);
-  if (g_p2Joined) snprintf(line, sizeof line, "SPLIT SCREEN: PLAYER 2 HAS JOINED (%s TO LEAVE)", start), msg = line;
-  else if (g_p2.connected) snprintf(line, sizeof line, "PLAYER 2: PRESS %s TO JOIN SPLIT SCREEN", start), msg = line;
-  if (!msg) return;
-  const float c[4] = {1, 1, 1, 0.9f}, bg[4] = {0, 0, 0, 0.55f};
-  const float W = float(vid_w()), H = float(vid_h());
-  const float k = hud_k();
-  hud_rect(0, H - 34 * k, W, 34 * k, bg);
-  hud_text(msg, 20 * k, H - 11 * k, 0.32f * k, c);
 }
 
 // The game checks its online login (0x1401f2a50) and ends the match when that failed, also one that never leaves this PC.
@@ -6353,6 +6448,11 @@ void mod_command(char* line) {
     at<int>(ps + 0x154) = 10;
     at<int>(ps + 0x158) = 40;
     at<int>(ps + 0x14c)++;
+  } else if (!strcmp(line, "!join")) {  // as after "SPLIT SCREEN" in the menu
+    g_p2Joined = true;
+  } else if (!strcmp(line, "!slots")) {  // what is on the D-pad: type 3 is night vision
+    const uintptr_t two = at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0;
+    for (int i = 0; i < 4; i++) logf("slot %d: p1 type %d, p2 type %d", i, at<int>(0x14052a084 + 0x4dc + i * 4), two ? at<int>(two + 0x4dc + i * 4) : -1);
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade

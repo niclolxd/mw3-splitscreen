@@ -1,5 +1,16 @@
 # Changes
 
+## Unreleased
+
+**Fixed (new in v0.3.0):** after a menu or at the start of a mission, player 1's gun left its second mode by itself (hybrid
+sight, grenade launcher).
+
+**Player 2 now also has:** night vision (Firewall: D-pad down), ringing in the ears after a flashbang, shell casings, the
+flash of the left gun with two guns, and the soft glow around bright lights.
+
+- "Reload" names the key when player 1 plays with the keyboard. Playing alone, prompts show the button, too.
+- Split screen is only started with SPLIT SCREEN in the Special Ops menu; START no longer switches it on.
+
 ## v0.3.0 (2026-12-22)
 
 **For both players:** subtitles once, at the bottom of the screen; the D-pad sits beside the ammo, clear of long gun
