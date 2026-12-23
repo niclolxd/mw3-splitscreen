@@ -4,6 +4,7 @@
 #include <new>
 #include <string>
 #include <windows.h>
+#include <d3d9.h>
 #include <math.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -384,26 +385,58 @@ bool pad_init() {
   return false;
 }
 
-// Player 1 keeps the first pad when IW-Pad is loaded (it drives player 1 from a pad); otherwise player 1 is on
-// keyboard and mouse and player 2 takes the first pad.
+// Who has which XInput slot. Player 1 plays through IW-Pad, which takes any pad it finds as soon as its own is gone: with
+// player 2's pad that moved both soldiers, and player 1's own pad did nothing when it came back. So IW-Pad is shown only
+// player 1's pad, always as slot 0; each player keeps their slot while it answers.
+int g_p1Slot = -1;
+bool g_p1Keyboard = false;  // player 1 chose split screen with the keyboard or mouse and there is only one pad: it is player 2's
+DWORD WINAPI p1_xget(DWORD i, XPad* out) {
+  if (i == 0 && g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), out) == ERROR_SUCCESS) return ERROR_SUCCESS;
+  if (i == 0 && g_p2.connected && !g_p1Keyboard) {  // nothing pressed: or IW-Pad looks for other kinds of pads and finds player 2's
+    *out = XPad{};
+    return ERROR_SUCCESS;
+  }
+  return ERROR_DEVICE_NOT_CONNECTED;
+}
+bool take_iwpad() {  // its pointer to XInputGetState is the same as ours: both load the same DLL
+  auto m = reinterpret_cast<uint8_t*>(GetModuleHandleA("iw-pad.dll"));
+  if (!m) return false;
+  auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(m + reinterpret_cast<IMAGE_DOS_HEADER*>(m)->e_lfanew);
+  auto s = IMAGE_FIRST_SECTION(nt);
+  for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, s++) {
+    if (!(s->Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+    for (uint32_t o = 0; o + 8 <= s->Misc.VirtualSize; o += 8)
+      if (auto p = reinterpret_cast<void**>(m + s->VirtualAddress + o); *p == reinterpret_cast<void*>(g_xget)) {
+        *p = reinterpret_cast<void*>(p1_xget);
+        return true;
+      }
+  }
+  return false;
+}
 int pad_pick() {
   if (g_p2.forcedIndex >= 0) return g_p2.forcedIndex;
   static int lastMask = -1;
-  int mask = 0;
+  int mask = 0, count = 0;
   for (DWORD i = 0; i < 4; i++) {
     XPad p;
-    if (g_xget(i, &p) == ERROR_SUCCESS) mask |= 1 << i;
+    if (g_xget(i, &p) == ERROR_SUCCESS) mask |= 1 << i, count++;
   }
+  const bool iwpad = GetModuleHandleA("iw-pad.dll") != nullptr;
   if (mask != lastMask) {
     lastMask = mask;
-    logf("xinput slots connected: %d%d%d%d (iw-pad %s)", mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, (mask >> 3) & 1,
-         GetModuleHandleA("iw-pad.dll") ? "loaded" : "not loaded");
+    logf("xinput slots connected: %d%d%d%d (iw-pad %s)", mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, (mask >> 3) & 1, iwpad ? "loaded" : "not loaded");
   }
-  int skip = GetModuleHandleA("iw-pad.dll") ? 1 : 0;
-  for (DWORD i = 0; i < 4; i++) {
-    XPad p;
-    if (g_xget(i, &p) == ERROR_SUCCESS && skip-- <= 0) return int(i);
-  }
+  const int was = g_p1Slot;
+  if (g_p1Slot >= 0 && !(mask >> g_p1Slot & 1)) g_p1Slot = -1;
+  if (!iwpad || (g_p1Keyboard && count == 1)) g_p1Slot = -1;
+  else
+    for (int i = 0; i < 4 && g_p1Slot < 0; i++)
+      if ((mask >> i & 1) && i != g_p2.index) g_p1Slot = i;
+  if (g_p1Slot != was) logf("player 1 pad: XInput slot %d", g_p1Slot);
+  if (g_p2.index >= 0 && (mask >> g_p2.index & 1)) return g_p2.index;
+  if (!iwpad) return mask & 1 ? 0 : mask & 2 ? 1 : mask & 4 ? 2 : mask & 8 ? 3 : -1;
+  for (int i = 0; i < 4; i++)
+    if ((mask >> i & 1) && i != g_p1Slot) return i;
   return -1;
 }
 
@@ -417,7 +450,22 @@ float stick(SHORT v, float dead) {
   return f < 0 ? -a : a;
 }
 
+// Both axes together with a round dead zone, as IW-Pad has it for player 1.
+void stick2(SHORT sx, SHORT sy, float dead, float& x, float& y) {
+  x = sx / 32767.f;
+  y = sy / 32767.f;
+  const float len = sqrtf(x * x + y * y);
+  if (len <= dead) {
+    x = y = 0;
+    return;
+  }
+  const float full = (len - dead) / (1 - dead), k = (full > 1.f ? 1.f : full) / len;
+  x *= k;
+  y *= k;
+}
+
 float norm180(float a) {
+
   while (a > 180) a -= 360;
   while (a < -180) a += 360;
   return a;
@@ -454,8 +502,8 @@ struct P2Hint { int type = 0, weapon = 0, time = 0; };  // "can't do that" messa
 extern P2Hint g_p2Hint;
 float g_stepUp = 0.f;
 int g_smear = 1;  // "!smear 0|1": old pictures mixed in for player 2 (p2_old_picture)
-// The game keeps one old picture for everybody; while player 1 uses it (0x1405469c0) player 2 gets a blur instead.
-bool p2_can_smear() { return g_smear && !at<int>(0x1405469c0); }
+// The game keeps one old picture, for player 1; player 2 has one of their own (hook_copy_screen).
+bool p2_can_smear() { return g_smear != 0; }
 float g_remoteBlur = 1.6f;  // "!dronelook BLUR"
 #ifdef MW3SS_TEST
 bool g_testThermal = false;
@@ -468,6 +516,12 @@ bool g_p1Ready = false;      // player 1 readied up with B: told to the mission 
 #ifdef MW3SS_TEST
 int g_p1Key = 0;  // "!p1key N": a key event of player 1 for the mission
 #endif
+const char* raw_top_menu();
+// Player 1 chose PlayStation button pictures in IW-Pad's options.
+bool p1_ps() {
+  const uintptr_t d = reinterpret_cast<uintptr_t (*)(const char*)>(va(0x1402c3890))("gpad_ps_glyphs");
+  return d && *reinterpret_cast<uint8_t*>(d + 0x10);
+}
 // Player 1 plays on a controller: IW-Pad sets this hold time for controllers, and 0 for the keyboard.
 bool p1_on_pad() {
   const uintptr_t dvar = at<uintptr_t>(0x14114a9d0);
@@ -513,7 +567,7 @@ bool load_wait() { return at<uint8_t>(0x1424a2e8a) != 0; }       // co-op load w
 
 bool p2_menu_allowed() {
   using BoolFn_t = bool (*)();
-  return g_local && g_split && g_p2.connected && at<int>(0x1406e2558) == 6 && at<int>(0x142530ac8) == 4 &&
+  return g_local && g_split && at<int>(0x1406e2558) == 6 && at<int>(0x142530ac8) == 4 &&
          !load_wait() && !game_menu_up() && !reinterpret_cast<BoolFn_t>(va(0x1401a1e50))() &&
          !reinterpret_cast<BoolFn_t>(va(0x1401a1e40))();  // the last two: a cinematic is playing
 }
@@ -571,6 +625,12 @@ void pause_frame() {
   using MenuOpen_t = bool (*)(int lc, const char* name);
   using SetInt_t = void (*)(uintptr_t dvar, int v);
   const bool inGame = g_local && at<int>(0x1406e2558) == 6;
+  // The Steam overlay opens player 1's pause menu, again in every frame for as long as its flag stays set (0x140080b90): once
+  // is enough, or nobody gets out of the menu any more.
+  uint8_t& overlay = at<uint8_t>(0x1427933ab);
+  static bool overlayWas = false;
+  if ((overlay != 0) != overlayWas) logf("steam overlay flag %d", overlayWas = overlay != 0);
+  if (inGame && overlay && (game_menu_up() || g_menu.open)) overlay = 0;
   if (!inGame || !game_menu_up()) g_p1Menu = false;
   else if (reinterpret_cast<MenuOpen_t>(va(0x1402999b0))(0, "pausedmenu")) g_p1Menu = true;
   if (g_menu.open && !p2_menu_allowed()) p2_menu_close();
@@ -737,13 +797,38 @@ void p2_aim_assist(const XPad& p, float& lookYaw, float& lookPitch, float dt) {
 #ifdef MW3SS_TEST
 int g_turnLog = 0;
 #endif
+float g_p2LookZoom = 1.f;  // slower turning the further a sight zooms in, as for player 1
+// A PlayStation pad that Steam also presents as an Xbox pad to player 1 is not player 2's: both show the same buttons.
+bool hid_is_p1() {
+  static int same = 0;
+  static bool yes = false;
+  XPad hid, one;
+  if (!hid_get(hid)) {
+    same = 0;
+    return yes = false;
+  }
+  if (!yes && g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), &one) == ERROR_SUCCESS && (one.buttons || hid.buttons)) {
+    static WORD last = 0;
+    if (one.buttons != hid.buttons) same = 0;
+    else if (one.buttons != last && ++same >= 6) logf("the PlayStation pad is player 1's"), yes = true;  // six presses alike
+    last = one.buttons;
+  }
+  return yes;
+}
 void pad_poll() {
   if (!g_xget) return;
   const DWORD now = GetTickCount();
-  if (g_p2.index < 0 && now - g_p2.lastScan > 2000) {  // (re)scan for a pad every 2 s while none is assigned
+  static bool iwpadOurs = false;
+  if (!iwpadOurs && (iwpadOurs = take_iwpad())) {
+    logf("iw-pad: shown player 1's pad only");
+    g_p2.index = -1;
+    g_p2.lastScan = 0;
+  }
+  if (now - g_p2.lastScan > 2000) {  // (re)scan every 2 s
     g_p2.lastScan = now;
-    g_p2.index = pad_pick();
-    if (g_p2.index >= 0) logf("player 2 pad: XInput slot %d", g_p2.index);
+    const int index = pad_pick();
+    if (index >= 0 && index != g_p2.index) logf("player 2 pad: XInput slot %d", index);
+    g_p2.index = index;
   }
   if (g_p2.fake) {
     if (g_p2.fakeUntil && GetTickCount() >= g_p2.fakeUntil) g_p2.fakePad = XPad{};
@@ -751,10 +836,16 @@ void pad_poll() {
     if (g_p2.fakeTap) g_p2.pad.rt = (now / g_p2.fakeTap) & 1 ? 255 : g_p2.fakePad.rt;  // up only to the fake trigger value
   } else if (g_p2.index >= 0 && g_xget(DWORD(g_p2.index), &g_p2.pad) == ERROR_SUCCESS) {
     // second XInput pad
-  } else if (hid_get(g_p2.pad)) {
+  } else if (!hid_is_p1() && hid_get(g_p2.pad)) {
     if (!g_p2.connected) logf("player 2 pad: %s", g_hid.name);
   } else {
-    if (g_p2.connected) logf("player 2 pad disconnected");
+    if (g_p2.connected) {
+      logf("player 2 pad disconnected");
+      if (!g_shopOpen && !g_menu.open && p2_menu_allowed()) {  // the game waits until it is back
+        g_menu = P2Menu{};
+        g_menu.open = true;
+      }
+    }
     g_p2.connected = false;
     g_p2.pad = XPad{};
     if (g_p2.forcedIndex < 0) g_p2.index = -1;
@@ -772,8 +863,8 @@ void pad_poll() {
   g_p2.heldMask &= p.buttons;
   const WORD b = p.buttons & ~g_p2.heldMask, pressed = b & ~g_p2.prev, released = g_p2.prev & ~b;
   g_p2.prev = b;
-  if (at<int>(0x1406e2558) != 6) {  // at the menus: START joins or leaves split screen
-    lobby_pad_menu(pressed);
+  if (const int state = at<int>(0x1406e2558); state != 6) {  // at the menus: START joins or leaves split screen
+    if (state <= 1 && !g_local) lobby_pad_menu(pressed);  // not while a mission loads
     return;
   }
   if (!g_local) return;
@@ -792,6 +883,11 @@ void pad_poll() {
     return;
   }
   if (g_pauseOurs) {  // player 1 paused: do not turn or act until the game runs again
+    if ((pressed & X_START) && !strcmp(raw_top_menu(), "pausedmenu")) {  // player 1 may have no pad left: player 2 can go on, too
+      logf("player 2 closes player 1's pause menu");
+      reinterpret_cast<uint64_t (*)(int, int)>(va(0x14029f3f0))(0, 0);
+      g_p2.heldMask |= X_START;
+    }
     g_p2.latched = 0;
     g_inqN = 0;
     return;
@@ -804,8 +900,10 @@ void pad_poll() {
   }
 
   // Look: right stick, squared response, slower while aiming.
-  const float rx = stick(p.rx, 0.2f), ry = stick(p.ry, 0.2f);
-  const float scale = (p.lt > 30 ? 0.45f : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
+  float rx, ry, mx, my;
+  stick2(p.rx, p.ry, 0.2f, rx, ry);
+  stick2(p.lx, p.ly, 0.2f, mx, my);
+  const float scale = (p.lt > 30 ? 0.45f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
   const float step = dt < 0.1f ? dt : 0.1f;
   float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
   float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
@@ -864,8 +962,13 @@ void pad_poll() {
     if (g_p2.stanceHeld && g_p2.stancePrev == 1) g_p2.stance = 0;
     g_p2.stanceHeld = false;
   }
-  if ((pressed & X_A) && g_p2.stance != 0) g_p2.stance = 0;
-  else if (b & X_A && g_p2.stance == 0) g_p2.latched |= 0x400;
+  static bool jump = false;  // standing up with A is not also a jump
+  if (pressed & X_A) {
+    jump = g_p2.stance == 0;
+    g_p2.stance = 0;
+  }
+  if (!(b & X_A)) jump = false;
+  if (jump) g_p2.latched |= 0x400;
   if (pressed & X_Y) g_p2.weapNext = true;
   if (pressed & X_UP) g_p2.slot = 0;
   if (pressed & X_DOWN) g_p2.slot = 1;
@@ -897,7 +1000,7 @@ void pad_poll() {
   if (b & X_R3) bits |= 0x4;
   g_p2.latched |= bits;
 
-  P2Input in{g_p2.latched, g_p2.pitch, g_p2.yaw, int8_t(stick(p.ly, 0.24f) * 127.f), int8_t(stick(p.lx, 0.24f) * 127.f)};
+  P2Input in{g_p2.latched, g_p2.pitch, g_p2.yaw, int8_t(my * 127.f), int8_t(mx * 127.f)};
   g_p2.latched = 0;
   if (g_p2.stance == 1) in.buttons |= 0x200;
   if (g_p2.stance == 2) in.buttons |= 0x100;
@@ -1058,9 +1161,12 @@ void p2_build_cmd(UserCmd& c, const P2Input& in, bool pick) {
     offhand = w.offhand;
     alt = w.buttons;
   }
-  c.weapon = weapon;
-  c.offhand = offhand;
-  c.buttons |= alt;
+  // while the mission loads player 1 is not there yet and holds nothing: or player 2 draws the gun unseen, and the long
+  // first look at it is over before the picture comes
+  const bool started = at<int>(0x1406e2558) == 6;
+  c.weapon = started ? weapon : 0;
+  c.offhand = started ? offhand : 0;
+  if (started) c.buttons |= alt;
   c.angles[0] = int((view - delta[0]) * (65536.f / 360.f)) & 0xffff;
   c.angles[1] = int(in.yaw * (65536.f / 360.f)) & 0xffff;
   c.gunPitch = view + g_p2.gunOff[0];
@@ -1126,7 +1232,7 @@ bool local_start(const char* map, bool survival) {
   reinterpret_cast<DvarSetBool_t>(va(0x1402c52b0))(at<void*>(0x14247add8), true);  // dvar "coop"
   reinterpret_cast<DvarSetStringByName_t>(va(0x1402c5e60))("coop_mapName", map);
   reinterpret_cast<DvarSetBoolByName_t>(va(0x1402c5300))("specialops", true);
-  if (survival) reinterpret_cast<DvarSetBoolByName_t>(va(0x1402c5300))("so_survival", true);
+  reinterpret_cast<DvarSetBoolByName_t>(va(0x1402c5300))("so_survival", survival);
   // missions with two roles: who gets the one the menu names
   reinterpret_cast<DvarSetStringByName_t>(va(0x1402c5e60))("coop_start", g_roleP2 ? "so_char_client" : "so_char_host");
   set_patch(g_noSend, true);
@@ -1143,6 +1249,8 @@ bool local_start(const char* map, bool survival) {
 }
 
 void local_stop() {
+  reinterpret_cast<DvarSetBoolByName_t>(va(0x1402c5300))("so_survival", false);
+  reinterpret_cast<DvarSetStringByName_t>(va(0x1402c5e60))("coop_start", "");
   g_local = false;
   set_patch(g_noSend, false);
   set_patch(g_noStall, false);
@@ -2052,12 +2160,22 @@ struct P2Fx {
   bool blurReal = false;
   float blurFrom = 0.f, blurTo = 0.f, blur = 0.f;
   bool ownVision[5] = {};  // picture settings of its own: normal, night, missile, thermal, pain
-  char vision[4][200] = {};  // commands to carry out while drawing
+  char vision[16][200] = {};  // commands to carry out while drawing
   int visionN = 0;
-  int sounds[8] = {}, soundN = 0;
+  struct { int n; bool answer, stop; } sounds[32] = {};
+  int soundN = 0;
+  char fog[4][200] = {};
+  int fogN = 0;
+  bool ownFog = false;  // player 2's differs from player 1's
   struct { char text[256]; DWORD at; } messages[4] = {};  // texts of the mission, newest first
 } g_fx;
-int g_fxTime = 0;
+void p2_fx_level() {  // a new map or restart: before its scripts send their first effects
+  static int level = -1;
+  if (const int id = at<int>(0x14252b5c4); id != level) {
+    level = id;
+    g_fx = P2Fx{};
+  }
+}
 void p2_fx_command(const char* text, bool all) {  // server thread
   int ms = 0;
   float a = 0.f;
@@ -2091,7 +2209,7 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     else if (!strcmp(name, "cg_fov") && atof(value) > 1) g_fx.fov = float(atof(value)), g_fx.fovMs = 0;
   } else if (!all && !strncmp(text, "set_turret_fov ", 15)) {
     g_fx.turretFov = float(atof(text + 15));
-  } else if (!strncmp(text, "gm ", 3) || !strncmp(text, "gmb ", 4)) {
+  } else if (!strncmp(text, "gm ", 3) || !strncmp(text, "gmb ", 4) || !strncmp(text, "obj_update ", 11) || !strncmp(text, "obj_complete ", 13) || !strncmp(text, "obj_failed ", 11)) {
     const char* s = strchr(text, '"');
     if (!s || !s[1]) return;
     for (int i = 3; i > 0; i--) g_fx.messages[i] = g_fx.messages[i - 1];
@@ -2099,7 +2217,7 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     if (char* e = strrchr(g_fx.messages[0].text, '"')) *e = 0;
     g_fx.messages[0].at = GetTickCount();
   } else if (!strncmp(text, "visionset_", 10)) {
-    if (g_fx.visionN < 4) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
+    if (g_fx.visionN < 16) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
   } else {
     return;
   }
@@ -2107,13 +2225,36 @@ void p2_fx_command(const char* text, bool all) {  // server thread
 }
 void p2_fx_frame() {
   const int now = at<int>(0x14052a074);
-  if (now < g_fxTime) g_fx = P2Fx{};  // new level or restart
-  g_fxTime = now;
+  p2_fx_level();
   for (int i = 0; i < g_fx.soundN; i++) {  // numbers of the level's sound list
-    logf("p2 own sound %d", g_fx.sounds[i]);
-    if (at<uintptr_t>(0x141140c30))
-      reinterpret_cast<void(__fastcall*)(int, float*, int)>(va(0x14004a730))(1, reinterpret_cast<float*>(va(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x1c)), g_fx.sounds[i]);
+    const auto& s = g_fx.sounds[i];
+    if (!at<uintptr_t>(0x141140c30)) continue;
+    if (s.stop) {
+      reinterpret_cast<void(__fastcall*)(int, const char*)>(va(0x140279c90))(1, reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(s.n + 0xcaf));
+      continue;
+    }
+    const uint32_t playing = reinterpret_cast<uint32_t(__fastcall*)(int, float*, int)>(va(0x14004a730))(1, reinterpret_cast<float*>(va(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x1c)), s.n);
+    // the mission waits for the end of some: the game then reports it
+    if (s.answer) reinterpret_cast<void(__fastcall*)(uint32_t, int64_t, int, uint16_t)>(va(0x14026f980))(playing, 1, 0, uint16_t(s.n));
   }
+  for (int i = 0; i < g_fx.fogN; i++) {
+    float v[19] = {};
+    int n = 0;
+    for (const char* t = strchr(g_fx.fog[i], ' '); t && n < 19; t = strchr(t + 1, ' ')) v[n++] = float(atof(t + 1));
+    auto set = reinterpret_cast<void(__fastcall*)(int, float, uint8_t, uint8_t, uint8_t, float, float, uint8_t, uint8_t, uint8_t, uint8_t, float*, float, float, float)>(va(0x1401b74b0));
+    auto change = reinterpret_cast<void(__fastcall*)(int, int, int, int)>(va(0x1401b75a0));
+    auto c = [](float f) { return uint8_t(f * 255.f + 0.5f); };
+    if (n < 8) {
+      change(1, 0, at<int>(0x14052a074), n > 0 ? int(v[0]) : 0);
+      continue;
+    }
+    const bool sun = v[7] != 0.f && n >= 17;
+    float none[3] = {};
+    if (sun) set(1, v[0], c(v[2]), c(v[3]), c(v[4]), v[1], v[5], 1, c(v[8]), c(v[9]), c(v[10]), v + 11, v[14], v[15], v[16]);
+    else set(1, v[0], c(v[2]), c(v[3]), c(v[4]), v[1], v[5], 0, c(v[2]), c(v[3]), c(v[4]), none, 0, 0, 1);
+    change(1, 1, at<int>(0x14052a074), int(v[6]));
+  }
+  g_fx.fogN = 0;
   g_fx.soundN = 0;
   if (g_fx.blurMs) {
     const float k = float((g_fx.blurReal ? int(GetTickCount()) : now) - g_fx.blurStart) / float(g_fx.blurMs);
@@ -2139,6 +2280,15 @@ void p2_vision() {
     static const char* const kinds[5] = {"naked ", "night ", "missilecam ", "thermal ", "pain "};
     const bool all = g_fx.vision[n][0] == '*';
     const char* cmd = g_fx.vision[n] + 1;
+    if (!strncmp(cmd, "naked_slerp ", 12)) {  // part of the way from one to another: "FROM" "TO" n of 10000
+      char from[64] = "", to[64] = "";
+      int part = 0;
+      if (sscanf(cmd + 12, " \"%63[^\"]\" \"%63[^\"]\" %d", from, to, &part) == 3) {
+        g_fx.ownVision[0] = true;
+        reinterpret_cast<uint64_t(__fastcall*)(uintptr_t, uint64_t, int, const char*, const char*, float, int)>(va(0x14006cab0))(va(kMine), 0, 3, from, to, float(part) / 10000.f, at<int>(0x14052a074));
+      }
+      continue;
+    }
     for (int i = 0; i < 5; i++) {
       const size_t k = strlen(kinds[i]);
       if (strncmp(cmd, kinds[i], k)) continue;
@@ -2310,6 +2460,7 @@ float p2_base_fov() {
 }
 float p2_fov() {
   float fov = g_fx.fovNow = p2_base_fov();
+  g_p2LookZoom = 1.f;
   if (g_fx.turretFov > 1.f && at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800))
     return g_fx.turretFov * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
   if (g_p2Remote) {  // the missile camera uses the zoom of the control unit in hand
@@ -2347,6 +2498,7 @@ float p2_fov() {
       if (zoom > 1.f) fov = fov * (1.f - k) + (zoom < fov ? zoom : fov) * k;
     }
   }
+  if (g_fx.fovNow > 1.f) g_p2LookZoom = fov / g_fx.fovNow;
   return fov * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
 }
 
@@ -2571,6 +2723,7 @@ void p2_gun_animate(uintptr_t ps) {
   reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_p2Obj);  // pose again this frame
   if (g_left.made) {
     reinterpret_cast<void(__fastcall*)(void*, float, int)>(va(0x1402f93f0))(g_left.obj, at<int>(0x14052a070) * 0.001f, 1);
+    p2_anim_sounds(ps);
     reinterpret_cast<void(__fastcall*)(void*)>(va(0x1402f8610))(g_left.obj);
   }
 }
@@ -2688,6 +2841,11 @@ void p2_muzzle_flash(uintptr_t ps, uint32_t w) {
 }
 
 void p2_add_weapon() {
+  static int level = -1;  // new with every map and restart: the game has dropped the old models
+  if (const int id = at<int>(0x14252b5c4); id != level) {
+    level = id;
+    p2_gun_forget();
+  }
   if (g_p2Remote) {
     g_camMove = false;
     return;
@@ -2858,22 +3016,11 @@ bool p2_inside(uint32_t ent) {
   ent &= 0xffff;
   return ((at<uint32_t>(ps + 0x10) & 2) && at<uint32_t>(ps + 0x44) == ent) || ((at<uint32_t>(ps + 0x14) & 4) && at<uint32_t>(ps + 0x19c) == ent);
 }
-// The drone is several things: the camera and, drawn as a vehicle of its own, the plane around it.
-bool p2_drone_part(uintptr_t pose) {
-  if (!g_local || !g_split || !at<uintptr_t>(0x141140c30)) return false;
-  const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
-  const uint32_t ent = at<uint32_t>(ps + 0x19c);
-  if (!(at<uint32_t>(ps + 0x14) & 4) || ent >= 0x7ff) return false;
-  const float* o = reinterpret_cast<const float*>(pose + 0x18);
-  float d = 0;
-  for (int i = 0; i < 3; i++) d += (o[i] - at<float>(0x14054ea18 + uintptr_t(ent) * 0x1a8 + i * 4)) * (o[i] - at<float>(0x14054ea18 + uintptr_t(ent) * 0x1a8 + i * 4));
-  return d < 300.f * 300.f;
-}
 void __fastcall hook_missile_model(uintptr_t obj, uintptr_t pose, uint32_t ent, uint32_t flags, float* light, float scale) {  // 0x140040b40
 #ifdef MW3SS_TEST
   near_log(obj, pose, ent, reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - va(0));
 #endif
-  if (p2_inside(ent) || p2_drone_part(pose)) return;
+  if (p2_inside(ent)) return;
   reinterpret_cast<AddDObj_t>(va(0x1401d5840))(obj, pose, ent, flags, light, scale);
 }
 
@@ -3539,17 +3686,17 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
   // driving and boats: the left stick
   const bool move = !strncmp(binding, "+forward", 8) || !strncmp(binding, "+back", 5) || !strncmp(binding, "+move", 5);
   if (g_local && move && strncmp(binding, "+movedown", 9) && (g_p2Text || p1_on_pad())) {
-    snprintf(out, size_t(size), "%s", button_mark("LEFT STICK", false));
+    snprintf(out, size_t(size), "%s", button_mark("LEFT STICK", p1_ps()));
     return r;
   }
   if (g_local && (!strcmp(out, "F5") || !strcmp(binding, "skip"))) {  // Survival's "ready up": B / Circle
     g_readyShown[g_p2Text] = GetTickCount();
     if (g_p2Text) snprintf(out, size_t(size), "%s", button_mark("B", g_p2.index < 0 && !g_p2.fake));
-    else if (p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark("B", false));
+    else if (p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark("B", p1_ps()));
     return r;
   }
   if (!g_p2Text) {
-    if (g_local && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), false));
+    if (g_local && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), p1_ps()));
     return r;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -3577,7 +3724,7 @@ int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  
   const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
   if (GetCurrentThreadId() != g_mainThread || !binding) return n;
   if (!g_p2Text) {
-    if (g_local && n && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), false));
+    if (g_local && n && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), p1_ps()));
     return n;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -3807,16 +3954,25 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   else if (const int k = weapon_slot(ps, w); k >= 0 && at<uint8_t>(ps + 0x270 + k * 0xc + 1)) snprintf(ammo, sizeof ammo, "%d | %d / %d", left, clip, reserve);
   else snprintf(ammo, sizeof ammo, "%d / %d", clip, reserve);
   if (at<int>(weapon_def(w) + 0x54) == 4) ammo[0] = 0;  // a riot shield has none
+  float dpad = right - 172 * k;
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
-    const float a = hud_width(ammo, 0.5f * k), l = hud_width(label, 0.35f * k);
+    const float a = hud_width(ammo, 0.5f * k);
+    // a long name (sight and launcher in it) must not cover the D-pad: smaller first, then the D-pad makes room
+    const float room = 122 * k;
+    float size = 0.35f, l = hud_width(label, size * k);
+    if (l > room) {
+      size *= room / l < 0.72f ? 0.72f : room / l;
+      l = hud_width(label, size * k);
+      if (l > room) dpad -= l - room;
+    }
     // red when the clip is nearly empty, by the gun's own limit (0x14004f730)
     const int full = reinterpret_cast<int(__fastcall*)(uintptr_t, uint32_t, uint8_t)>(va(0x140024c40))(ps, uint32_t(w), uint8_t(alt));
     const bool low = at<int>(weapon_def(w) + 0x60) == 0 && ammo[0] && full > 0 && float(clip) <= float(full) * at<float>(weapon_def(w) + 0x6bc);
     const float red[4] = {1, 0.3f, 0.25f, 0.95f};
     hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, low ? red : white);
-    hud_text(label, right - l, bottom - 50 * k, 0.35f * k, white);
+    hud_text(label, right - l, bottom - 50 * k, size * k, white);
   }
-  draw_equipment(ps, right - 172 * k, bottom - 62 * k);
+  draw_equipment(ps, dpad, bottom - 62 * k);
 }
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
@@ -3948,22 +4104,71 @@ bool p1_remote() { return (at<uint32_t>(0x14052a084 + 0x10) & 2) || (at<uint32_t
 // stun grenades leave trails, a flashbang freezes the last picture and lets it fade away. The game's copy of a part of
 // the screen does nothing on PC (0x14018a870) and its drawing starts at the top left corner, so: copy the whole screen
 // (0x1401d2980) once both halves are there, before player 2's HUD, and draw the lower half of the copy ourselves.
+// Player 2's own old picture. Copied and used on the drawing thread, inside the game's drawing commands: "copy the screen"
+// with the numbers 8 (copy) and 9 (let go of it), and the drawing of the old picture with 8 as its left edge.
+IDirect3DTexture9* g_oldTexture = nullptr;
+uint8_t g_oldImage[0x80];  // looks like the game's image, with our texture
+using DrawCommand_t = void(__fastcall*)(uintptr_t* at);
+DrawCommand_t g_origCopyScreen = nullptr, g_origDrawOld = nullptr;
+void old_texture_free() {
+  if (g_oldTexture) g_oldTexture->Release();
+  g_oldTexture = nullptr;
+}
+void __fastcall hook_copy_screen(uintptr_t* cmd) {  // 0x14018a780
+  const int id = reinterpret_cast<int*>(*cmd)[1];
+  if (id < 8) return g_origCopyScreen(cmd);
+  if (at<int>(0x1415e504c)) reinterpret_cast<Void_t>(va(0x140196280))();  // what is still to be drawn
+  if (id == 9) {
+    old_texture_free();
+  } else if (const uintptr_t image = at<uintptr_t>(0x141bb6e00)) {
+    const uintptr_t target = at<uintptr_t>(0x14040ec20);
+    auto device = *reinterpret_cast<IDirect3DDevice9**>(target + 0x110);
+    auto from = at<IDirect3DSurface9*>(0x141bb6e08 + uintptr_t(*reinterpret_cast<int*>(target + 0xbd8)) * 0x20);
+    auto theirs = *reinterpret_cast<IDirect3DTexture9**>(image);
+    if (!g_oldTexture && theirs) {
+      D3DSURFACE_DESC d{};
+      theirs->GetLevelDesc(0, &d);
+      const HRESULT r = device->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &g_oldTexture, nullptr);
+      if (FAILED(r)) g_oldTexture = nullptr, logf("old picture for player 2: failed %lx", (unsigned long)r);
+      memcpy(g_oldImage, reinterpret_cast<void*>(image), sizeof g_oldImage);
+      *reinterpret_cast<IDirect3DTexture9**>(g_oldImage) = g_oldTexture;
+    }
+    IDirect3DSurface9* to = nullptr;
+    if (g_oldTexture && from && SUCCEEDED(g_oldTexture->GetSurfaceLevel(0, &to))) {
+      device->StretchRect(from, nullptr, to, nullptr, D3DTEXF_LINEAR);
+      to->Release();
+    }
+  }
+  *cmd += *reinterpret_cast<uint16_t*>(*cmd + 2);
+}
+void __fastcall hook_draw_old(uintptr_t* cmd) {  // 0x1401868f0
+  const bool ours = reinterpret_cast<float*>(*cmd)[4] == 8.f;
+  g_origDrawOld(cmd);
+  if (ours && g_oldTexture) at<uintptr_t>(0x1415e8ff0) = reinterpret_cast<uintptr_t>(g_oldImage);
+}
+void hook_before_reset() {  // 0x1401b9d00, called before the game resets the graphics device: nothing of ours may be left
+  old_texture_free();
+  reinterpret_cast<Void_t>(va(0x1401b9d00))();
+}
 void p2_old_picture(uintptr_t ps, float top, float w, float h) {
   static int frozenFor = 0;     // the flash the frozen picture belongs to
   static DWORD last = 0;        // when the last picture for a trail was taken
   static int lastTime = 0;
+  static DWORD usedAt = 0;
   if (!g_smear) return;
-  // Each number is copied once per frame time, and that time is 0 here: take turns with cleared ones (the drawing runs a
-  // frame behind).
-  auto copy = [] {
-    static int id = 1;
-    id = id % 3 + 1;
-    at<int>(0x141887e20 + uintptr_t(id) * 4) = -1;
-    reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(id);
+  static bool have = false;
+  auto copy = [&] {
+    reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(8);
+    have = true;
+    usedAt = GetTickCount();
   };
+  if (have && GetTickCount() - usedAt > 2000) {  // not needed any more
+    have = false;
+    reinterpret_cast<void(__fastcall*)(int)>(va(0x1401d2980))(9);
+  }
   auto draw = [&](uintptr_t material, const float* c) {
     // the game's own command makes the copy the current picture; here it draws nothing itself
-    reinterpret_cast<void(__fastcall*)(float, float, float, float, float, float)>(va(0x1401d1ac0))(0, 0, 0, 0, 0, 0);
+    reinterpret_cast<void(__fastcall*)(float, float, float, float, float, float)>(va(0x1401d1ac0))(0, 0, 8, 0, 0, 0);
     reinterpret_cast<DrawPic_t>(va(0x1401d2090))(0, top, w, h, 0, top / (top + h), 1, 1, c, at<void*>(material));
   };
   const int now = at<int>(0x14052a074), start = at<int>(ps + 0x51c), length = at<int>(ps + 0x520), left = start + length - now;
@@ -3979,6 +4184,7 @@ void p2_old_picture(uintptr_t ps, float top, float w, float h) {
       const float f = over > 0 && left < over ? float(left) / float(over) : 1.f;
       return (sinf((f - 0.5f) * 3.14159265f) + 1.f) * 0.5f;
     };
+    usedAt = GetTickCount();
     const float white = wave(def[2]), c[4] = {white, white, white, wave(def[3])};
     draw(0x141887dd8, c);
     return;
@@ -4018,8 +4224,27 @@ void __fastcall hook_pip_thermal_colors(int index, uintptr_t scene) {  // 0x1401
   reinterpret_cast<void(__fastcall*)(int, uintptr_t)>(va(0x1401d8910))(index, scene);
 }
 
+// Fog is kept for each camera (0x118 bytes from 0x141887ff4, which one is in use at 0x141888454), but missions set it for the
+// first only: the extra camera drew without. It gets the same.
+void __fastcall hook_pip_fog(int lc) {  // 0x14005483c
+  const uint32_t view = *reinterpret_cast<uint32_t*>(at<uintptr_t>(0x141896b80) + 0x41a30);
+  if (g_split && view > 0 && view < 4 && !g_fx.ownFog) {
+    memcpy(reinterpret_cast<void*>(va(0x141887ff4 + view * 0x118)), reinterpret_cast<void*>(va(0x141887ff4)), 0x118);
+    at<int>(0x141888454 + view * 4) = at<int>(0x141888454);
+  }
+  reinterpret_cast<IntFn_t>(va(0x1401da600))(lc);
+}
+// Which cameras show an effect meant for some players only (snow around a player, for instance): the game asks this about
+// player 1; player 2 looks through the extra camera, bit 2.
+int __fastcall hook_fx_viewers(uint32_t players) {  // calls of 0x14004a390
+  int cameras = reinterpret_cast<int(__fastcall*)(uint32_t)>(va(0x14004a390))(players);
+  if (g_local && (players & 2)) cameras |= 4;
+  return cameras;
+}
+
 void draw_shield_cracks(uintptr_t ps, float top, float w, float h);
 #ifdef MW3SS_TEST
+bool g_handLog = false;
 int g_camLog = 0;  // "!camlog PLAYER": turn (1/100 degree) and way of a camera per ms, frame by frame
 int g_camLogOf = 2;
 void cam_log() {
@@ -4046,6 +4271,15 @@ void cam_log() {
 void draw_p2_hud() {
 #ifdef MW3SS_TEST
   cam_log();
+  if (g_local && at<uintptr_t>(0x141140c30)) {  // "!handlog 1": what the hands of both players do
+    static int was[2][5];
+    for (int p = 0; p < 2 && g_handLog; p++) {
+      const uintptr_t s = at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8;
+      const int now[5] = {at<int>(s + 0x330), at<int>(s + 0x20c), at<int>(s + 0x1fc), at<int>(s + 0x334), at<int>(s + 4)};
+      if (memcmp(now, was[p], sizeof now)) logf("hands p%d: weapon %x state %d anim %x flags %x pm %d time %d", p + 1, now[0], now[1], now[2], now[3], now[4], at<int>(s + 0x200));
+      memcpy(was[p], now, sizeof now);
+    }
+  }
   if (g_local && at<uintptr_t>(0x141140c30) && g_camLog > 0) {
     static int seen[2];
     for (int p = 0; p < 2; p++) {
@@ -4134,7 +4368,7 @@ void draw_p2_hud() {
   // Hurt or down: the red view player 1 gets from the game's own colour settings.
   static float redNow = 0.f;
   const int full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
-  const float want = at<int>(ps + 4) == 5 ? 0.3f : health > 0 && health < full * 0.35f ? 0.2f : 0.f;
+  const float want = at<int>(ps + 4) == 5 ? 0.3f : health > 0 && health < full * 0.35f && !(at<uint32_t>(ps + 0x10) & 0x1000) ? 0.2f : 0.f;
   redNow += (want - redNow) * 0.05f;
   if (redNow > 0.01f) {
     const float red[4] = {0.45f, 0.05f, 0.03f, redNow};
@@ -4190,7 +4424,7 @@ void draw_p2_menu() {
   const bool ps = g_p2.index < 0 && !g_p2.fake;  // a PlayStation pad read over HID
   char h[64];
   snprintf(h, sizeof h, g_menu.confirm ? "%s YES    %s NO" : "%s SELECT    %s BACK", button_mark("A", ps), button_mark("B", ps));
-  hud_text(h, x, H - 32 * k, 0.28f * k, hint);
+  hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, H - 32 * k, 0.28f * k, hint);
   hud_text("PLAYER 2 PAUSED THE GAME", x, y0 - 24 * k, 0.32f * k, white);
 }
 
@@ -4232,7 +4466,38 @@ void __fastcall hook_main_scene(uintptr_t a1, uintptr_t view, uintptr_t parms, u
   reinterpret_cast<DrawMain_t>(va(0x1401d7480))(a1, view, parms, a4, a5);
 }
 
+// Things a mission hides from or shows to one player only (its own drone, the arms of a dog attack): the game adds those
+// player 1 may see to the main view, but all of them to the extra camera. Here: those player 2 may see.
+void hook_pip_staged(uint32_t client, char all) {  // 0x14005482c
+  auto add = reinterpret_cast<void(__fastcall*)(uint32_t, char)>(va(0x1401d5ee0));
+  if (g_split && g_local) add(1, 0);
+  else add(client, all);
+}
+// The look of a badly hurt player (vision set "near_death"), eased in and out as for player 1 (0x1400555xx).
+void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, float part, float scale) {  // 0x14005478e
+  using Grade_t = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float);
+  static float hurt = 0.f;
+  if (g_split && g_local && at<uintptr_t>(0x141140c30)) {
+    const bool on = at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 0x1000;
+    const float rate = at<float>(at<uintptr_t>(on ? 0x14062cdb8 : 0x14062cdc0) + 0x10), step = rate > 0.f ? rate * at<int>(0x14052a070) * 0.001f : 1.f;
+    hurt += on ? step : -step;
+    hurt = hurt < 0.f ? 0.f : hurt > 1.f ? 1.f : hurt;
+    *reinterpret_cast<uint8_t*>(visions + 0xe3a) = hurt > 0.f;
+    *reinterpret_cast<float*>(visions + 0xe3c) = hurt;
+    part = 1.f;
+  }
+  reinterpret_cast<Grade_t>(va(0x14006c680))(lc, view, visions, night, part, scale);
+  if (g_split) *reinterpret_cast<uint8_t*>(visions + 0xe3a) = 0;  // or the game takes it for a fade of its own
+}
+
 bool install_m3() {
+  if (!patch_call(0x14005482c, 0x1401d5ee0, reinterpret_cast<void*>(hook_pip_staged))) logf("hidden things: FAILED");
+  if (!patch_call(0x14005478e, 0x14006c680, reinterpret_cast<void*>(hook_pip_grade))) logf("hurt look: FAILED");
+  static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+  g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen)));
+  static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+  g_origDrawOld = reinterpret_cast<DrawCommand_t>(detour(0x1401868f0, drawOld, sizeof drawOld, reinterpret_cast<void*>(hook_draw_old)));
+  if (!g_origCopyScreen || !g_origDrawOld || !patch_call(0x1401bc250, 0x1401b9d00, reinterpret_cast<void*>(hook_before_reset))) logf("old picture: FAILED");
   bool ok = patch_call(0x140083793, 0x140068ed0, reinterpret_cast<void*>(hook_draw_active_frame));
   ok = patch_call(0x14006b83f, 0x140068a80, reinterpret_cast<void*>(hook_calc_fov)) && ok;
   ok = patch_call(0x1401d772f, 0x140039f40, reinterpret_cast<void*>(hook_draw_2d)) && ok;
@@ -4449,14 +4714,34 @@ int g_svCmdLogged = 0;
 bool g_logSvCmd = false;  // log every server command sent to player 2 ("!svcmdlog 1")
 
 void __fastcall hook_sv_add_cmd(uintptr_t cl, const char* text) {
+#ifdef MW3SS_TEST
+  if (g_local && text && (cl - 0x14252b638) / 16000 == 0 && g_logSvCmd && strncmp(text, "cs ", 3) && strncmp(text, "s ", 2) && strncmp(text, "N ", 2) && strncmp(text, "ls ", 3) && strncmp(text, "snd", 3)) logf("p1 server cmd: %.200s", text);
+#endif
+  if (g_local && text && (cl - 0x14252b638) / 16000 == 0 && !strncmp(text, "fog", 3) && uintptr_t(__builtin_return_address(0)) != va(kBroadcast)) {
+    p2_fx_level();
+    g_fx.ownFog = true;  // fog for player 1 alone: player 2 keeps what there was
+  }
   if (g_local && text && (cl - 0x14252b638) / 16000 == 1) {
+    p2_fx_level();
     if (g_logSvCmd && strncmp(text, "cs ", 3) && strncmp(text, "N ", 2) && strncmp(text, "ls ", 3) && g_svCmdLogged < 3000) {
       g_svCmdLogged++;
       logf("p2 server cmd: %.200s", text);
     }
     const bool all = uintptr_t(__builtin_return_address(0)) == va(kBroadcast);
     p2_fx_command(text, all);
-    if (!all && !strncmp(text, "ls ", 3) && g_fx.soundN < 8) g_fx.sounds[g_fx.soundN++] = atoi(text + 3);  // a sound for player 2 only
+    if (!all && g_fx.soundN < 32) {  // sounds for player 2 only
+      int n = 0, ent = 0;
+      if (!strncmp(text, "ls ", 3)) {
+        const int got = sscanf(text + 3, "%d %d", &n, &ent);
+        g_fx.sounds[g_fx.soundN++] = {n, got == 2, false};
+      } else if (!strncmp(text, "ls_stop ", 8)) {
+        g_fx.sounds[g_fx.soundN++] = {atoi(text + 8), false, true};
+      }
+    }
+    if (!strncmp(text, "fog", 3) && (text[3] == ' ' || !text[3])) {
+      if (!all) g_fx.ownFog = true;
+      if (g_fx.ownFog && g_fx.fogN < 4) snprintf(g_fx.fog[g_fx.fogN++], sizeof g_fx.fog[0], "%s", text);
+    }
     shop_server_cmd(text);
     if (!strncmp(text, "sw ", 3)) {  // script switchToWeapon: the player.s own game would select it
       const int w = atoi(text + 3);
@@ -5079,7 +5364,7 @@ void p1_share_button() {
   static DWORD pressedAt = 0;
   XPad p{};
   const bool shop = g_local && game_menu_up() && strstr(raw_top_menu(), "armory") && p1_on_pad() && g_xget;
-  const bool x = g_local && g_xget && g_p2.index != 0 && g_xget(0, &p) == ERROR_SUCCESS && (p.buttons & X_X);
+  const bool x = g_local && g_xget && g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), &p) == ERROR_SUCCESS && (p.buttons & X_X);
   if (shop && x && !was) pressedAt = GetTickCount();  // not when it is still held from opening the shop
   was = x;
   if (!shop) pressedAt = 0;
@@ -5242,7 +5527,10 @@ struct Lobby {
   bool role2 = false, ready[2] = {};
   DWORD bothSince = 0;
 } g_lobby;
-int g_skillWas = -1;  // the game's own difficulty setting, put back afterwards
+int g_skillWas[3] = {-1, -1, -1};  // the game's own difficulty settings, put back afterwards
+uintptr_t skill_dvar(int i) {  // g_gameskill and the one of each player
+  return i == 0 ? reinterpret_cast<uintptr_t (*)(const char*)>(va(0x1402c3890))("g_gameskill") : at<uintptr_t>(0x14252b608 + uintptr_t(i - 1) * 8);
+}
 
 uintptr_t raw_top_menu_ptr() {
   const int n = at<int>(0x142605050 + 0x14c0);
@@ -5330,11 +5618,22 @@ bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: 
   }
   if (!strcmp(top, "main_specops") && down && press) {
     const char* name = menu_focus();
-    if (!strcmp(name, kSplitButton)) g_p2Joined = true;
+    if (!strcmp(name, kSplitButton)) {
+      g_p2Joined = true;
+      bool byPad = false;
+      XPad p;
+      for (DWORD i = 0; g_xget && i < 4; i++) byPad |= g_xget(i, &p) == ERROR_SUCCESS && (p.buttons & X_A);
+      g_p1Keyboard = !byPad;
+      g_p2.lastScan = 0;
+    }
     else if (!strncmp(name, "SPECOPS_BUTTON_LIST_", 20)) g_p2Joined = false;  // solo play and the rest
     return false;  // the button does what "SOLO PLAY" does
   }
   if (!lobby_page()) return false;
+  if (key == 200 && down && l.chosen) {  // a click: choose another one, or a button at the bottom
+    lobby_reset();
+    if (!press) return false;
+  }
   if (!l.chosen) {
     if (!press) return false;
     if (down && (l.chosen = lobby_focus())) {
@@ -5342,6 +5641,7 @@ bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: 
       if (lobby_row_used(LR_ROLE)) l.row = LR_ROLE;
       if (lobby_row_used(LR_SKILL)) l.row = LR_SKILL;
       l.ready[0] = l.row == LR_READY;  // nothing to set up
+      l.ready[1] = false;              // player 2 agrees to this one
       logf("lobby: %s", l.chosen->map);
     }
     return true;
@@ -5402,10 +5702,11 @@ void lobby_menus() {  // every frame at the menus
   snprintf(g_pendingMap, sizeof g_pendingMap, "%s", l.chosen->map);
   g_roleP2 = l.chosen->role[0] && l.role2;
   if (lobby_row_used(LR_SKILL))
-    if (const uintptr_t skill = reinterpret_cast<DvarFind_t>(va(0x1402c3890))("g_gameskill")) {
-      if (g_skillWas < 0) g_skillWas = *reinterpret_cast<int*>(skill + 0x10);
-      reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, l.skill);
-    }
+    for (int i = 0; i < 3; i++)
+      if (const uintptr_t skill = skill_dvar(i)) {
+        if (g_skillWas[i] < 0) g_skillWas[i] = *reinterpret_cast<int*>(skill + 0x10);
+        reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, l.skill);
+      }
   lobby_reset();
   l.ready[1] = false;
 }
@@ -5419,7 +5720,7 @@ bool p1_pad_connected() {
     at = GetTickCount();
     found = false;
     XPad p;
-    for (int i = 0; i < 4 && !found; i++) found = i != g_p2.index && g_xget(DWORD(i), &p) == ERROR_SUCCESS;
+    found = g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), &p) == ERROR_SUCCESS;
   }
   return found;
 }
@@ -5492,7 +5793,7 @@ void menu_frame() {
     g_pendingMap[0] = 0;
     local_start(map, !strncmp(map, "so_survival", 11));
   }
-  if (state <= 1) lobby_menus();
+  if (state <= 1 && !g_local) lobby_menus();
   pause_frame();
   shop_frame(g_local && state == 6);
   p1_share_button();
@@ -5511,10 +5812,10 @@ void menu_frame() {
     g_sawActive = false;
     set_split(0);
     local_stop();
-    if (g_skillWas >= 0)
-      if (const uintptr_t skill = reinterpret_cast<DvarFind_t>(va(0x1402c3890))("g_gameskill")) {
-        reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, g_skillWas);
-        g_skillWas = -1;
+    for (int i = 0; i < 3; i++)
+      if (g_skillWas[i] >= 0) {
+        if (const uintptr_t skill = skill_dvar(i)) reinterpret_cast<void (*)(uintptr_t, int)>(va(0x1402c5ad0))(skill, g_skillWas[i]);
+        g_skillWas[i] = -1;
       }
   }
 }
@@ -5553,6 +5854,7 @@ void __fastcall hook_game_error(int kind, const char* text, uintptr_t a, uintptr
     said = GetTickCount();
     logf("game error %d from +%llx%s: %.200s", kind, (unsigned long long)from, skip ? " (skipped)" : "", text ? text : "-");
   }
+  if (!skip && g_local) g_sawActive = true;  // ended while loading: menu_frame cleans up once the menus are back
   if (!skip) g_origError(kind, text, a, b, c, d, e, f);
 }
 
@@ -5736,6 +6038,8 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!camlog") && arg) {
     g_camLogOf = atoi(arg);
     g_camLog = 60;
+  } else if (!strcmp(line, "!handlog")) {
+    g_handLog = !arg || *arg == '1';
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
@@ -5910,6 +6214,9 @@ DWORD WINAPI init(void*) {
   logf("player 1 menu button guard: %s", patch_call(0x14007d595, 0x14007e1e0, reinterpret_cast<void*>(hook_create_cmd)) ? "ok" : "FAILED");
   logf("player 2 pickup hold: %s", patch_call(0x14011ffeb, 0x140175c90, reinterpret_cast<void*>(hook_use)) ? "ok" : "FAILED");
   logf("thermal colors: %s", patch_call(0x1401d8038, 0x1401d8910, reinterpret_cast<void*>(hook_pip_thermal_colors)) ? "ok" : "FAILED");
+  logf("fog: %s", patch_call(0x14005483c, 0x1401da600, reinterpret_cast<void*>(hook_pip_fog)) ? "ok" : "FAILED");
+  for (const uintptr_t site : {0x140044286, 0x140044360, 0x14006e8c8})
+    if (!patch_call(site, 0x14004a390, reinterpret_cast<void*>(hook_fx_viewers))) logf("effects for one player: FAILED");
   logf("menu cursor: %s", patch_call(0x14029d60a, 0x14028c2b0, reinterpret_cast<void*>(hook_menu_cursor)) ? "ok" : "FAILED");
   logf("turret model: %s", patch_call(0x140041836, 0x1401d5840, reinterpret_cast<void*>(hook_turret_model)) ? "ok" : "FAILED");
   for (const uintptr_t site : {0x14002e7a8, 0x140041915, 0x1400419d9, 0x140041b0b, 0x1402d9b31})  // vehicles and moving things of the mission
