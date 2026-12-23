@@ -1594,12 +1594,13 @@ struct P2Sample {
   bool guess;
   bool steered;  // the view is not where the stick put it: the mission turns it
   int step, stepTime;  // server frame: angles are turned by the mission at its steady 50 ms
-  float pos[3], ang[3], delta[3], link[3], ads, vel[3], spread;
+  float pos[3], ang[3], delta[3], link[3], ads, vel[3], spread, breath;
   int bob;
 };
 P2Sample g_sm[6]{};  // newest first
 int g_smN = 0;
 extern int g_p2Tick;
+float g_breathNow = 1.f;  // how much a scope sways: 1, less while holding the breath
 float g_smWant = 0.f;    // the time the picture shows
 float g_linkNow[3] = {};  // angles of what player 2 is fixed to (+0x184)
 bool g_smHave = false;
@@ -1635,6 +1636,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
   s.bob = at<uint8_t>(ps + 0x18);
   s.spread = at<float>(ps + 0x33c);
+  s.breath = at<float>(ps + 0x1e0);
   s.time = s.played = at<int>(ps);
   s.guess = false;
   s.steered = false;
@@ -1742,6 +1744,7 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   g_adsNow = a.ads + (b.ads - a.ads) * f;
   for (int i = 0; i < 3; i++) g_velNow[i] = a.vel[i] + (b.vel[i] - a.vel[i]) * f;
   g_spreadNow = a.spread + (b.spread - a.spread) * f;
+  g_breathNow = a.breath + (b.breath - a.breath) * f;
   g_bobNow = (a.bob + int(float((b.bob - a.bob) & 255) * f)) & 255;
   if (!g_p2.angInit || at<int>(ps + 4) >= 6 || (at<uint32_t>(ps + 0x14) & 4)) return;
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
@@ -1783,6 +1786,7 @@ uintptr_t p2_smooth_ps(uintptr_t ps) {
   *reinterpret_cast<float*>(copy + 0x338) = p2_ads();
   copy[0x18] = uint8_t(g_bobNow);
   *reinterpret_cast<int*>(copy + 0x494) = g_idleTime;
+  *reinterpret_cast<float*>(copy + 0x1e0) = g_breathNow;
   return reinterpret_cast<uintptr_t>(copy);
 }
 
