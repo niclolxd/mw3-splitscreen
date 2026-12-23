@@ -2167,7 +2167,7 @@ struct P2Fx {
   char fog[4][200] = {};
   int fogN = 0;
   bool ownFog = false;  // player 2's differs from player 1's
-  struct { char text[256]; DWORD at; } messages[4] = {};  // texts of the mission, newest first
+  struct { char text[256]; DWORD at; bool big; } messages[4] = {};  // texts of the mission, newest first
 } g_fx;
 void p2_fx_level() {  // a new map or restart: before its scripts send their first effects
   static int level = -1;
@@ -2216,6 +2216,7 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     snprintf(g_fx.messages[0].text, sizeof g_fx.messages[0].text, "%s", s + 1);
     if (char* e = strrchr(g_fx.messages[0].text, '"')) *e = 0;
     g_fx.messages[0].at = GetTickCount();
+    g_fx.messages[0].big = !strncmp(text, "gmb", 3);
   } else if (!strncmp(text, "visionset_", 10)) {
     if (g_fx.visionN < 16) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
   } else {
@@ -3117,11 +3118,13 @@ void show_revive_icon(int* list, int partner, uintptr_t partnerPs) {
 // turns their "visible" flags on again by itself, so the flags are no use.
 using MenuPaint_t = char(__fastcall*)(uintptr_t dc, uintptr_t menu);
 MenuPaint_t g_origMenuPaint = nullptr;
+bool g_subtitles = false;  // being painted for both players, see draw_subtitles
 char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
   if (g_split && dc == va(0x14062d000)) {
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
     // the game's own pause overlay (objectives, a second map) would cover player 1's HUD while player 2 has the menu
     if (g_menu.open && name && !strcmp(name, "objectiveinfo")) return 0;
+    if (g_local && !g_subtitles && name && !strcmp(name, "subtitles")) return 0;
     for (const char* r : {"weaponinfo", "weaponinfo_lowdef", "compassv2", "stance", "dpad"})
       if (name && !strcmp(name, r)) return 0;
   }
@@ -3344,7 +3347,10 @@ void draw_p2_crosshair(uintptr_t ps) {
       const float part = in > 0.f ? in : 1.f, k = ads - (1.f - part);
       if (k > 0.f) scale = 1.f - k / part * 0.5f;
     }
-    const float white[4] = {1, 1, 1, 1};
+    // over an enemy red, over a friend green, as the game marks it (0x14003d5f0)
+    const uint32_t aim = at<uint32_t>(ps + 0x334);
+    const bool friendly = aim & 8, enemy = !friendly && (aim & 0x10) && at<uint8_t>(at<uintptr_t>(0x14062cd60) + 0x10);
+    const float white[4] = {friendly ? 0.25f : 1.f, enemy ? 0.25f : 1.f, friendly || enemy ? 0.25f : 1.f, 1};
     using Arms_t = void(__fastcall*)(int lc, uint32_t w, uint8_t alt, const float* rgba, float x, float y, float spread, float size);
     reinterpret_cast<Arms_t>(va(0x14003e760))(0, w, alt, white, 0.f, 0.f, scale, scale);
     // the weapon's centre picture: the throwing marker of grenades (it pulses while one is cooked), some launchers
@@ -3675,6 +3681,27 @@ const char* button_mark(const char* name, bool ps) {
   return name;
 }
 
+// Player 1's name for a key. With a button and a key for the same thing the game writes "D-Pad Right or 4": only the one
+// that is in use, as a picture on a controller.
+void p1_key_name(char* out, size_t size) {
+  char all[256];
+  snprintf(all, sizeof all, "%s", out);
+  const bool pad = p1_on_pad();
+  std::string rest;
+  for (char* part = all; part;) {
+    char* next = strstr(part, " or ");
+    if (next) *next = 0;
+    const char* mark = button_mark(part, p1_ps());
+    if (pad && mark != part) {
+      snprintf(out, size, "%s", mark);
+      return;
+    }
+    if (mark == part) rest += (rest.empty() ? "" : " or ") + std::string(part);
+    part = next ? next + 4 : nullptr;
+  }
+  if (!pad && !rest.empty()) snprintf(out, size, "%s", rest.c_str());
+}
+
 // Prompts in player 2's half name player 2's buttons, not player 1's keys. Called where the game turns "[{+binding}]"
 // into a key name.
 extern float g_halfTop;
@@ -3696,7 +3723,7 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
     return r;
   }
   if (!g_p2Text) {
-    if (g_local && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), p1_ps()));
+    if (g_local) p1_key_name(out, size_t(size));
     return r;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -3724,7 +3751,7 @@ int __fastcall hook_key_of(int lc, const char* binding, char* out, int size) {  
   const int n = reinterpret_cast<KeyName_t>(va(0x1402b0050))(lc, binding, out, size);
   if (GetCurrentThreadId() != g_mainThread || !binding) return n;
   if (!g_p2Text) {
-    if (g_local && n && p1_on_pad()) snprintf(out, size_t(size), "%s", button_mark(std::string(out).c_str(), p1_ps()));
+    if (g_local && n) p1_key_name(out, size_t(size));
     return n;
   }
   const bool ps = g_p2.index < 0 && !g_p2.fake;
@@ -3897,6 +3924,24 @@ void draw_p2_script_hud(uintptr_t ps) {
     at<int>(0x1405469ac) = at<int>(ps + 0x51c) ? at<int>(ps + 0x520) : 0;
   }
   for (int pass = 0; pass < 3; pass++) reinterpret_cast<IntIntFn_t>(va(0x1400455b0))(0, pass);
+  {  // the objectives' own markers with the distance (0x14003aa90): each has a place on the screen that is eased from frame to frame
+    static uint64_t mine[32];
+    uint64_t theirs[32];
+    for (int i = 0; i < 32; i++) {
+      uint64_t& place = at<uint64_t>(0x14053b590 + uintptr_t(i) * 0x4f8);
+      theirs[i] = place;
+      place = mine[i];
+    }
+    const int catcher = at<int>(0x1406e2550);
+    at<int>(0x1406e2550) &= ~0x10;  // not hidden by player 1's shop
+    reinterpret_cast<IntFn_t>(va(0x14003aa90))(0);
+    at<int>(0x1406e2550) = catcher;
+    for (int i = 0; i < 32; i++) {
+      uint64_t& place = at<uint64_t>(0x14053b590 + uintptr_t(i) * 0x4f8);
+      mine[i] = place;
+      place = theirs[i];
+    }
+  }
   at<uintptr_t>(0x1405469a0) = stunKind;
   at<int>(0x1405469a8) = stunStart;
   at<int>(0x1405469ac) = stunLength;
@@ -3934,7 +3979,7 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   const float k = hud_k();
   draw_grenades(ps, right, bottom - 74 * k);
   const int w = at<int>(ps + 0x330);
-  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172 * k, bottom - 62 * k);
+  if (!(w & 0xff) || !weapon_def(w)) return draw_equipment(ps, right - 172 * k, bottom - 43 * k);
   const float white[4] = {1, 1, 1, 0.85f};
   const char alt = char((at<int>(ps + 0x334) >> 15) & 1);
   const unsigned key = unsigned(reinterpret_cast<ClipKey_t>(va(0x14001f7e0))(unsigned(w), alt));
@@ -3958,7 +4003,7 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
   if (!strchr(label, '_')) {  // else a script tool such as the missile control: only an internal name and a dummy count
     const float a = hud_width(ammo, 0.5f * k);
     // a long name (sight and launcher in it) must not cover the D-pad: smaller first, then the D-pad makes room
-    const float room = 122 * k;
+    const float room = 106 * k;  // up to the number beside the right item
     float size = 0.35f, l = hud_width(label, size * k);
     if (l > room) {
       size *= room / l < 0.72f ? 0.72f : room / l;
@@ -3972,7 +4017,7 @@ void draw_ammo_corner(uintptr_t ps, float right, float bottom) {
     hud_text(ammo, right - a, bottom - 22 * k, 0.5f * k, low ? red : white);
     hud_text(label, right - l, bottom - 50 * k, size * k, white);
   }
-  draw_equipment(ps, dpad, bottom - 62 * k);
+  draw_equipment(ps, dpad, bottom - 43 * k);
 }
 
 // During a restart or load the client's string table (names of pictures and texts the HUD refers to) is empty for some
@@ -4082,9 +4127,9 @@ void draw_aim_dot(float top) {
 }
 #endif
 
-void draw_p2_messages(float top, float w, float h) {  // texts the mission shows player 2
-  float y = top + h * 0.3f;
-  const float k = hud_k(), scale = 0.4f * k;
+void draw_p2_messages(float top, float w, float h) {  // texts the mission shows player 2: big ones in the middle, others at the top left
+  const float k = hud_k();
+  float yBig = top + h * 0.3f, ySmall = top + 26 * k;
   for (int i = 3; i >= 0; i--) {
     const auto& m = g_fx.messages[i];
     const DWORD age = GetTickCount() - m.at;
@@ -4092,9 +4137,14 @@ void draw_p2_messages(float top, float w, float h) {  // texts the mission shows
     using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
     const char* s = reinterpret_cast<LocalizeMsg_t>(va(0x140289a60))(m.text, "game message", 0);
     if (!s || !*s) continue;
-    const float c[4] = {1, 1, 1, age > 4000 ? float(5000 - age) / 1000.f * 0.9f : 0.9f};
-    hud_text(s, (w - hud_width(s, scale)) / 2, y, scale, c);
-    y += 22 * k;
+    const float a = age > 4000 ? float(5000 - age) / 1000.f * 0.9f : 0.9f, white[4] = {1, 1, 1, a}, pale[4] = {0.8f, 1, 0.8f, a};
+    if (m.big) {
+      hud_text(s, (w - hud_width(s, 0.4f * k)) / 2, yBig, 0.4f * k, white);
+      yBig += 22 * k;
+    } else {
+      hud_text(s, 172 * k, ySmall, 0.32f * k, pale);  // beside the map
+      ySmall += 18 * k;
+    }
   }
 }
 
@@ -4428,9 +4478,27 @@ void draw_p2_menu() {
   hud_text("PLAYER 2 PAUSED THE GAME", x, y0 - 24 * k, 0.32f * k, white);
 }
 
+// What people say, for both players: at the bottom of the whole screen and in the size of the normal game, not small in
+// player 1's half. Painted here the game's own layout for the full screen is in place.
+void draw_subtitles() {
+  if (!g_split || !g_local || at<int>(0x142530ac8) != 4 || !client_strings_ready()) return;
+  const uintptr_t dc = 0x14062d000;
+  const int count = at<int>(dc + 0x1438);
+  for (int i = 0; i < count && i < 640; i++) {
+    const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
+    const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
+    if (!name || strcmp(name, "subtitles")) continue;
+    g_subtitles = true;
+    reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
+    g_subtitles = false;
+    return;
+  }
+}
+
 void hook_scr_2d_begin() {  // 0x1400837fb: SCR_DrawScreenField's 2D setup after the 3D views
   reinterpret_cast<Void_t>(va(0x1401d2930))();
   draw_p2_hud();
+  draw_subtitles();
   draw_p2_menu();
   draw_p2_shop();
 }
