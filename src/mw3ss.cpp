@@ -4385,6 +4385,14 @@ void draw_p2_script_hud(uintptr_t ps) {
     int* e = reinterpret_cast<int*>(cgPs + kHudOffset + i * kHudSize);
     if (!e[0]) break;
     if (e[0] == 13) continue;  // a marker in the world: x, y, z are world coordinates
+    if (e[36] && e[37] > 0) {
+      // Typed letter by letter from [36] on, [37] ms each, going away [38] ms later for [39] ms: by a clock that only runs
+      // inside player 1's view, so player 2 never saw these at all. Here they fade in and out at those times.
+      const int age = at<int>(0x14052a074) - e[36], in = 10 * e[37], hold = e[38], out = e[39] > 0 ? e[39] : 1;
+      const float part = age < 0 ? 0.f : age < in ? float(age) / float(in) : age <= hold ? 1.f : age < hold + out ? 1.f - float(age - hold) / float(out) : 0.f;
+      for (int c : {12, 13}) e[c] = int((uint32_t(e[c]) & 0xffffffu) | uint32_t(float(uint32_t(e[c]) >> 24) * part) << 24);
+      e[36] = e[37] = e[38] = e[39] = 0;
+    }
     if (e[0] == 4 && (e[12] & 0xff000000) && at<uint16_t>(0x1406dff62 + uintptr_t(0x11df + e[0x13]) * 2)) {
       const char* picture = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(0x11df + e[0x13]);
       for (int g = 0; picture && g < 3; g++)

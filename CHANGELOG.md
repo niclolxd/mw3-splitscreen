@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Player 2 now sees the texts a mission types out letter by letter, such as the countdown "Help arriving in" of Little Bros.
+  They were missing in every mission. (For player 2 they fade in.)
+
 ## v0.3.2 (2026-12-22)
 
 - **Fixed a rare crash when a match is restarted** (seen in Survival).
