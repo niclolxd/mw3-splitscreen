@@ -390,6 +390,7 @@ bool pad_init() {
 // player 2's pad that moved both soldiers, and player 1's own pad did nothing when it came back. So IW-Pad is shown only
 // player 1's pad, always as slot 0; each player keeps their slot while it answers.
 int g_p1Slot = -1;
+bool g_p1Lost = false;  // player 1's controller dropped out during a mission
 bool g_p1Keyboard = false;  // player 1 chose split screen with the keyboard or mouse and there is only one pad: it is player 2's
 DWORD WINAPI p1_xget(DWORD i, XPad* out) {
   if (i == 0 && g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), out) == ERROR_SUCCESS) return ERROR_SUCCESS;
@@ -825,6 +826,17 @@ void pad_poll() {
     g_p2.index = -1;
     g_p2.lastScan = 0;
   }
+  // Player 1's controller drops out in a mission: the game waits, as it does for player 2.
+  XPad one;
+  if (g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), &one) != ERROR_SUCCESS) {
+    logf("player 1 pad disconnected");
+    g_p1Slot = -1;
+    g_p2.lastScan = 0;
+    g_p1Lost = g_local && at<int>(0x1406e2558) == 6;
+    if (g_menu.open) p2_menu_close();
+    if (g_p1Lost && p2_menu_allowed()) reinterpret_cast<uint64_t (*)(int, int)>(va(0x14029f3f0))(0, 2);  // opens player 1's pause menu
+  }
+  if (g_p1Slot >= 0 || !g_local) g_p1Lost = false;
   if (now - g_p2.lastScan > 2000) {  // (re)scan every 2 s
     g_p2.lastScan = now;
     const int index = pad_pick();
@@ -943,8 +955,11 @@ void pad_poll() {
       const float limit = at<float>(lookPs + 0x134 + i * 4);
       if (!(limit > 0.f && limit < 180.f)) continue;
       const float off = norm180(*mine[i] + at<float>(lookPs + 0x60 + i * 4) - at<float>(lookPs + 0x12c + i * 4));
-      if (off > limit) *mine[i] -= off - limit;
-      if (off < -limit) *mine[i] -= off + limit;
+      // take back only what the stick just added: the game turns the view by itself here, too, and correcting that as well
+      // made the two chase each other (the dive at the start of Survival tipped up and down)
+      const float added = i ? lookYaw : lookPitch;
+      if (off > limit && added > 0.f) *mine[i] -= added < off - limit ? added : off - limit;
+      if (off < -limit && added < 0.f) *mine[i] -= added > off + limit ? added : off + limit;
     }
   }
 
@@ -1206,10 +1221,11 @@ void p2_begin_cmds() {
   }
   if (at<int>(ps + 0xc) & 0x400) g_p2.stance = 0;  // respawn
   const float d = at<float>(ps + 0x60);
-  float view = norm180(g_p2.pitch + d);
-  if (view > 85.f) view = 85.f;
-  if (view < -85.f) view = -85.f;
-  g_p2.pitch = view - d;
+  // Carried by the mission (1, 7) the game holds the view itself, also beyond 85 degrees: a limit here made the two pull
+  // against each other, and the dive at the start of Survival tipped up and down.
+  const int pm = at<int>(ps + 4);
+  const float view = norm180(g_p2.pitch + d);
+  if (pm != 1 && pm != 7 && (view > 85.f || view < -85.f)) g_p2.pitch = (view > 0.f ? 85.f : -85.f) - d;
   if (!g_p2.connected) g_inLast.buttons = 0;
 }
 
@@ -1526,6 +1542,9 @@ void set_split(int mode) {
 // server's part of the view (delta angles: scripted turns, recoil) is interpolated.
 struct P2Sample {
   int time;  // of the last movement in it, on the game's clock
+  int played;  // the player's own time; behind when the mission moves them
+  bool guess;
+  bool steered;  // the view is not where the stick put it: the mission turns it
   int step, stepTime;  // server frame: angles are turned by the mission at its steady 50 ms
   float pos[3], ang[3], delta[3], link[3], ads, vel[3], spread;
   int bob;
@@ -1568,7 +1587,14 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   memcpy(s.vel, reinterpret_cast<void*>(ps + 0x28), 12);
   s.bob = at<uint8_t>(ps + 0x18);
   s.spread = at<float>(ps + 0x33c);
-  s.time = at<int>(ps);
+  s.time = s.played = at<int>(ps);
+  s.guess = false;
+  s.steered = false;
+  if (at<int>(ps + 4) == 1) {
+    const float up = norm180(g_inLast.pitch + at<float>(ps + 0x60) - at<float>(ps + 0x10c));
+    const float side = norm180(g_inLast.yaw + at<float>(ps + 0x64) - at<float>(ps + 0x110));
+    s.steered = up > 1.f || up < -1.f || side > 1.f || side < -1.f;
+  }
   s.step = g_p2Tick;
   s.stepTime = s.time / 50 * 50;
   if (g_smN > 0) {
@@ -1581,6 +1607,10 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   // The updates come 50 ms apart by their own time, but are seen up to a frame later. The picture is drawn as far in the
   // past as the latest of them needs, so there is always an update on either side.
   static float behind = 70.f, frameMs = 16.f;
+#ifdef MW3SS_TEST
+  if (g_smN > 0 && s.step != g_sm[0].step && at<int>(ps + 4) == 1)
+    logf("steer cg %d t %d cmd %.1f %.1f delta %.1f %.1f ang %.1f %.1f steered %d", cg, s.played, at<int>(ps + 0xad60) * (360.f / 65536.f), at<int>(ps + 0xad64) * (360.f / 65536.f), s.delta[0], s.delta[1], s.ang[0], s.ang[1], int(s.steered));
+#endif
   P2Sample& newest = g_sm[0];
   float d2 = 0, before = 0;
   for (int i = 0; i < 3; i++) d2 += (s.pos[i] - newest.pos[i]) * (s.pos[i] - newest.pos[i]);
@@ -1588,11 +1618,20 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   // sky at the start of a Survival map moves over 400 units per update.
   if (g_smN > 1)
     for (int i = 0; i < 3; i++) before += (newest.pos[i] - g_sm[1].pos[i]) * (newest.pos[i] - g_sm[1].pos[i]);
-  const bool teleport = d2 > 1000.f * 1000.f && d2 > 9.f * before;
-  if (!g_smHave || g_smN < 1 || s.time < newest.time || s.time > newest.time + 1000 || teleport) {
+  const bool teleport = d2 > 2000.f * 2000.f && d2 > 9.f * before;
+  // moved by the mission: the new place comes before the player's time goes on, so it gets the time of the next update
+  const bool carried = g_smHave && g_smN > 0 && s.played == newest.played && d2 > 0.0001f;
+  if (carried) s.time = newest.time + 50, s.guess = true;
+  else if (g_smN > 0 && s.played == newest.played) s.time = newest.time, s.guess = newest.guess;
+  if (!g_smHave || g_smN < 1 || s.played < newest.played || s.played > newest.played + 1000 || teleport) {
+    s.time = s.played;
+    s.guess = false;
     g_sm[0] = s;
     g_smN = 1;
     step = g_stepUp = 0.f;
+  } else if (newest.guess && s.played > newest.played) {
+    if (g_smN > 1 && s.time <= g_sm[1].time) s.time = newest.time;
+    g_sm[0] = s;  // its time has come
   } else if (s.time > newest.time) {
     memmove(g_sm + 1, g_sm, sizeof g_sm - sizeof g_sm[0]);
     if (g_smN < 6) g_smN++;
@@ -1657,9 +1696,13 @@ void p2_smooth(uintptr_t ps, float eye[3], float angles[3]) {
   // alive: our own look angles (same math the server uses), unless the server is moving the view by itself
   const float dy = norm180(g_p2.yaw + g_sm[0].delta[1] - g_sm[0].ang[1]), dp = norm180(g_p2.pitch + g_sm[0].delta[0] - g_sm[0].ang[0]);
   if (dy <= -45.f || dy >= 45.f || dp <= -45.f || dp >= 45.f) return;
+  if (pmType == 1)
+    for (int i = 0; i < g_smN; i++)
+      if (g_sm[i].steered) return;  // the game's angles, all the way through
   float pitch = norm180(g_p2.pitch + delta[0]);
-  if (pitch > 85.f) pitch = 85.f;
-  if (pitch < -85.f) pitch = -85.f;
+  const float cap = pmType == 1 ? 89.9f : 85.f;
+  if (pitch > cap) pitch = cap;
+  if (pitch < -cap) pitch = -cap;
   angles[0] = pitch;
   angles[1] = norm180(g_p2.yaw + delta[1]);
 }
@@ -1818,6 +1861,9 @@ void p2_flinch(uintptr_t ps, const float ang[3]) {
     g_hitPitch = front + random() * left * kick;
   }
   g_hitTime = at<int>(0x14052a074);
+#ifdef MW3SS_TEST
+  logf("p2 hit at %d", g_hitTime);
+#endif
 }
 
 // Walking bob of the camera, and the sway of overlay scopes: what CG_OffsetFirstPersonView 0x14006a640 does for
@@ -1953,6 +1999,28 @@ bool p2_remote_view(uintptr_t ps, float eye[3], float ang[3]) {
   return true;
 }
 
+extern bool g_camMove;
+// A new map or a restart: the game's clock starts again, and moments remembered from before lie in the future. A hit
+// taken before a restart made the camera spin until the clock got there.
+void p2_camera_level() {
+  static int level = -1, last = 0;
+  const int id = at<int>(0x14252b5c4), now = at<int>(0x14052a074);
+  if (id == level && now >= last) {
+    last = now;
+    return;
+  }
+  level = id;
+  last = now;
+  g_hitTime = g_landTime = g_idleTime = 0;
+  g_hitPitch = g_hitRoll = g_landDip = 0.f;
+  memset(g_kick, 0, sizeof g_kick);
+  memset(g_arcs, 0, sizeof g_arcs);
+  g_motionOn = false;
+  g_motionIdle = 1.f;
+  g_stepUp = 0.f;
+  g_smHave = false;
+  g_camMove = false;
+}
 float g_lastRemote[6] = {};  // eye and angles, for the moments the next thing to look through is not there yet
 bool p2_eye(float eye[3], float angles[3]) {
   if (g_camTest) {
@@ -1967,7 +2035,14 @@ bool p2_eye(float eye[3], float angles[3]) {
     static float e[3], a[3];
     if (frame != g_frame) {
       frame = g_frame;
+      p2_camera_level();
       p2_smooth(at<uintptr_t>(0x141140c30) + 0xb0d8, e, a);
+#ifdef MW3SS_TEST
+      const float rawPitch = a[0];
+      const int dbgCg = at<int>(0x14052a074), dbgN = g_smN;
+#endif
+      const float rawZ = e[2];
+      float bobPitch = 0, turnPitch = 0;
       const bool was = g_p2Remote;
       const uintptr_t rps = at<uintptr_t>(0x141140c30) + 0xb0d8;
       g_p2Remote = p2_remote_view(rps, e, a);
@@ -1986,6 +2061,7 @@ bool p2_eye(float eye[3], float angles[3]) {
       else memcpy(g_rawAng, a, 12);
       const uintptr_t tps = at<uintptr_t>(0x141140c30) + 0xb0d8;
       const int pmType = at<int>(tps + 4);
+      bobPitch = a[0];
       if (!g_p2Remote && ((at<uint32_t>(tps + 0x10) & 0x20000) || (at<uint32_t>(tps + 0xac) & 0x200000))) {  // turning with a vehicle
         static uint8_t savedPs[0x600];
         uint8_t* cgPs = reinterpret_cast<uint8_t*>(va(0x14052a084));
@@ -1994,9 +2070,16 @@ bool p2_eye(float eye[3], float angles[3]) {
         reinterpret_cast<void(__fastcall*)(int, float*)>(va(0x140068b90))(0, a);
         memcpy(cgPs, savedPs, sizeof savedPs);
       }
+      turnPitch = a[0];
       if (!g_p2Remote && (pmType == 1 || pmType == 7) && !(at<uint32_t>(tps + 0xac) & 0x200000) &&
           (!(at<uint32_t>(tps + 0xac) & 0x1800) || (at<uint32_t>(tps + 0x14) & 0x10)))  // sitting on something that tilts
         reinterpret_cast<void(__fastcall*)(uintptr_t, float*)>(va(0x14000b890))(va(tps + 0x184), a);
+#ifdef MW3SS_TEST
+      if (dbgCg < 2600 && dbgCg > 0)
+        logf("dive cg %d t %d n %d z %.0f sv %.0f | pitch sm %.1f bob %.1f turn %.1f end %.1f roll %.1f | mine %.1f %.1f delta %.1f %.1f ang %.1f %.1f | f10 %x link %.1f %.1f %.1f ent %x", dbgCg, at<int>(tps), dbgN, rawZ,
+             at<float>(tps + 0x24), rawPitch, bobPitch, turnPitch, a[0], a[2], g_p2.pitch, g_p2.yaw, at<float>(tps + 0x60), at<float>(tps + 0x64), at<float>(tps + 0x10c), at<float>(tps + 0x110), at<int>(tps + 0x10),
+             at<float>(tps + 0x184), at<float>(tps + 0x188), at<float>(tps + 0x18c), at<int>(tps + 0x44));
+#endif
       // behind a mounted gun the eye is where the gun wants the player (0x14006b0c0...)
       if (!g_p2Remote && (at<uint32_t>(tps + 0xac) & 0x1800) && at<uint32_t>(tps + 0x180) < 0x7fe) {
         const uintptr_t cent = 0x14054ea00 + uintptr_t(at<uint32_t>(tps + 0x180)) * 0x1a8;
@@ -2370,7 +2453,16 @@ void pip_setup() {
   }
   at<float>(0x14054cebc) = blur;
   at<float>(0x14054cec0) = 1.f;                             // scale
-  memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);  // depth of field off
+  // Depth of field as the mission sets it for player 2 (+0x528, six numbers), eased between the 20 updates a second.
+  if (g_local && at<uintptr_t>(0x141140c30)) {
+    static float now6[6] = {};
+    const float* want = reinterpret_cast<const float*>(va(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x528));
+    const float part = at<int>(0x14052a070) * 0.02f;
+    for (int i = 0; i < 6; i++) now6[i] += (want[i] - now6[i]) * (part > 1.f ? 1.f : part);
+    memcpy(reinterpret_cast<void*>(va(0x14054cea0)), now6, sizeof now6);
+  } else {
+    memset(reinterpret_cast<void*>(va(0x14054cea0)), 0, 0x18);
+  }
   p2_vision();  // colour grading
   // Thermal picture: the drone and missile cameras (0x14006a0f0), and thermal scopes.
   const uintptr_t tps = at<uintptr_t>(0x141140c30) + 0xb0d8;
@@ -4544,8 +4636,8 @@ void draw_subtitles() {
     const float was = scale;
     int& width = *reinterpret_cast<int*>(at<uintptr_t>(0x14062cf60) + 0x10);
     if (!g_subtitleWidth) g_subtitleWidth = width;
-    width = 540;  // clear of the D-pad
-    scale = was * 0.61f;
+    width = 495;  // clear of the D-pad
+    scale = was * 0.68f;
     // and down to the edge; in Survival armour and perks are there
     float *y = reinterpret_cast<float*>(item + 0xc), *y2 = reinterpret_cast<float*>(item + 0x20);
     const float yWas = *y, y2Was = *y2, down = g_survivalMap ? 0.f : 31.f;
@@ -5957,6 +6049,13 @@ void menu_frame() {
 
 void hook_ui_draw() {  // 0x14008393c: 2D setup after the menus; draw the "player 2" line on top when not in a game
   reinterpret_cast<Void_t>(va(0x1401d2930))();
+  if (g_p1Lost && !strcmp(raw_top_menu(), "pausedmenu")) {
+    const float k = hud_k(), H = float(vid_h()), W = float(vid_w()), c[4] = {1, 1, 1, 0.95f}, bg[4] = {0, 0, 0, 0.6f};
+    char text[160];
+    snprintf(text, sizeof text, "PLAYER 1: CONNECT A CONTROLLER  (PLAYER 2: %s TO GO ON WITHOUT)", button_mark("START", g_p2.index < 0 && !g_p2.fake));
+    hud_rect(0, H - 40 * k, W, 40 * k, bg);
+    hud_text(text, (W - hud_width(text, 0.38f * k)) / 2, H - 13 * k, 0.38f * k, c);
+  }
   if (at<int>(0x1406e2558) > 1 || !g_xget) return;  // in a mission or loading one
   if (lobby_page()) lobby_draw();
   const char* msg = nullptr;
@@ -6175,6 +6274,12 @@ void mod_command(char* line) {
     g_camLog = 60;
   } else if (!strcmp(line, "!handlog")) {
     g_handLog = !arg || *arg == '1';
+  } else if (!strcmp(line, "!hit") && at<uintptr_t>(0x141140c30)) {  // a hit on player 2, as the server reports it
+    const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    at<int>(ps + 0x150) = 60;
+    at<int>(ps + 0x154) = 10;
+    at<int>(ps + 0x158) = 40;
+    at<int>(ps + 0x14c)++;
   } else if (!strcmp(line, "!turnlog")) {
     g_turnLog = 60;
   } else if (!strcmp(line, "!stun") && arg && at<uintptr_t>(0x141140c30)) {  // "!stun PLAYER KIND MS": kind 1 flashbang, 0 stun grenade
