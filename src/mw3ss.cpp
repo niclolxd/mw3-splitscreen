@@ -552,7 +552,7 @@ float norm180(float a) {
 // ---- Pause: player 2's own menu, and a real pause for both players ----
 // The game's pause menu only freezes the game in solo play (0x140083ae0: not in co-op, where the partner is online).
 // Here both players sit at one PC, so either player's menu pauses for both, through the game's own cl_paused dvar.
-enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_RESTART, M_QUIT, M_COUNT };
+enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_FOV, M_RESTART, M_QUIT, M_COUNT };
 extern bool g_aimAssist;
 struct P2Menu {
   bool open = false;
@@ -562,6 +562,11 @@ struct P2Menu {
 } g_menu;
 int g_p2Sens = 5;           // 1..10, 5 = default speed
 bool g_p2Invert = false;
+int g_fov[2] = {65, 65};    // each player's own field of view, 65 to 90; 65 is the game's
+void fov_step(int player, int by) {
+  const int v = g_fov[player] + by * 5;
+  g_fov[player] = v < 65 ? 65 : v > 90 ? 90 : v;
+}
 bool g_p1Menu = false;      // player 1's pause menu (or a page opened from it) is up
 bool g_pauseOurs = false;   // we set cl_paused, so we clear it
 extern bool g_shopOpen;
@@ -625,6 +630,8 @@ void settings_load() {
   int v;
   while (fscanf(f, "%31s %d", key, &v) == 2) {
     if (!strcmp(key, "p2_sensitivity") && v >= 1 && v <= 10) g_p2Sens = v;
+    if (!strcmp(key, "p1_fov") && v >= 65 && v <= 90) g_fov[0] = v;
+    if (!strcmp(key, "p2_fov") && v >= 65 && v <= 90) g_fov[1] = v;
     if (!strcmp(key, "p2_invert")) g_p2Invert = v != 0;
     if (!strcmp(key, "p2_aim_assist")) g_aimAssist = v != 0;
   }
@@ -639,7 +646,7 @@ void settings_save() {
     logf("cannot write mw3ss.cfg");
     return;
   }
-  fprintf(f, "p2_sensitivity %d\np2_invert %d\np2_aim_assist %d\n", g_p2Sens, g_p2Invert ? 1 : 0, g_aimAssist ? 1 : 0);
+  fprintf(f, "p2_sensitivity %d\np2_invert %d\np2_aim_assist %d\np1_fov %d\np2_fov %d\n", g_p2Sens, g_p2Invert ? 1 : 0, g_aimAssist ? 1 : 0, g_fov[0], g_fov[1]);
   fclose(f);
 }
 
@@ -695,6 +702,7 @@ void p2_menu_input(const XPad& p, WORD pressed) {
       if (g_p2Sens < 1) g_p2Sens = 1;
       if (g_p2Sens > 10) g_p2Sens = 10;
       break;
+    case M_FOV: fov_step(1, dx); break;
     case M_INVERT: if (a || dx) g_p2Invert = !g_p2Invert; break;
     case M_ASSIST: if (a || dx) g_aimAssist = !g_aimAssist; break;
     default: if (a) g_menu.confirm = true; break;
@@ -702,6 +710,21 @@ void p2_menu_input(const XPad& p, WORD pressed) {
 }
 
 // Every frame: decide whether the game should be paused, and close player 2's menu when it can no longer be used.
+DWORD WINAPI p1_xget(DWORD i, XPad* out);
+const char* raw_top_menu();
+void p1_fov_input() {  // player 1's pause menu: the triggers, or the arrow keys left and right, do nothing else there
+  static int was = 0;
+  int now = 0;
+  if (g_local && g_p1Menu && !g_menu.open && strstr(raw_top_menu(), "pausedmenu")) {
+    XPad p{};
+    if (g_xget && p1_xget(0, &p) == ERROR_SUCCESS) now = p.rt > 100 ? 1 : p.lt > 100 ? -1 : 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (!now && pid == GetCurrentProcessId()) now = GetAsyncKeyState(VK_RIGHT) < 0 ? 1 : GetAsyncKeyState(VK_LEFT) < 0 ? -1 : 0;
+  }
+  if (now && now != was) fov_step(0, now), settings_save();
+  was = now;
+}
 void pause_frame() {
   using MenuOpen_t = bool (*)(int lc, const char* name);
   using SetInt_t = void (*)(uintptr_t dvar, int v);
@@ -714,6 +737,7 @@ void pause_frame() {
   if (inGame && overlay && (game_menu_up() || g_menu.open)) overlay = 0;
   if (!inGame || !game_menu_up()) g_p1Menu = false;
   else if (reinterpret_cast<MenuOpen_t>(va(0x1402999b0))(0, "pausedmenu")) g_p1Menu = true;
+  p1_fov_input();
   if (g_menu.open && !p2_menu_allowed()) p2_menu_close();
   // Sometimes the game keeps "a menu has the input" after the mission briefing with no menu open: player 1 has no HUD
   // and no controls. Clear it when that lasts a second.
@@ -2927,6 +2951,7 @@ float p2_fov() {
                         ? reinterpret_cast<float(__fastcall*)(uint64_t, uint8_t)>(va(0x140022630))(rw, 0) : 0.f;
     return (z > 1.f ? z : fov) * at<float>(at<uintptr_t>(0x14062ce78) + 0x10) * at<float>(at<uintptr_t>(0x14062ce90) + 0x10);
   }
+  if (g_fx.fov < 1.f && fov == 65.f) fov = float(g_fov[1]);  // not where the mission or a mounted gun has a view of its own
   if (g_local && at<int>(0x142530ac8) == 4 && at<uintptr_t>(0x141140c30)) {
     const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
     const uint32_t w = at<uint32_t>(ps + ((at<uint8_t>(ps + 0x334) & 2) ? 0x324 : 0x330));
@@ -3550,7 +3575,12 @@ void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
 
 void hook_calc_fov(int lc) {
   if (at<float>(0x14054de40) > 0.f && at<float>(0x14054de44) > 0.f) g_aspect = at<float>(0x14054de40) * at<float>(0x14054de44);
+  float& game = at<float>(at<uintptr_t>(0x14062ce60) + 0x10);  // cg_fov, for player 1's picture only
+  const float was = game;
+  const bool own = g_local && g_split && was == 65.f && g_fov[0] != 65;
+  if (own) game = float(g_fov[0]);
   reinterpret_cast<IntFn_t>(va(0x140068a80))(lc);
+  if (own) game = was;
   if (g_split && g_pass == 1) {
     float* tan = reinterpret_cast<float*>(va(0x140534e58));
     tan[1] = tan[0] * (vid_h() / 2) / vid_w();
@@ -3610,6 +3640,7 @@ void solo_shift(const SoloMove& m, float sign) {
 }
 float g_soloFade = 1.f;     // how far the ammo has faded away, as the game does after a while
 bool g_soloLayout = false;  // IW-Pad has moved the ammo: its console style HUD is on
+void draw_p1_fov();
 char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
   if (!g_split && dc == va(0x14062d000)) {
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
@@ -3654,6 +3685,7 @@ char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
   const char r = g_origMenuPaint(dc, menu);
   g_hudPart = 0;
   g_reloadHint = false;
+  if (menuName && !strcmp(menuName, "pausedmenu")) draw_p1_fov();
   return r;
 }
 
@@ -5239,6 +5271,18 @@ void draw_p2_hud() {
   hud_rect(0, y0 - 1, W, 2, line);
 }
 
+// Player 1's pause menu is the game's own page: a row at its bottom, in the same look.
+void draw_p1_fov() {
+  if (!g_local || !g_p1Menu || g_menu.open || !strstr(raw_top_menu(), "pausedmenu")) return;
+  const float H = float(vid_h()), k = H / 720.f, back[4] = {0, 0, 0, 0.55f}, white[4] = {1, 1, 1, 0.9f};
+  XPad p{};
+  const bool pad = g_xget && p1_xget(0, &p) == ERROR_SUCCESS && !g_p1Keyboard;
+  char s[96];
+  if (pad) snprintf(s, sizeof s, "PLAYER 1:  %s %s FIELD OF VIEW %d", button_mark("LT", false), button_mark("RT", false), g_fov[0]);
+  else snprintf(s, sizeof s, "PLAYER 1:  LEFT / RIGHT ARROW  FIELD OF VIEW %d", g_fov[0]);
+  hud_rect(30 * k, 660 * k, 430 * k, 36 * k, back);
+  hud_text(s, 44 * k, 685 * k, 0.36f * k, white);
+}
 void draw_p2_menu() {
   if (!g_menu.open) return;
   const float W = float(vid_w()), H = float(vid_h()), y0 = H / 2, k = H / 720.f;
@@ -5247,16 +5291,17 @@ void draw_p2_menu() {
   hud_rect(0, y0, W, H - y0, dim);
   const float x = W * 0.34f, w = W * 0.32f;
   hud_text("PLAYER 2 - PAUSED", x, y0 + 62 * k, 0.55f * k, white);
-  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "RESTART MISSION", "QUIT MISSION"};
+  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "RESTART MISSION", "QUIT MISSION"};
   for (int i = 0; i < M_COUNT; i++) {
-    const float y = y0 + (100 + 36 * i) * k;
+    const float y = y0 + (97 + 32 * i) * k;
     const bool sel = i == g_menu.item;
-    if (sel) hud_rect(x - 10 * k, y - 27 * k, w + 20 * k, 36 * k, bar);
+    if (sel) hud_rect(x - 10 * k, y - 25 * k, w + 20 * k, 32 * k, bar);
     const bool ask = sel && g_menu.confirm;
     hud_text(ask ? (i == M_QUIT ? "QUIT FOR BOTH PLAYERS?" : "RESTART FOR BOTH PLAYERS?") : names[i], x, y, 0.38f * k,
              sel ? white : grey);
     char v[16] = "";
     if (i == M_SENS) snprintf(v, sizeof v, "%d", g_p2Sens);
+    if (i == M_FOV) snprintf(v, sizeof v, "%d", g_fov[1]);
     if (i == M_INVERT) snprintf(v, sizeof v, "%s", g_p2Invert ? "ON" : "OFF");
     if (i == M_ASSIST) snprintf(v, sizeof v, "%s", g_aimAssist ? "ON" : "OFF");
     if (v[0]) hud_text(v, x + w - 50 * k, y, 0.38f * k, sel ? white : grey);

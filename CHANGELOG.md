@@ -1,5 +1,10 @@
 # Changes
 
+## v0.3.6 (2026-12-23)
+
+- Each player has their own field of view (65 to 90): a new row in player 2's pause menu, and one at the bottom of player 1's (LT and
+  RT, or the arrow keys left and right). Scopes, mounted guns and missiles keep the view the game gives them.
+
 ## v0.3.5 (2026-12-23)
 
 - The rows of the split-screen lobby (difficulty, role, ready) can be clicked with the mouse.
