@@ -2352,7 +2352,10 @@ struct P2Fx {
   char fog[4][200] = {};
   int fogN = 0;
   bool ownFog = false;  // player 2's differs from player 1's
-  struct { char text[256]; DWORD at; bool big; } messages[4] = {};  // texts of the mission, newest first
+  bool hasHaze = false;  // "thermalfog" for player 2: the dark haze of the AC-130's thermal picture
+  float haze[7] = {};    // fading time, red, green, blue, where it begins, density, most
+  struct { char text[256]; DWORD at; bool big; int since, kind; } messages[4] = {};  // kind 1, 2, 3: objective updated, completed, failed
+  // texts of the mission, newest first
 } g_fx;
 void p2_fx_level() {  // a new map or restart: before its scripts send their first effects
   static int level = -1;
@@ -2392,6 +2395,11 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     else if (!strcmp(name, "ammoCounterHide")) g_fx.hideAmmo = on;
     else if (!strcmp(name, "compass")) g_fx.hideMap = !on;
     else if (!strcmp(name, "cg_fov") && atof(value) > 1) g_fx.fov = float(atof(value)), g_fx.fovMs = 0;
+  } else if (!strncmp(text, "thermalfog ", 11)) {
+    float* v = g_fx.haze;
+    g_fx.hasHaze = sscanf(text + 11, "%f %f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6) == 7;
+  } else if (!strncmp(text, "clearthermalfog", 15)) {
+    g_fx.hasHaze = false;
   } else if (!all && !strncmp(text, "set_turret_fov ", 15)) {
     g_fx.turretFov = float(atof(text + 15));
   } else if (!strncmp(text, "gm ", 3) || !strncmp(text, "gmb ", 4) || !strncmp(text, "obj_update ", 11) || !strncmp(text, "obj_complete ", 13) || !strncmp(text, "obj_failed ", 11)) {
@@ -2402,6 +2410,8 @@ void p2_fx_command(const char* text, bool all) {  // server thread
     if (char* e = strrchr(g_fx.messages[0].text, '"')) *e = 0;
     g_fx.messages[0].at = GetTickCount();
     g_fx.messages[0].big = !strncmp(text, "gmb", 3);
+    g_fx.messages[0].since = at<int>(0x14252b62c) + 350;  // when player 1's begins
+    g_fx.messages[0].kind = !strncmp(text, "obj_update", 10) ? 1 : !strncmp(text, "obj_complete", 12) ? 2 : !strncmp(text, "obj_failed", 10) ? 3 : 0;
   } else if (!strncmp(text, "visionset_", 10)) {
     if (g_fx.visionN < 16) snprintf(g_fx.vision[g_fx.visionN++], sizeof g_fx.vision[0], "%c%s", all ? '*' : ' ', text + 10);
   } else {
@@ -4117,6 +4127,37 @@ void menus_recalculate() {
 
 // Player 2's minimap, cash, challenges and so on: pieces of the game's own HUD, which are menus painted by name
 // (0x1402abb70) from the HUD's menu list 0x14062d000. Called while player 2's state, area and camera are in place.
+// A small text of the mission (new objective) is on the screen. It stands in the corner of the map, which makes way for it,
+// as the game does for player 1.
+// How long a text has been up; objectives run on the game's clock, which stands while a mission begins.
+// The next line is typed when the one before it is complete.
+int p2_text_since(int i) {
+  int since = 0;
+  for (int k = 3; k >= i; k--) {
+    const auto& m = g_fx.messages[k];
+    if (!m.text[0] || !m.kind || at<int>(0x14252b62c) - m.since > 20000) continue;
+    using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
+    const char* s = k > i ? reinterpret_cast<LocalizeMsg_t>(va(0x140289a60))(m.text, "game message", 0) : nullptr;
+    if (since < m.since) since = m.since;
+    if (k == i) return since;
+    since += (s ? int(strlen(s)) : 0) * 50 + 150;
+  }
+  return g_fx.messages[i].since;
+}
+DWORD p2_text_age(int i) {
+  const auto& m = g_fx.messages[i];
+  if (!m.kind) return GetTickCount() - m.at;
+  const int age = at<int>(0x14252b62c) - p2_text_since(i);
+  return age < 0 ? (age < -20000 ? 100000u : 0u) : DWORD(age);
+}
+bool p2_corner_text() {
+  for (int i = 0; i < 4; i++) {
+    const auto& m = g_fx.messages[i];
+    if (m.text[0] && !m.big && p2_text_age(i) <= (m.kind ? 6700u : 5000u)) return true;
+  }
+  return false;
+}
+
 void paint_p2_hud_menus() {
   static const char* const names[] = {"minimap", "enemies", "waves", "mini_challenge", "credit", "combat_performance",
                                       "unlock_hint", "armory_unlock_hint",
@@ -4160,12 +4201,13 @@ void paint_p2_hud_menus() {
   }
   if (stun) at<uintptr_t>(0x1405469a0) = stun;
   g_halfTop = float(vid_h() / 2);
+  const bool corner = p2_corner_text();
   for (int i = 0; i < count; i++) {
     const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
     const char* name = menu ? *reinterpret_cast<const char* const*>(menu + 8) : nullptr;
     if (!name) continue;
     for (const char* want : names)
-      if (!strcmp(name, want) && !(g_fx.hideMap && !strcmp(name, "minimap"))) {
+      if (!strcmp(name, want) && !((g_fx.hideMap || corner) && !strcmp(name, "minimap"))) {
         // target boxes are left out inside the extra camera's picture, which is all of player 2's half (0x140068780)
         const uint8_t extra = at<uint8_t>(0x14054ce60);
         // boxes of targets above player 2's picture would land in player 1's: drawing is limited to the half meanwhile
@@ -4215,11 +4257,14 @@ void hud_light(const float* eye, const float* angles, uint32_t* seen) {
 // Film grain of cameras. Its material takes place and size of the noise from a clock that only runs inside player 1's view:
 // for player 2 it stood still, a grey veil. The noise picture alone, in a copy of a plain picture's material, is moved here.
 float g_grain[2] = {1.05f, 256.f};  // strength, height of the noise picture on the screen (it is three times as wide); "!grain STRENGTH SIZE"
-void draw_p2_grain(float alpha) {
-  static uint64_t mine[32];
-  static uint64_t from = 0;
+const char* const kGrains[] = {"overlay_grain", "ac130_overlay_grain", "overlay_static"};  // Predator and turrets, AC-130, its static
+void draw_p2_grain(int which, float alpha) {
+  static uint64_t copies[3][32];
+  static uint64_t taken[3] = {};
+  uint64_t* mine = copies[which];
+  uint64_t& from = taken[which];
   auto find = reinterpret_cast<const uint64_t*(__fastcall*)(const char*, int)>(va(0x1401c4ba0));
-  const uint64_t *plain = find("white", 7), *grain = find("overlay_grain", 7);
+  const uint64_t *plain = find("white", 7), *grain = find(kGrains[which], 7);
   if (!plain || !grain || !grain[13]) return;
   if (from != grain[13] || mine[12] != plain[12] || mine[15] != plain[15]) {
     memcpy(mine, plain, 0x88);
@@ -4266,10 +4311,12 @@ void draw_p2_script_hud(uintptr_t ps) {
     if (e[0] == 13) continue;  // a marker in the world: x, y, z are world coordinates
     if (e[0] == 4 && (e[12] & 0xff000000) && at<uint16_t>(0x1406dff62 + uintptr_t(0x11df + e[0x13]) * 2)) {
       const char* picture = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(0x11df + e[0x13]);
-      if (picture && !strcmp(picture, "overlay_grain")) {
-        draw_p2_grain(float(uint32_t(e[12]) >> 24) / 255.f);
-        e[12] &= 0xffffff;
-      }
+      for (int g = 0; picture && g < 3; g++)
+        if (!strcmp(picture, kGrains[g])) {
+          draw_p2_grain(g, float(uint32_t(e[12]) >> 24) / 255.f);
+          e[12] &= 0xffffff;
+          break;
+        }
     }
     float* q = reinterpret_cast<float*>(e);
     q[2] += shift(e[11]);
@@ -4504,13 +4551,43 @@ void draw_aim_dot(float top) {
 }
 #endif
 
+// Objective texts as the game types them for player 1 (0x14007a320): letter by letter, glowing, scrambled away at the end.
+void draw_typed(const char* s, float x, float y, int kind, int since) {
+  using Font_t = uint8_t*(__fastcall*)(int, int, float);
+  using Typed_t = void(__fastcall*)(const char* text, int size, int first, int count, void* font, float x, float y, float xs, float ys,
+                                    const float* rgba, int style, const float* glow, int start, int letter, int decay, int decayFor, void* a, void* b);
+  static char text[512];
+  auto number = [](uintptr_t dvar) { return at<int>(at<uintptr_t>(dvar) + 0x10); };
+  const int age = at<int>(0x14252b62c) - since, letter = number(0x140641388) > 0 ? number(0x140641388) : 50, decay = number(0x1406413f8), decayFor = number(0x140641518);
+  if (age < 0 || age > decay + decayFor) return;
+  // The clock the game's own typing goes by only runs inside player 1's view, so the letters are chosen here.
+  int n = 0;
+  const int typed = age / letter, step = age / 40;
+  for (; s[n] && n < typed && n < int(sizeof text) - 2; n++) {
+    text[n] = s[n];
+    if (age <= decay || s[n] == ' ') continue;
+    const unsigned h = (unsigned(n) * 2654435761u) >> 16;  // every letter has its moment: scrambled first, then gone
+    const int gone = int(h % unsigned(decayFor > 0 ? decayFor : 1)), left = gone - (age - decay);
+    if (left <= 0) text[n] = ' ';
+    else if (left < 120) text[n] = char('A' + (h + unsigned(step) * 7u) % 58u);
+  }
+  if (s[n] && n == typed) text[n] = char('!' + unsigned(step * 37 + n) % 90u), n++;
+  text[n] = 0;
+  uint8_t* font = reinterpret_cast<Font_t>(va(0x14029b4a0))(0, 6, 1.f);
+  if (!font) return;
+  const float size = 12.77f * hud_k() / float(*reinterpret_cast<int*>(font + 8)), white[4] = {1, 1, 1, 1};
+  const uintptr_t glow = at<uintptr_t>(kind == 2 ? 0x1406419e8 : kind == 3 ? 0x140641a68 : 0x140641908) + 0x10;
+  reinterpret_cast<Typed_t>(va(0x1401d1c00))(text, int(sizeof text), 0, int(strlen(text)), font, x, y, size, size, white, 3,
+                                             reinterpret_cast<const float*>(va(glow)), 0, 0, 0, 0, nullptr, nullptr);
+}
+
 void draw_p2_messages(float top, float w, float h) {  // texts the mission shows player 2: big ones in the middle, others at the top left
   const float k = hud_k();
-  float yBig = top + h * 0.3f, ySmall = top + 26 * k;
+  float yBig = top + h * 0.3f, ySmall = top + 44.6f * k;
   for (int i = 3; i >= 0; i--) {
     const auto& m = g_fx.messages[i];
-    const DWORD age = GetTickCount() - m.at;
-    if (!m.text[0] || age > 5000) continue;
+    const DWORD age = p2_text_age(i);
+    if (!m.text[0] || age > (m.kind ? 6700u : 5000u)) continue;
     using LocalizeMsg_t = const char* (*)(const char*, const char*, int);
     const char* s = reinterpret_cast<LocalizeMsg_t>(va(0x140289a60))(m.text, "game message", 0);
     if (!s || !*s) continue;
@@ -4518,8 +4595,11 @@ void draw_p2_messages(float top, float w, float h) {  // texts the mission shows
     if (m.big) {
       hud_text(s, (w - hud_width(s, 0.4f * k)) / 2, yBig, 0.4f * k, white);
       yBig += 22 * k;
+    } else if (m.kind) {
+      draw_typed(s, 28 * k, ySmall, m.kind, p2_text_since(i));
+      ySmall += 12.6f * k;
     } else {
-      hud_text(s, 172 * k, ySmall, 0.32f * k, pale);  // beside the map
+      hud_text(s, 28 * k, ySmall, 0.32f * k, pale);  // in the map's corner, see p2_corner_text
       ySmall += 18 * k;
     }
   }
@@ -4667,11 +4747,26 @@ void __fastcall hook_pip_fog(int lc) {  // 0x14005483c
       memset(to, 0, 8);  // no fading over
     }
   }
+  const bool haze = g_split && g_local && view > 0 && view < 4 && g_fx.hasHaze && at<uint8_t>(0x14054dd18);
+  uint8_t* slots = reinterpret_cast<uint8_t*>(va(0x141887ff4 + view * 0x118));  // the two kept, now, and where it goes
+  uint8_t slotsWas[0x118], fog[0x38] = {};
+  if (haze) {  // laid out as 0x1401b74b0 does it
+    memcpy(slotsWas, slots, sizeof slotsWas);
+    const float* v = g_fx.haze;
+    auto c = [](float f) { return uint32_t(f <= 0.f ? 0 : f >= 1.f ? 255 : int(f * 255.f + 0.5f)); };
+    *reinterpret_cast<uint32_t*>(fog + 8) = 0xff000000u | c(v[1]) << 16 | c(v[2]) << 8 | c(v[3]);
+    *reinterpret_cast<float*>(fog + 0xc) = v[4];
+    *reinterpret_cast<float*>(fog + 0x10) = v[5];
+    *reinterpret_cast<float*>(fog + 0x14) = v[6];
+    *reinterpret_cast<uint32_t*>(fog + 0x1c) = *reinterpret_cast<uint32_t*>(fog + 8);
+    for (int at0 : {0x38, 0x70, 0xe0}) memcpy(slots + at0, fog, sizeof fog);
+  }
   reinterpret_cast<IntFn_t>(va(0x1401da600))(lc);
+  if (haze) memcpy(slots, slotsWas, sizeof slotsWas);
   // no fog in the missile, and none in thermal pictures on maps without a fog of their own for them (0x14006a9b0)
   if (g_split && g_local && at<uintptr_t>(0x141140c30)) {
     const bool missile = at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 2;
-    if (missile || (at<uint8_t>(0x14054dd18) && !at<uint8_t>(0x140547929))) reinterpret_cast<Void_t>(va(0x1401d6ae0))();
+    if (missile || (at<uint8_t>(0x14054dd18) && !at<uint8_t>(0x140547929) && !haze)) reinterpret_cast<Void_t>(va(0x1401d6ae0))();
   }
 }
 // Which cameras show an effect meant for some players only (snow around a player, for instance): the game asks this about
@@ -4800,7 +4895,7 @@ void draw_p2_hud() {
   if (scoped) draw_p2_crosshair(ps);
   if (!g_menu.open) draw_p2_script_hud(ps);  // with the map
   if (!g_menu.open) draw_p2_messages(y0, W, h);
-  if (g_survivalMap && !g_menu.open && !g_p2Remote && !g_fx.hideMap && !player_flashed(ps))
+  if (g_survivalMap && !g_menu.open && !g_p2Remote && !g_fx.hideMap && !p2_corner_text() && !player_flashed(ps))
     draw_map_shops(reinterpret_cast<int*>(ps + 0x548), y0, g_ear2.pos, g_rawAng[1]);
 
   draw_shield_cracks(ps, y0, W, h);
@@ -4995,6 +5090,24 @@ void hook_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, flo
   reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float)>(va(0x14006c680))(lc, view, visions, night, part, scale);
   if (night) night_glow(view);
 }
+// Some picture settings give the sun a brightness of their own: the AC-130's thermal picture turns it down to 0.16, which
+// leaves the snow dark and the warm things bright. The game does that for its main camera only (0x1401d83a0).
+float g_pipSun = 0.f;
+void __fastcall hook_pip_lights(uintptr_t lights, uintptr_t view) {  // 0x1401d82df, in the extra camera's 0x1401d81e0
+  if (g_split && g_pipSun > 0.f) {
+    auto set = [&](uint32_t i) {
+      for (int k = 0; k < 3; k++) *reinterpret_cast<float*>(lights + uintptr_t(i) * 0x50 + 4 + uintptr_t(k) * 4) = g_pipSun;
+    };
+    if (!at<uint8_t>(0x141888630)) {
+      const uint32_t sun = *reinterpret_cast<uint8_t*>(view + 0x16);
+      if (sun && *reinterpret_cast<uint8_t*>(lights + uintptr_t(sun) * 0x50) == 1) set(sun);
+    } else {
+      const uint32_t count = *reinterpret_cast<uint32_t*>(at<uintptr_t>(0x141887c30) + 0x28);
+      for (uint32_t i = 1; i <= count && i < 256; i++) set(i);
+    }
+  }
+  reinterpret_cast<void(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1401dabc0))(lights, view);
+}
 void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night, float part, float scale) {  // 0x14005478e
   using Grade_t = void(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, char, float, float);
   static float hurt = 0.f;
@@ -5026,6 +5139,7 @@ void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night,
     }
   }
 #endif
+  g_pipSun = *reinterpret_cast<float*>(view + 0x4f14);
   if (night) night_glow(view);
   if (g_split) *reinterpret_cast<uint8_t*>(visions + 0xe3a) = 0;  // or the game takes it for a fade of its own
 }
@@ -5034,6 +5148,7 @@ bool install_m3() {
   if (!patch_call(0x14005482c, 0x1401d5ee0, reinterpret_cast<void*>(hook_pip_staged))) logf("hidden things: FAILED");
   if (!patch_call(0x14005478e, 0x14006c680, reinterpret_cast<void*>(hook_pip_grade))) logf("hurt look: FAILED");
   if (!patch_call(0x14006b838, 0x14006c680, reinterpret_cast<void*>(hook_grade))) logf("night vision glow: FAILED");
+  if (!patch_call(0x1401d82df, 0x1401dabc0, reinterpret_cast<void*>(hook_pip_lights))) logf("sun of the extra camera: FAILED");
   static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
   g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen)));
   static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
@@ -6593,6 +6708,14 @@ void mod_command(char* line) {
     at<int>(ps + 0x14c)++;
   } else if (!strcmp(line, "!join")) {  // as after "SPLIT SCREEN" in the menu
     g_p2Joined = true;
+  } else if (!strcmp(line, "!guns")) {  // what both players carry, and whether its sight is thermal
+    for (int p = 0; p < 2 && at<uintptr_t>(0x141140c30); p++)
+      for (int i = 0; i < 15; i++) {
+        const uint32_t w = at<uint32_t>(at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8 + 0x234 + uintptr_t(i) * 4);
+        if (!(w & 0xff)) continue;
+        const uintptr_t info = at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8);
+        logf("gun p%d: %x %s thermal %d", p + 1, w, info ? at<const char*>(info) : "?", reinterpret_cast<uint8_t(__fastcall*)(uint32_t, uint8_t)>(va(0x140027100))(w, 0));
+      }
   } else if (!strcmp(line, "!slots")) {  // what is on the D-pad: type 3 is night vision
     const uintptr_t two = at<uintptr_t>(0x141140c30) ? at<uintptr_t>(0x141140c30) + 0xb0d8 : 0;
     for (int i = 0; i < 4; i++) logf("slot %d: p1 type %d, p2 type %d", i, at<int>(0x14052a084 + 0x4dc + i * 4), two ? at<int>(two + 0x4dc + i * 4) : -1);
