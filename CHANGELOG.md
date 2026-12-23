@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- The rows of the split-screen lobby (difficulty, role, ready) can be clicked with the mouse.
+
 ## v0.3.4 (2026-12-23)
 
 - With the mod installed, a single controller works everywhere again when you are not playing split screen: in the menus, in

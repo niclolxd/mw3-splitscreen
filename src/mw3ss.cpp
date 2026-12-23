@@ -6589,6 +6589,19 @@ void lobby_step(int by) {  // left and right
   if (l.row == LR_ROLE) l.role2 = !l.role2;
   if (l.row != LR_READY) l.ready[0] = l.ready[1] = false;
 }
+// Where the rows of the panel were drawn, in parts of the picture: for the mouse.
+struct { float x0, x1, y0[LR_COUNT], y1[LR_COUNT]; } g_lobbyPlace = {};
+int lobby_row_at_mouse() {
+  POINT p;
+  RECT c;
+  const HWND w = GetForegroundWindow();
+  if (!GetCursorPos(&p) || !ScreenToClient(w, &p) || !GetClientRect(w, &c) || c.right < 1 || c.bottom < 1) return -1;
+  const float x = float(p.x) / float(c.right), y = float(p.y) / float(c.bottom);
+  if (x < g_lobbyPlace.x0 || x > g_lobbyPlace.x1) return -1;
+  for (int i = 0; i < LR_COUNT; i++)
+    if (lobby_row_used(i) && y >= g_lobbyPlace.y0[i] && y < g_lobbyPlace.y1[i]) return i;
+  return -1;
+}
 bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: the game's menus do not get it
   Lobby& l = g_lobby;
   const char* top = raw_top_menu();
@@ -6614,6 +6627,14 @@ bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: 
     return false;  // the button does what "SOLO PLAY" does
   }
   if (!lobby_page()) return false;
+  if (key == 200 && l.chosen)
+    if (const int row = lobby_row_at_mouse(); row >= 0) {
+      if (!down) return true;
+      l.row = row;
+      if (row == LR_READY) l.ready[0] = !l.ready[0];
+      else lobby_step(1);
+      return true;
+    }
   if (key == 200 && down && l.chosen) {  // a click: choose another one, or a button at the bottom
     lobby_reset();
     if (!press) return false;
@@ -6752,6 +6773,9 @@ void lobby_draw() {  // under the picture of the map
       if (!lobby_row_used(i)) continue;
       const bool on = i == l.row;
       box(x0, y, w0, 28, on ? bar : head);
+      const float W = float(vid_w()), H = float(vid_h());
+      g_lobbyPlace.x0 = (left + x0 * k) / W, g_lobbyPlace.x1 = (left + (x0 + w0) * k) / W;
+      g_lobbyPlace.y0[i] = y * k / H, g_lobbyPlace.y1[i] = (y + 30) * k / H;
       if (i == LR_READY) snprintf(s, sizeof s, "%s", l.ready[0] ? "WAITING FOR PLAYER 2" : "READY UP");
       if (i == LR_SKILL) snprintf(s, sizeof s, "< %s >", skills[l.skill]);
       if (i == LR_ROLE) snprintf(s, sizeof s, "< P1 %s, P2 %s >", l.chosen->role[l.role2 ? 1 : 0], l.chosen->role[l.role2 ? 0 : 1]);
