@@ -4681,8 +4681,8 @@ void draw_subtitles() {
     const float was = scale;
     int& width = *reinterpret_cast<int*>(at<uintptr_t>(0x14062cf60) + 0x10);
     if (!g_subtitleWidth) g_subtitleWidth = width;
-    width = 495;  // clear of the D-pad
-    scale = was * 0.68f;
+    width = 443;  // clear of the D-pad
+    scale = was * 0.76f;
     // and down to the edge; in Survival armour and perks are there
     float *y = reinterpret_cast<float*>(item + 0xc), *y2 = reinterpret_cast<float*>(item + 0x20);
     const float yWas = *y, y2Was = *y2, down = g_survivalMap ? 0.f : 31.f;
