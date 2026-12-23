@@ -392,7 +392,19 @@ bool pad_init() {
 int g_p1Slot = -1;
 bool g_p1Lost = false;  // player 1's controller dropped out during a mission
 bool g_p1Keyboard = false;  // player 1 chose split screen with the keyboard or mouse and there is only one pad: it is player 2's
+#ifdef MW3SS_TEST
+XPad g_p1Fake{};
+DWORD g_p1FakeUntil = 0;
+#endif
 DWORD WINAPI p1_xget(DWORD i, XPad* out) {
+#ifdef MW3SS_TEST
+  if (i == 0 && GetTickCount() < g_p1FakeUntil) {
+    *out = g_p1Fake;
+    static DWORD packet = 0;
+    *reinterpret_cast<DWORD*>(out) = ++packet;
+    return ERROR_SUCCESS;
+  }
+#endif
   if (i == 0 && g_p1Slot >= 0 && g_xget(DWORD(g_p1Slot), out) == ERROR_SUCCESS) return ERROR_SUCCESS;
   if (i == 0 && g_p2.connected && !g_p1Keyboard) {  // nothing pressed: or IW-Pad looks for other kinds of pads and finds player 2's
     *out = XPad{};
@@ -817,7 +829,20 @@ bool hid_is_p1() {
   }
   return yes;
 }
+// A game menu has player 1's input. Looked at in every frame: while the game is paused it makes no commands, and
+// hook_create_cmd never saw the pause menu. The A that chose "Resume" was a jump then.
+uint32_t g_p1Held = 0;  // buttons kept from the game until they are up
+int g_p1HeldStance = -1;
+DWORD g_p1MenuAt = 0;   // when a menu was last open
+void p1_menu_watch() {
+  if (at<int>(0x1406e2558) != 6 || !game_menu_up()) return;
+  if (g_p1HeldStance < 0) g_p1HeldStance = at<int>(0x1406e26fc);
+  g_p1Held = ~uint32_t(0x100 | 0x200 | 0x1000);  // all but the stance
+  g_p1MenuAt = GetTickCount();
+}
+
 void pad_poll() {
+  p1_menu_watch();
   if (!g_xget) return;
   const DWORD now = GetTickCount();
   static bool iwpadOurs = false;
@@ -5045,18 +5070,13 @@ void __fastcall hook_fire(uintptr_t ent, int seed) {  // debug: shot seeds and a
 // while a menu has the input and after it closed until the button is up; the stance stays as it was.
 using CreateCmd_t = UserCmd*(__fastcall*)(UserCmd* c, int lc);
 UserCmd* __fastcall hook_create_cmd(UserCmd* out, int lc) {  // 0x14007d595
-  static uint32_t held = 0;
-  static int stance = -1;
-  static DWORD closedAt = 0;
+  uint32_t& held = g_p1Held;
+  int& stance = g_p1HeldStance;
+  DWORD& closedAt = g_p1MenuAt;
   constexpr uintptr_t kStance = 0x1406e26fc;
-  constexpr uint32_t kStanceBits = 0x100 | 0x200 | 0x1000;
-  const bool menu = g_local && at<int>(0x1406e2558) == 6 && game_menu_up();
+  p1_menu_watch();
+  const bool menu = at<int>(0x1406e2558) == 6 && game_menu_up();
   int& now = at<int>(kStance);
-  if (menu) {
-    if (stance < 0) stance = now;
-    held = ~kStanceBits;
-    closedAt = GetTickCount();
-  }
   if (stance >= 0) {
     if (GetTickCount() - closedAt < 500) now = stance;
     else stance = -1;
@@ -6310,6 +6330,14 @@ void mod_command(char* line) {
       }
   } else if (!strcmp(line, "!walklog")) {
     g_walkLog = 80;
+  } else if (!strcmp(line, "!p1pad") && arg) {  // "!p1pad BUTTONS MS": player 1's controller holds these
+    unsigned b = 0;
+    int ms = 100;
+    b = unsigned(strtoul(arg, nullptr, 16));
+    if (const char* more = strchr(arg, ' ')) ms = atoi(more);
+    g_p1Fake = XPad{};
+    g_p1Fake.buttons = WORD(b);
+    g_p1FakeUntil = GetTickCount() + DWORD(ms);
   } else if (!strcmp(line, "!p1key") && arg) {
     g_p1Key = atoi(arg);
   } else if (!strcmp(line, "!p1sel") && arg) {  // player 1 takes out a weapon they have
