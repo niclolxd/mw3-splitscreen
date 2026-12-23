@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.3.2 (2026-12-22)
 
 - **Fixed a rare crash when a match is restarted** (seen in Survival).
 - Player 1: the button for the night vision goggles always works. The game itself missed most presses at high frame rates.
