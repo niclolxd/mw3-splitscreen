@@ -3936,11 +3936,11 @@ float g_soloFade = 1.f;     // how far the ammo has faded away, as the game does
 bool g_soloLayout = false;  // IW-Pad has moved the ammo: its console style HUD is on
 void draw_p1_fov();
 char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
-  if (fov_preview()) {  // the pause menu and what the HUD shows beside it: objectives, a map, the rank
+  if (fov_preview()) {  // the pause menu and the HUD, which has darkened layers behind it
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
     const bool paused = name && !strcmp(name, "pausedmenu");
     if (paused) draw_p1_fov();
-    if (paused || dc == va(0x142605050) || (name && !strcmp(name, "objectiveinfo"))) return 0;
+    return 0;
   }
   if (!g_split && dc == va(0x14062d000)) {
     const char* name = *reinterpret_cast<const char* const*>(menu + 8);
@@ -4011,6 +4011,7 @@ void hook_draw_2d(int lc, float* org, float* axis) {
   {
     orig(lc, org, axis);
   }
+  if (fov_preview()) at<float>(0x14062d034) = 0.f;  // the blur behind an open menu; player 2's picture reads it, too
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
