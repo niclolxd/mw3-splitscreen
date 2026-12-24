@@ -1,13 +1,13 @@
 #!/bin/sh
 # test-run.sh "MAILBOX COMMANDS" [SHOT_NAME] [WAIT_S]: (re)starts MW3 with the mod on this PC, starts a local co-op
 # Spec Ops mission, sends the given mailbox commands, waits, takes a screenshot and reports whether the game is alive.
-# Dev tool: set M to the game folder; screenshots go to $SHOTS (default build/shots).
+# Dev tool, needs "sh build.sh test": set M to the game folder; screenshots go to $SHOTS (default build/shots).
 M=${M:?set M to your MW3 game folder}
 SHOTS=${SHOTS:-build/shots}
 CMDS=$1; NAME=${2:-shot}; WAIT=${3:-8}; MAP=${MAP:-so_ied_berlin}
 cd "$(dirname "$0")/.."
 powershell -NoProfile -Command "\$p=Get-Process iw5sp -ErrorAction SilentlyContinue; if(\$p){\$p.CloseMainWindow()|Out-Null; for(\$i=0;\$i -lt 20 -and -not \$p.HasExited;\$i++){Start-Sleep 1;\$p.Refresh()}}" >/dev/null
-mkdir -p "$SHOTS"; cp "${DLL:-build/mw3ss.dll}" "$M/mw3ss.dll"
+mkdir -p "$SHOTS"; cp "${DLL:-build/test/mw3ss.dll}" "$M/mw3ss.dll"
 # __iw5sp exists while the game runs; left behind by a crash it makes the next start ask about safe mode
 rm -f "$M/__iw5sp"
 (cd "$M" && ./mw3ss.exe &)

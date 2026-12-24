@@ -37,8 +37,8 @@ PLAYER 2 CONTROLS
 
 KNOWN LIMITS
 - Player 1's controller settings (sensitivity, invert, deadzone, aim assist): pause, Options, Look.
-- START opens a pause menu for either player and pauses the game for both. Player 2's look settings are kept in
-  mw3ss.cfg.
+- START opens a pause menu for either player and pauses the game for both. Player 2's look settings and both players'
+  field of view are kept in mw3ss.cfg.
 - Change the screen resolution in the main menu, not during a mission.
 - A level that uses its own picture-in-picture camera has it turned off while split screen is on.
 
@@ -46,4 +46,6 @@ FILES
   mw3ss.exe    launcher: starts the game and loads the mod
   mw3ss.dll    the split-screen mod (writes mw3ss.log in the game folder)
   iw-pad.dll   IW-Pad, controller support for player 1 (licence and source: see the IW-Pad files)
-Uninstall: run the setup again and choose Uninstall, or delete these three files.
+  mw3ss.cfg    settings
+Uninstall: run the setup again and choose Uninstall, or delete these files, mw3ss.log and noship_create_steam_appid.txt.
+If you set the launch option in Steam, clear it, too: the game does not start with it any more.

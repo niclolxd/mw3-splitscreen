@@ -4,7 +4,7 @@ Local 2-player split-screen Spec Ops and Survival for the PC version of Call of 
 64-bit Steam build (`iw5sp.exe`), for playing on a TV with two controllers (also meant for Steam Machine / SteamOS
 via Proton).
 
-**Status: early test version (0.2).** See [CHANGELOG.md](CHANGELOG.md). Working on PC:
+**Status: early test version.** See [CHANGELOG.md](CHANGELOG.md). Working on PC:
 - SPLIT SCREEN in the game's own Special Ops menu: map, difficulty, roles, both controllers and "ready" for both players;
   also for the missions that need two players
 - player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
@@ -16,7 +16,7 @@ via Proton).
 - Survival: player 2 has their own cash, wave, challenges and wave summary, can ready up (B / Circle) and use the
   armories (the shop opens in their half while player 1 plays on)
 - player 2 has first-person hands and gun with the game's own sway, bob, landing dip and reload sounds, pickup prompts, and a pause menu (START) with look sensitivity, invert look,
-  restart and quit; either player's menu pauses the game for both
+  aim assist, field of view, restart and quit; either player's menu pauses the game for both
 
 Also runs on SteamOS through Proton (tried with Survival).
 
@@ -33,10 +33,10 @@ GalvarinoDev) unmodified, for player 1's controller, with its licence and source
 
 - `src/launcher.cpp` (`mw3ss.exe`): starts `iw5sp.exe` and loads `mw3ss.dll` (and `iw-pad.dll`).
 - `src/mw3ss.cpp` (`mw3ss.dll`): hooks the game. Player 2 is the second client of the game's own Spec Ops co-op
-  mode, hosted locally with no network; its input is built from an XInput pad each server frame.
+  mode, hosted locally with no network; its input is built from a controller each server frame.
 - `FEASIBILITY.md` and `reports/` hold the reverse-engineering notes for each milestone.
 - `src/setup.cpp`: the setup program.
-- Build: `sh build.sh` (llvm-mingw). Package: `sh tools/package.sh VERSION`.
+- Build: `sh build.sh` (llvm-mingw), with test commands: `sh build.sh test`. Package: `sh tools/package.sh VERSION`.
 
 This repository holds only original code, patches and notes. It contains no game files: you need your own copy
 of Modern Warfare 3 on Steam.

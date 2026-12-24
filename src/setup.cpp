@@ -27,6 +27,18 @@ static const File kFiles[] = {{101, L"mw3ss.exe"},
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 static bool is_game(const std::wstring& dir) { return !dir.empty() && exists(dir + L"\\iw5sp.exe"); }
 
+// The mod is made for the 64 bit game that Steam has now; old copies are 32 bit.
+static bool is_64bit(const std::wstring& dir) {
+  HANDLE f = CreateFileW((dir + L"\\iw5sp.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  BYTE b[4096] = {};
+  DWORD n = 0;
+  ReadFile(f, b, sizeof b, &n, nullptr);
+  CloseHandle(f);
+  const DWORD pe = *reinterpret_cast<DWORD*>(b + 0x3c);
+  return n > 64 && pe < n - 6 && *reinterpret_cast<WORD*>(b + pe + 4) == IMAGE_FILE_MACHINE_AMD64;
+}
+
 static std::wstring find_game() {
   wchar_t steam[MAX_PATH] = L"";
   DWORD n = sizeof steam;
@@ -61,27 +73,43 @@ static std::wstring find_game() {
   return L"";
 }
 
-static bool game_running() {
+static bool game_running() {  // or the launcher: its file cannot be replaced while it runs
   HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   PROCESSENTRY32W e{};
   e.dwSize = sizeof e;
   bool on = false;
-  for (BOOL ok = Process32FirstW(s, &e); ok && !on; ok = Process32NextW(s, &e)) on = !_wcsicmp(e.szExeFile, L"iw5sp.exe");
+  for (BOOL ok = Process32FirstW(s, &e); ok && !on; ok = Process32NextW(s, &e)) on = !_wcsicmp(e.szExeFile, L"iw5sp.exe") || !_wcsicmp(e.szExeFile, L"mw3ss.exe");
   CloseHandle(s);
   return on;
 }
 
-static bool write_file(const std::wstring& path, const void* data, DWORD size) {
-  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
-  DWORD wrote = 0;
-  const bool ok = WriteFile(f, data, size, &wrote, nullptr) && wrote == size;
+// 0 or the Windows error. The old file stays until the new one is complete.
+static DWORD write_file(const std::wstring& path, const void* data, DWORD size) {
+  const std::wstring fresh = path + L".new";
+  HANDLE f = CreateFileW(fresh.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return GetLastError();
+  DWORD wrote = 0, e = 0;
+  if (!WriteFile(f, data, size, &wrote, nullptr)) e = GetLastError();
+  else if (wrote != size) e = ERROR_WRITE_FAULT;
   CloseHandle(f);
-  return ok;
+  if (!e && !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) e = GetLastError();
+  if (e) DeleteFileW(fresh.c_str());
+  return e;
+}
+static std::string installed_list(const std::wstring& dir) {  // "" when the mod was copied by hand
+  std::string list;
+  HANDLE f = CreateFileW((dir + L"\\" + kList).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return list;
+  char b[1024];
+  DWORD got = 0;
+  if (ReadFile(f, b, sizeof b, &got, nullptr)) list.assign(b, got);
+  CloseHandle(f);
+  return list;
 }
 
 static DWORD install(const std::wstring& dir) {  // 0 or the Windows error
-  const bool ours = exists(dir + L"\\" + kList) || exists(dir + L"\\mw3ss.dll");
+  const std::string before = installed_list(dir);
+  const bool ours = before.empty() ? exists(dir + L"\\mw3ss.dll") : before.find("iw-pad.dll") != std::string::npos;
   std::string list;
   for (const File& file : kFiles) {
     const std::wstring to = dir + L"\\" + file.name;
@@ -89,12 +117,11 @@ static DWORD install(const std::wstring& dir) {  // 0 or the Windows error
     HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(file.id), RT_RCDATA);
     HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
     if (!g) return ERROR_RESOURCE_DATA_NOT_FOUND;
-    if (!write_file(to, LockResource(g), SizeofResource(nullptr, r))) return GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+    if (const DWORD e = write_file(to, LockResource(g), SizeofResource(nullptr, r))) return e;
     for (const wchar_t* c = file.name; *c; c++) list += char(*c);
     list += "\r\n";
   }
-  if (!write_file(dir + L"\\" + kList, list.data(), DWORD(list.size()))) return GetLastError();
-  return 0;
+  return write_file(dir + L"\\" + kList, list.data(), DWORD(list.size()));
 }
 
 static std::wstring shortcut_path() {
@@ -117,23 +144,20 @@ static void make_shortcut(const std::wstring& dir) {
 }
 
 static DWORD uninstall(const std::wstring& dir) {
-  std::string list;
-  HANDLE f = CreateFileW((dir + L"\\" + kList).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-  if (f != INVALID_HANDLE_VALUE) {
-    list.resize(GetFileSize(f, nullptr));
-    DWORD got = 0;
-    ReadFile(f, list.data(), DWORD(list.size()), &got, nullptr);
-    list.resize(got);
-    CloseHandle(f);
-  } else {
-    list = "mw3ss.exe mw3ss.dll iw-pad.dll";  // copied by hand
-  }
+  std::string list = installed_list(dir);
+  if (list.empty()) list = "mw3ss.exe mw3ss.dll iw-pad.dll";  // copied by hand
   for (const File& file : kFiles) {  // only names this setup knows, whatever the list says
     std::string name;
     for (const wchar_t* c = file.name; *c; c++) name += char(*c);
     if (list.find(name) != std::string::npos && !DeleteFileW((dir + L"\\" + file.name).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
   }
   for (const wchar_t* n : {L"mw3ss.log", L"mw3ss.cfg", kList}) DeleteFileW((dir + L"\\" + n).c_str());
+  if (list.find("iw-pad.dll") != std::string::npos)  // ours, so are its logs
+    for (const wchar_t* n : {L"iw-pad.log", L"iw-pad.old.log"}) DeleteFileW((dir + L"\\" + n).c_str());
+  // The launcher makes this one, empty; with it the game started outside Steam does not go back to Steam.
+  const std::wstring mark = dir + L"\\noship_create_steam_appid.txt";
+  WIN32_FILE_ATTRIBUTE_DATA a{};
+  if (GetFileAttributesExW(mark.c_str(), GetFileExInfoStandard, &a) && !a.nFileSizeLow && !a.nFileSizeHigh) DeleteFileW(mark.c_str());
   DeleteFileW(shortcut_path().c_str());
   return 0;
 }
@@ -168,6 +192,7 @@ static std::wstring pick_folder() {
     wchar_t* p = nullptr;
     if (item->GetDisplayName(SIGDN_FILESYSPATH, &p) == S_OK) {
       out = p;
+      if (!out.empty() && out.back() == L'\\') out.pop_back();  // a whole drive
       CoTaskMemFree(p);
     }
     item->Release();
@@ -201,10 +226,12 @@ static std::wstring error_text(DWORD e) {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);  // nothing from the folder of downloads, above all not as administrator
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (argc == 3 && (!wcscmp(argv[1], L"/install") || !wcscmp(argv[1], L"/uninstall"))) {
     if (!is_game(argv[2])) return ERROR_PATH_NOT_FOUND;
+    if (argv[1][1] == L'i' && !is_64bit(argv[2])) return ERROR_BAD_EXE_FORMAT;
     if (game_running()) return ERROR_BUSY;
     return int(argv[1][1] == L'i' ? install(argv[2]) : uninstall(argv[2]));
   }
@@ -212,7 +239,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   std::wstring dir = find_game();
   BOOL shortcut = TRUE;
   for (;;) {
-    const bool have = is_game(dir), old = have && exists(dir + L"\\mw3ss.dll");
+    const bool have = is_game(dir), old = have && (exists(dir + L"\\mw3ss.dll") || exists(dir + L"\\mw3ss.exe") || exists(dir + L"\\" + kList));  // a virus scanner may have taken one
     std::vector<TASKDIALOG_BUTTON> b;
     if (have) b.push_back({10, old ? L"Update\nInstall this version over the one that is there" : L"Install\nPuts the mod and IW-Pad (controller support) into the game's folder"});
     b.push_back({11, have ? L"Choose another folder" : L"Choose the game's folder"});
@@ -232,6 +259,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       ask(L"The game is running", L"Close Modern Warfare 3 first, then try again.", {}, nullptr, nullptr, TD_WARNING_ICON);
       continue;
     }
+    if (hit == 10 && !is_64bit(dir)) {
+      ask(L"This is another version of the game", L"The mod needs the 64 bit Modern Warfare 3 from Steam. Let Steam check the game's files (right-click the game, Properties, Installed Files), then try again.", {}, nullptr, nullptr, TD_WARNING_ICON);
+      continue;
+    }
     DWORD e = hit == 10 ? install(dir) : uninstall(dir);
     if (e == ERROR_ACCESS_DENIED) e = elevated(hit == 10 ? L"/install" : L"/uninstall", dir);
     if (e) {
@@ -240,7 +271,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     if (hit == 12) {
       DeleteFileW(shortcut_path().c_str());
-      ask(L"Uninstalled", L"The mod is gone. Start the game with Steam as before.", {}, nullptr, nullptr, TD_INFORMATION_ICON);
+      ask(L"Uninstalled", L"The mod is gone. Start the game with Steam as before.\n\nDid you put mw3ss.exe into the game's launch options in Steam? Then clear them, or the game does not start any more.", {}, nullptr, nullptr, TD_INFORMATION_ICON);
       return 0;
     }
     if (shortcut) make_shortcut(dir);

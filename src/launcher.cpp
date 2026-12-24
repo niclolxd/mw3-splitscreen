@@ -38,19 +38,61 @@ static bool game_running() {
   return on;
 }
 
+// "Set Optimal Settings?" comes up after a change of the PC (another graphics card), in a window no controller can answer. No
+// keeps the settings. Its title is in the language of the game: from localization.txt. The same after an update of the game.
+static std::string g_titles[2] = {"Set Optimal Settings?", "Recommended Settings Updated"};
+static void read_titles(const std::wstring& dir) {
+  HANDLE f = CreateFileW((dir + L"localization.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  std::string s(65536, '\0');
+  DWORD n = 0;
+  if (!ReadFile(f, s.data(), DWORD(s.size()), &n, nullptr)) n = 0;
+  CloseHandle(f);
+  s.resize(n);
+  static const char* const keys[2] = {"WIN_COMPUTER_CHANGE_TITLE", "WIN_CONFIGURE_UPDATED_TITLE"};
+  for (int i = 0; i < 2; i++) {
+    const size_t k = s.find(keys[i]), a = k == std::string::npos ? k : s.find('"', k), b = a == std::string::npos ? a : s.find('"', a + 1);
+    if (b != std::string::npos && b > a + 1 && b - a < 80) g_titles[i] = s.substr(a + 1, b - a - 1);
+  }
+}
+static BOOL CALLBACK say_no(HWND h, LPARAM pid) {
+  DWORD p = 0;
+  wchar_t kind[16];
+  char title[80];
+  GetWindowThreadProcessId(h, &p);
+  if (p != DWORD(pid) || !GetClassNameW(h, kind, 16) || wcscmp(kind, L"#32770")) return TRUE;
+  if (GetWindowTextA(h, title, 80) && (title == g_titles[0] || title == g_titles[1])) PostMessageW(h, WM_COMMAND, IDNO, 0);
+  return TRUE;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   std::wstring dir = self;
   dir.resize(dir.find_last_of(L"\\/") + 1);
   const std::wstring exe = dir + L"iw5sp.exe";
+  if (!exists(exe)) {  // before anything is written into a folder that is not the game's
+    MessageBoxW(nullptr, L"iw5sp.exe is not in this folder.\n\nPut mw3ss.exe, mw3ss.dll and iw-pad.dll into the folder of Modern Warfare 3 (Steam: right-click the game, Manage, Browse local files).", L"MW3 split-screen", MB_ICONERROR);
+    return 1;
+  }
+  if (!exists(dir + L"mw3ss.dll")) {
+    MessageBoxW(nullptr, L"mw3ss.dll is missing beside mw3ss.exe. If a virus scanner took it away, allow it there and install the mod again.", L"MW3 split-screen", MB_ICONERROR);
+    return 1;
+  }
+  for (int i = 0; game_running(); i++) {  // just closed, it needs a moment to go
+    if (i == 20) {
+      MessageBoxW(nullptr, L"Modern Warfare 3 is already running. Close it first, then start it with mw3ss.exe.", L"MW3 split-screen", MB_ICONERROR);
+      return 1;
+    }
+    Sleep(250);
+  }
   // iw5sp.exe deletes steam_appid.txt at startup and only rewrites it when this file exists; without it, a game
   // started outside Steam restarts itself through Steam, without our DLL.
   CloseHandle(CreateFileW((dir + L"noship_create_steam_appid.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
 
   // The game leaves this file behind when it did not close by itself, and then asks about "safe mode" in a window that a
   // controller cannot answer.
-  if (!game_running()) DeleteFileW((dir + L"__iw5sp").c_str());
+  DeleteFileW((dir + L"__iw5sp").c_str());
 
   const wchar_t* args = GetCommandLineW();
   const bool quoted = *args == L'"';
@@ -91,6 +133,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   } else if (!ok) {
     fail(L"Loading mw3ss.dll");
   }
+  read_titles(dir);
+  for (int i = 0; ok && i < 40 && WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT; i++) EnumWindows(say_no, LPARAM(pi.dwProcessId));
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return ok ? 0 : 1;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # package.sh VERSION: builds the mod and makes build/release/mw3-splitscreen-VERSION.zip, one download with everything
 # needed in the game folder. IW-Pad (controller support for player 1, GPLv3, by GalvarinoDev) is included unmodified as
-# a separate program, with its licence and a link to its source.
+# a separate program, with its licence and a link to its source. Stops when test commands or private paths are inside.
 set -e
 VER=${1:?usage: package.sh VERSION}
 IWPAD_VER=v0.1.3
@@ -38,4 +38,8 @@ cp "$R/mw3ss.exe" "$R/mw3ss.dll" "$R/iw-pad.dll" "$R/README.txt" "$R/third-party
 (cd "$S" && "$BIN/x86_64-w64-mingw32-windres.exe" setup.rc -o setup.o)
 "$BIN/x86_64-w64-mingw32-clang++" -std=c++20 -O2 -Wall -static -s -mwindows -municode "-DSETUP_VERSION=L\"$VER\"" \
   -o "build/release/mw3-splitscreen-setup-$VER.exe" src/setup.cpp "$S/setup.o" -lcomctl32 -lshell32 -lole32 -luuid -ladvapi32
+for f in "$R/mw3ss.dll" "$R/mw3ss.exe" "build/release/mw3-splitscreen-setup-$VER.exe"; do
+  if tr -d '\000' < "$f" | grep -aqE 'mw3ss_cmd|!pad|!start|!god|[Uu]sers[/\\]'; then echo "NOT FOR RELEASE: $f"; exit 1; fi
+done
+echo "checked: no test commands, no private paths"
 ls -la build/release/
