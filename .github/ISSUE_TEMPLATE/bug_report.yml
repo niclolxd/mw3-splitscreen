@@ -1,0 +1,45 @@
+name: Bug report
+description: Something does not work as it should
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everything here is public: please leave out names, e-mail addresses and the like. Not every report gets an answer.
+  - type: input
+    id: version
+    attributes:
+      label: Version of the mod
+      placeholder: "for example v0.3.7"
+    validations:
+      required: true
+  - type: input
+    id: mission
+    attributes:
+      label: Mission or menu
+      placeholder: "for example Survival on Dome, wave 6"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and to which player?
+      description: What did you do just before, and does it happen every time?
+    validations:
+      required: true
+  - type: input
+    id: pads
+    attributes:
+      label: Controllers
+      placeholder: "for example player 1 Xbox, player 2 PS5 by cable"
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Steam Deck, Steam Machine or other Linux
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Drag the file mw3ss.log from the game folder in here, before you start the game again. It is written anew every time.
