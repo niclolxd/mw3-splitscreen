@@ -721,6 +721,8 @@ void shop_send_replies();
 bool shop_take_reply(const char* text);
 extern int g_menuFull;
 
+// Where player 1's half is: 0 top, 1 bottom, 2 left, 3 right. Player 2 has the other one.
+int g_place = 0;
 void settings_load() {
   char path[MAX_PATH];
   snprintf(path, sizeof path, "%smw3ss.cfg", g_dir);
@@ -730,6 +732,7 @@ void settings_load() {
   int v;
   while (fscanf(f, "%31s %d", key, &v) == 2) {
     if (!strcmp(key, "p2_sensitivity") && v >= 1 && v <= 10) g_p2Sens = v;
+    if (!strcmp(key, "player1_half") && v >= 0 && v <= 3) g_place = v;  // 0 top, 1 bottom, 2 left, 3 right
     if (!strcmp(key, "p1_fov") && v >= 65 && v <= 90) g_fov[0] = v;
     if (!strcmp(key, "p2_fov") && v >= 65 && v <= 90) g_fov[1] = v;
     if (!strcmp(key, "p2_invert")) g_p2Invert = v != 0;
@@ -746,7 +749,7 @@ void settings_save() {
     logf("cannot write mw3ss.cfg");
     return;
   }
-  fprintf(f, "p2_sensitivity %d\np2_invert %d\np2_aim_assist %d\np1_fov %d\np2_fov %d\n", g_p2Sens, g_p2Invert ? 1 : 0, g_aimAssist ? 1 : 0, g_fov[0], g_fov[1]);
+  fprintf(f, "p2_sensitivity %d\np2_invert %d\np2_aim_assist %d\np1_fov %d\np2_fov %d\nplayer1_half %d\n", g_p2Sens, g_p2Invert ? 1 : 0, g_aimAssist ? 1 : 0, g_fov[0], g_fov[1], g_place);
   fclose(f);
 }
 
@@ -1866,6 +1869,20 @@ bool g_viewportSaved = false;
 
 int vid_w() { return at<int>(0x14064fe4c); }
 int vid_h() { return at<int>(0x14064fe50); }
+bool side_by_side() { return g_place >= 2; }
+struct Half { int x, y, w, h; };
+extern const Half* g_half;
+Half half_of(int player) {
+  const bool second = (player == 2) != (g_place & 1);  // the lower or the right one
+  const int w = vid_w(), h = vid_h();
+  if (side_by_side()) return {second ? w / 2 : 0, 0, second ? w - w / 2 : w / 2, h};
+  return {0, second ? h / 2 : 0, w, second ? h - h / 2 : h / 2};
+}
+// A half as high as the screen is narrow: with the usual height of the view one would see little to the left and right. A bit more of both.
+void half_view(const Half& r, float* tx, float* ty) {  // from the view of the whole screen
+  const float part = *tx * (side_by_side() ? 1.25f : 1.f) / float(vid_w());
+  *tx = part * float(r.w), *ty = part * float(r.h);
+}
 
 // When the extra camera's picture is copied to the screen (0x14018bbc0, and 0x14018b960 with blur) the engine trims a few
 // pixels off every edge and stretches the rest over the gap, so player 2 looked ~3% wider and ~7% taller than player 1.
@@ -3138,9 +3155,10 @@ void hook_pip_viewport(int lc) {  // 0x14005437e: viewport from the script's PiP
   if (g_split) pip_follow();
   reinterpret_cast<IntFn_t>(va(0x140054a00))(lc);
   if (!g_split) return;
-  const int w = vid_w(), h = vid_h();
+  const Half r = half_of(2);
+  const int w = r.w, h = r.h;
   int* vp = reinterpret_cast<int*>(va(0x14054de30));
-  vp[0] = 0; vp[1] = h / 2; vp[2] = w; vp[3] = h - h / 2;
+  memcpy(vp, &r, sizeof r);
   static bool logged = false;
   if (!logged) {
     logged = true;
@@ -3239,11 +3257,14 @@ void hook_pip_fov(float fov, float aspect, float* tx, float* ty) {  // 0x1400546
   }
   if (g_camTest) {
     *tx = at<float>(0x140534e58);
+    *ty = at<float>(0x140534e5c);
+    g_p2TanX = *tx, g_p2TanY = *ty;
+    return;
   } else {
     float unused;
     reinterpret_cast<CalcFovTan_t>(va(0x1402bbf30))(p2_fov(), g_aspect, tx, &unused);
   }
-  *ty = *tx * float(vid_h() - vid_h() / 2) / float(vid_w());
+  half_view(half_of(2), tx, ty);
   g_p2TanY = *ty;
   g_p2TanX = *tx;
 }
@@ -3856,7 +3877,8 @@ void hook_draw_active_frame(int lc, int a2, int a3, int drawType) {
     return;
   }
   int* vp = reinterpret_cast<int*>(va(0x14054de30));
-  vp[0] = 0; vp[1] = 0; vp[2] = vid_w(); vp[3] = vid_h() / 2;
+  const Half mine = half_of(1);
+  memcpy(vp, &mine, sizeof mine);
   if (g_splitMode >= 2) {
     pip_setup();
     if (at<uint8_t>(0x14054ce60)) drawType = 1;  // what SCR passes when an extra camera follows
@@ -3877,13 +3899,20 @@ void hook_calc_fov(int lc) {
   if (own) game = was;
   if (g_split && g_pass == 1) {
     float* tan = reinterpret_cast<float*>(va(0x140534e58));
-    tan[1] = tan[0] * (vid_h() / 2) / vid_w();
+    half_view(half_of(1), tan, tan + 1);
   }
 }
 
 // The 2D area of one half of the screen. The game keeps the HUD inside a TV safe area (two pairs of dvars, 5-7% from
 // the edges); in a half-height picture that looks lost in the middle, so a 24 pixel margin is used instead.
-void half_placement(uint8_t* out) {
+void even_units(float* p) {
+  if (p[0] >= p[1]) return;
+  const float by = p[1] / p[0];
+  p[0] = p[1], p[4] = p[5];
+  for (const int i : {0xa, 0xc, 0x12, 0x14}) p[i] /= by;  // left and right edge
+}
+void half_placement(uint8_t* out, int player, bool own = false) {  // own: drawn inside the view of the half, which starts at its corner
+  const Half r = half_of(player);
   float *safe[4], was[4];
   for (int i = 0; i < 4; i++) {
     static const uintptr_t dvars[4] = {0x1407172a0, 0x1407172a8, 0x1407172b0, 0x1407172b8};  // horizontal, vertical, x2
@@ -3891,7 +3920,7 @@ void half_placement(uint8_t* out) {
     was[i] = *safe[i];
     *safe[i] = 1.f - 48.f * hud_k() / (i & 1 ? vid_h() : vid_w());
   }
-  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(vid_w()), float(vid_h() / 2), vid_w(), vid_h(), 0);
+  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(r.w), float(r.h), vid_w(), vid_h(), 0);
   for (int i = 0; i < 4; i++) *safe[i] = was[i];
   // the game measures the bottom margin from the full screen: give the half its own, clear of the health bar
   float* p = reinterpret_cast<float*>(out);
@@ -3899,6 +3928,33 @@ void half_placement(uint8_t* out) {
   p[0x19] -= 14.f * hud_k();
   p[0xd] -= 14.f * hud_k() * p[5];
   p[0x15] -= 14.f * hud_k() * p[5];
+  if (side_by_side()) {
+    // Narrower than 4:3 the game squeezes everything. And as large as in halves one above the other: not twice that.
+    even_units(p);
+    for (const int i : {0, 1}) p[i] /= 2;
+    for (const int i : {4, 5, 0xa, 0xb, 0xc, 0xd, 0x12, 0x13, 0x14, 0x15}) p[i] *= 2;
+    p[0x1a] = (float(r.w) - 640.f * p[0]) / 2;
+  }
+  if (own) return;
+  // The origin of the area is ignored by the game: the middle (width and height, of which it takes the half) and the edges are moved.
+  p[8] += 2.f * float(r.x), p[9] += 2.f * float(r.y);
+  for (const int i : {0xe, 0x10, 0x16, 0x18}) p[i] += float(r.x);
+  for (const int i : {0xf, 0x11, 0x17, 0x19}) p[i] += float(r.y);
+}
+// Things without an anchor (raw, or for the whole screen) do not follow: how far to move them, in their own units.
+float half_shift(const float* p, int align, int from, int axis) {  // axis 0: x, 1: y
+  return align == 0 ? float(from) / p[axis] : align == 4 ? float(from) / p[2 + axis] : align == 5 ? float(from) : align == 6 ? float(from) / p[4 + axis] : 0.f;
+}
+void move_hud_items(uintptr_t list, const uint8_t* place, const Half& r) {
+  const float* p = reinterpret_cast<const float*>(place);
+  for (int i = 0; i < 256; i++, list += 0xa8) {
+    int* e = reinterpret_cast<int*>(list);
+    if (!e[0]) break;
+    if (e[0] == 13) continue;  // a marker in the world: x, y, z are world coordinates
+    float* q = reinterpret_cast<float*>(e);
+    q[1] += half_shift(p, e[11] >> 4 & 0xf, r.x, 0), q[2] += half_shift(p, e[11] & 0xf, r.y, 1);
+    q[24] += half_shift(p, e[27] >> 4 & 0xf, r.x, 0), q[25] += half_shift(p, e[27] & 0xf, r.y, 1);  // where it is moving from
+  }
 }
 
 // Revive marker: the script keeps an icon attached to the partner and gives it the revive picture when they go down,
@@ -4003,14 +4059,12 @@ void hook_draw_2d(int lc, float* org, float* axis) {
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
   if (g_local && at<uintptr_t>(0x141140c30))
     show_revive_icon(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 1, at<uintptr_t>(0x141140c30) + 0xb0d8);
-  half_placement(top);
+  half_placement(top, 1, true);
   for (int i = 0; i < 3; i++) {
     memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), top, 0x70);
   }
-  {
-    orig(lc, org, axis);
-  }
+  orig(lc, org, axis);
   if (fov_preview()) at<float>(0x14062d034) = 0.f;  // the blur behind an open menu; player 2's picture reads it, too
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
@@ -4026,8 +4080,12 @@ using FindAsset_t = void* (*)(int type, const char* name, int allowDefault);
 // Sizes of this mod's own HUD are for a 720 lines high picture; this makes them fit any other.
 float hud_k() { return float(vid_h()) / 720.f; }
 
+float g_ox = 0;  // left edge of the half the mod draws into: x counts from there, y from the top of the screen
+void draw_pic(float x, float y, float w, float h, float u, float v, float u2, float v2, const float* rgba, void* material) {
+  reinterpret_cast<DrawPic_t>(va(0x1401d2090))(g_ox + x, y, w, h, u, v, u2, v2, rgba, material);
+}
 void hud_rect(float x, float y, float w, float h, const float* rgba) {
-  reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
+  draw_pic(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
 }
 
 void* hud_font() {
@@ -4038,7 +4096,7 @@ void* hud_font() {
 
 void hud_text(const char* s, float x, float y, float scale, const float* rgba, bool alignRight = false) {
   if (alignRight) x -= float(strlen(s)) * 21.f * scale;  // rough width; the font has no cheap measure call here
-  reinterpret_cast<DrawText_t>(va(0x1401d2520))(s, 0x7fffffff, hud_font(), x, y, scale, scale, 0.f, rgba, 3);
+  reinterpret_cast<DrawText_t>(va(0x1401d2520))(s, 0x7fffffff, hud_font(), g_ox + x, y, scale, scale, 0.f, rgba, 3);
 }
 
 // "iw5_acr_sp" -> "ACR"
@@ -4078,7 +4136,7 @@ void draw_pickup_picture(uintptr_t ps, float left, float middle, float k) {
   const int shape = at<uintptr_t>(def + 0x328) ? at<int>(def + 0x330) : at<uintptr_t>(def + 0x318) ? at<int>(def + 0x320) : 0;
   const float width = (shape ? 64.f : 32.f) * k, height = (shape == 2 ? 16.f : 32.f) * k;
   const float white[4] = {1, 1, 1, 0.9f};
-  reinterpret_cast<DrawPic_t>(va(0x1401d2090))(left, middle - height / 2, width, height, 0, 0, 1, 1, white, icon);
+  draw_pic(left, middle - height / 2, width, height, 0, 0, 1, 1, white, icon);
 }
 
 // Survival's shops open with a press; everything else keeps the game's hold. The prompt says so.
@@ -4192,10 +4250,15 @@ void draw_p2_crosshair(uintptr_t ps) {
   *reinterpret_cast<float*>(cgPs + 0x33c) = g_spreadNow;
   const float savedTan = at<float>(0x140534e5c);
   at<float>(0x140534e5c) = g_p2TanY;
-  const float top = float(vid_h() / 2);
-  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(half, 0.f, top, float(vid_w()), float(vid_h()) - top, vid_w(), vid_h(), 0);
-  // centred items sit at height field (+0x24) / 2 and ignore the area's own top: make that the middle of the bottom half
-  reinterpret_cast<float*>(half)[9] = 2.f * top + float(vid_h()) - top;
+  const Half r = half_of(2);
+  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(half, float(r.x), float(r.y), float(r.w), float(r.h), vid_w(), vid_h(), 0);
+  // centred items sit at height field (+0x24) / 2 and ignore the area's own top: make that the middle of the half; the width likewise
+  reinterpret_cast<float*>(half)[8] = float(2 * r.x + r.w);
+  reinterpret_cast<float*>(half)[9] = float(2 * r.y + r.h);
+  if (side_by_side()) {
+    even_units(reinterpret_cast<float*>(half));
+    reinterpret_cast<float*>(half)[0x1a] = float(r.x) + (float(r.w) - 640.f * reinterpret_cast<float*>(half)[0]) / 2;
+  }
   for (int i = 0; i < 3; i++) {
     memcpy(savedPlace[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
@@ -4204,7 +4267,7 @@ void draw_p2_crosshair(uintptr_t ps) {
   if (ads >= 1.f || !arms) {
     // the scope picture only; the black around it goes to the edges of the whole screen (0x14003e410): kept to this half
     using Clip_t = void(__fastcall*)(int x, int y, int w, int h);
-    reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, vid_h() / 2, vid_w(), vid_h() - vid_h() / 2);
+    reinterpret_cast<Clip_t>(va(0x1401d2a30))(r.x, r.y, r.w, r.h);
     reinterpret_cast<float(__fastcall*)(int)>(va(0x14003eb50))(0);
     reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, 0, vid_w(), vid_h());
   } else {
@@ -4257,7 +4320,7 @@ void draw_grenades(uintptr_t ps, float right, float bottom) {
     const float on[4] = {1, 1, 1, 0.9f}, empty[4] = {1, 0.35f, 0.3f, 0.5f};
     const float* c = count > 0 ? on : empty;
     if (void* icon = *reinterpret_cast<void**>(d + 0x318))
-      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, bottom - size, size, size, 0, 0, 1, 1, c, icon);
+      draw_pic(x, bottom - size, size, size, 0, 0, 1, 1, c, icon);
     char n[16];
     snprintf(n, sizeof n, "%d", count);
     hud_text(n, x + size + 4 * k, bottom - 6 * k, 0.4f * k, c);
@@ -4314,7 +4377,7 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
     if (special[i]) {
       const float p = 29.f * f, off = 13.f * f;
       const float x = dx[i] < 0 ? cx - off - p : dx[i] > 0 ? cx + off : cx - p / 2, y = dy[i] < 0 ? cy - off - p : dy[i] > 0 ? cy + off : cy - p / 2;
-      reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, p, p, 0, 0, 1, 1, goggles[i] && gogglesOn ? sel : normal, special[i]);
+      draw_pic(x, y, p, p, 0, 0, 1, 1, goggles[i] && gogglesOn ? sel : normal, special[i]);
       continue;
     }
     if (!w) continue;
@@ -4328,7 +4391,7 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
     const float h = (wide ? 22.f : 29.f) * f, width = (wide ? 44.f : 29.f) * f, off = 13.f * f;
     const float x = dx[i] < 0 ? cx - off - width : dx[i] > 0 ? cx + off : cx - width / 2;
     const float y = dy[i] < 0 ? cy - off - h : dy[i] > 0 ? cy + off : cy - h / 2;
-    if (icon) reinterpret_cast<DrawPic_t>(va(0x1401d2090))(x, y, width, h, 0, 0, 1, 1, c, icon);
+    if (icon) draw_pic(x, y, width, h, 0, 0, 1, 1, c, icon);
     if (missile) continue;
     char n[16];
     snprintf(n, sizeof n, "%d", ammo);
@@ -4602,7 +4665,7 @@ const char* p2_mark_of(const char* binding) {
     if (!strncmp(binding, n.start, strlen(n.start))) return button_mark(n.xbox, g_p2.index < 0 && !g_p2.fake);
   return nullptr;
 }
-extern float g_halfTop;
+
 uint8_t g_hudData[0x1ffc];     // player 1's own data while player 2's HUD is drawn: see ShopData
 bool g_hudDataOut = false;
 void p2_hud_data_back() {
@@ -4738,7 +4801,8 @@ void paint_p2_hud_menus() {
     at<int>(s.at) = s.now;
   }
   if (stun) at<uintptr_t>(0x1405469a0) = stun;
-  g_halfTop = float(vid_h() / 2);
+  const Half half2 = half_of(2);
+  g_half = &half2;
   const bool corner = p2_corner_text();
   for (int i = 0; i < count; i++) {
     const uintptr_t menu = at<uintptr_t>(dc + 0x38 + uintptr_t(i) * 8);
@@ -4751,14 +4815,14 @@ void paint_p2_hud_menus() {
         // boxes of targets above player 2's picture would land in player 1's: drawing is limited to the half meanwhile
         const bool boxes = !strcmp(name, "vehiclehud");
         using Clip_t = void(__fastcall*)(int x, int y, int w, int h);
-        if (boxes) reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, vid_h() / 2, vid_w(), vid_h() - vid_h() / 2);
+        if (boxes) reinterpret_cast<Clip_t>(va(0x1401d2a30))(half2.x, half2.y, half2.w, half2.h);
         if (boxes) at<uint8_t>(0x14054ce60) = 0;
         reinterpret_cast<char(__fastcall*)(uintptr_t, uintptr_t)>(va(0x1402abb70))(va(dc), menu);
         at<uint8_t>(0x14054ce60) = extra;
         if (boxes) reinterpret_cast<Clip_t>(va(0x1401d2a30))(0, 0, vid_w(), vid_h());
       }
   }
-  g_halfTop = 0.f;
+  g_half = nullptr;
   g_p2Hint = {at<int>(0x140539e68), at<int>(0x140539e6c), at<int>(0x140539e70)};  // the game ends them itself
   for (const auto& s : swaps) at<int>(s.at) = s.was;
   at<uintptr_t>(0x1405469a0) = stunWas;
@@ -4810,12 +4874,13 @@ void draw_p2_grain(int which, float alpha) {
   }
   static uint32_t seed = 1;
   seed = seed * 1664525u + 1013904223u;
-  const float W = float(vid_w()), y0 = float(vid_h() / 2), h = float(vid_h()) - y0, size = g_grain[1] * hud_k() / 1.5f;
+  const Half r = half_of(2);
+  const float W = float(r.w), y0 = float(r.y), h = float(r.h), size = g_grain[1] * hud_k() / 1.5f;
   const float u = float(seed >> 24) / 256.f, v = float((seed >> 16) & 255) / 256.f;
   alpha *= g_grain[0];
   const float c[4] = {1, 1, 1, alpha > 1.f ? 1.f : alpha};
   reinterpret_cast<void (*)(float, float, float, float, float, float, float, float, const float*, void*)>(va(0x1401d2090))(
-      0, y0, W, h, u, v, u + W / (size * 3.f), v + h / size, c, mine);
+      float(r.x), y0, W, h, u, v, u + W / (size * 3.f), v + h / size, c, mine);
 }
 
 // The mission explains the AC-130 (zoom, weapons, enhanced imaging) to player 1 only. As the gunner player 2 gets the same
@@ -4885,19 +4950,13 @@ void draw_p2_script_hud(uintptr_t ps) {
 
   // The area is the bottom half. Its own top is ignored by the game, so shift the anchors (top and bottom safe edges,
   // centre) and, for items without an anchor (vertical modes 0 and 4..6: raw or full-screen), the items themselves.
-  const float top = float(vid_h() / 2);
-  half_placement(half);
-  float* p = reinterpret_cast<float*>(half);
-  p[9] += 2.f * top;
-  for (const int i : {0xf, 0x11, 0x17, 0x19}) p[i] += top;
+  const Half r = half_of(2);
+  half_placement(half, 2);
+  const float* p = reinterpret_cast<const float*>(half);
   for (int i = 0; i < 3; i++) {
     memcpy(savedPlace[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
   }
-  auto shift = [&](int align) {
-    const int v = align & 0xf;
-    return v == 0 ? top / p[1] : v == 4 ? top / p[3] : v == 5 ? top : v == 6 ? top / p[5] : 0.f;
-  };
   for (int i = 0; i < 256; i++) {
     int* e = reinterpret_cast<int*>(cgPs + kHudOffset + i * kHudSize);
     if (!e[0]) break;
@@ -4919,19 +4978,17 @@ void draw_p2_script_hud(uintptr_t ps) {
           break;
         }
     }
-    float* q = reinterpret_cast<float*>(e);
-    q[2] += shift(e[11]);
-    q[25] += shift(e[27]);  // where it is moving from
   }
+  move_hud_items(reinterpret_cast<uintptr_t>(cgPs) + kHudOffset, half, r);
 
   memcpy(savedView, view, sizeof savedView);
   int* vp = reinterpret_cast<int*>(view);
-  vp[0] = 0; vp[1] = int(top); vp[2] = vid_w(); vp[3] = vid_h() - int(top);
+  memcpy(vp, &r, sizeof r);
   float* fv = reinterpret_cast<float*>(view);
-  fv[4] = g_p2TanX;
+  fv[4] = g_p2TanX * p[8] / float(r.w);
   // The height field of the area was raised to move the centre down (above), and markers use it as their vertical
   // scale: widen the view angle by the same factor so they land where they should.
-  fv[5] = g_p2TanY * p[9] / float(vid_h() - vid_h() / 2);
+  fv[5] = g_p2TanY * p[9] / float(r.h);
   memcpy(fv + 6, g_ear2.pos, 12);
   memcpy(fv + 9, g_ear2.axis, 36);
 
@@ -5135,30 +5192,32 @@ void draw_map_shops(const int* list, float top, const float eye[3], float yaw) {
       y *= lim / m;
     }
     const float w = 14 * k, white[4] = {1, 1, 1, 1};
-    reinterpret_cast<DrawPic_t>(va(0x1401d2090))(cx + x - w / 2, cy + y - w / 2, w, w, 0, 0, 1, 1, white, icon);
+    draw_pic(cx + x - w / 2, cy + y - w / 2, w, w, 0, 0, 1, 1, white, icon);
   }
 }
 
 // "P1" / "P2" above the partner's head, in each player's half. Small, one colour per player, seen through walls so the
 // two can find each other; fainter when the partner is close.
 void draw_partner_tag(const char* text, const float* rgb, const float head[3], const float eye[3], const float axis[9], float tanX,
-                      float tanY, float top) {
+                      float tanY, const Half& r) {
   float d[3], v[3] = {};
   for (int i = 0; i < 3; i++) d[i] = head[i] - eye[i];
   for (int r = 0; r < 3; r++)
     for (int i = 0; i < 3; i++) v[r] += d[i] * axis[r * 3 + i];  // forward, left, up
   if (v[0] < 20.f || tanX <= 0 || tanY <= 0) return;
-  const float w = float(vid_w()), h = float(vid_h() / 2);
+  const float w = float(r.w), h = float(r.h), top = float(r.y);
   const float nx = -v[1] / v[0] / tanX, ny = -v[2] / v[0] / tanY;
   if (nx < -0.97f || nx > 0.97f || ny < -0.93f || ny > 0.95f) return;
+  g_ox = float(r.x);
   const float scale = 0.32f * hud_k(), x = (nx + 1) * 0.5f * w, y = top + (ny + 1) * 0.5f * h;
   const float near01 = v[0] < 150.f ? v[0] / 150.f : 1.f;
   const float c[4] = {rgb[0], rgb[1], rgb[2], 0.35f + 0.5f * near01};
   hud_text(text, x - hud_width(text, scale) / 2, y, scale, c);
+  g_ox = 0;
 }
 
 bool player_flashed(uintptr_t ps);
-void draw_partner_tags(uintptr_t ps2, float top) {
+void draw_partner_tags(uintptr_t ps2) {
   static const float blue[3] = {0.5f, 0.8f, 1.f}, orange[3] = {1.f, 0.72f, 0.3f};
   const uintptr_t ps1 = at<uintptr_t>(0x141140c30);  // the server's state of player 1
   float head[3];
@@ -5166,12 +5225,12 @@ void draw_partner_tags(uintptr_t ps2, float top) {
     for (int i = 0; i < 3; i++) head[i] = at<float>(0x14054ea00 + 0x1a8 + 0x18 + i * 4);  // as drawn in player 1's view
     head[2] += at<float>(ps2 + 0x11c) + 16.f;
     draw_partner_tag("P2", orange, head, reinterpret_cast<float*>(va(0x140534e60)), reinterpret_cast<float*>(va(0x140534e6c)),
-                     at<float>(0x140534e58), at<float>(0x140534e5c), 0);
+                     at<float>(0x140534e58), at<float>(0x140534e5c), half_of(1));
   }
   if (g_ear2Valid && !shop_on_top() && !player_flashed(ps2) && at<int>(ps1 + 0x160) > 0) {
     for (int i = 0; i < 3; i++) head[i] = at<float>(0x14052a084 + 0x1c + i * 4);
     head[2] += at<float>(0x14052a084 + 0x11c) + 16.f;
-    draw_partner_tag("P1", blue, head, g_ear2.pos, g_ear2.axis, g_p2TanX, g_p2TanY, top);
+    draw_partner_tag("P1", blue, head, g_ear2.pos, g_ear2.axis, g_p2TanX, g_p2TanY, half_of(2));
   }
 }
 
@@ -5187,7 +5246,7 @@ void draw_aim_dot(float top) {
   for (int r = 0; r < 3; r++)
     for (int i = 0; i < 3; i++) v[r] += d[i] * g_ear2.axis[r * 3 + i];
   if (v[0] < 10) return;
-  const float w = float(vid_w()), h = float(vid_h() / 2);
+  const float w = float(half_of(2).w), h = float(half_of(2).h);
   const float x = (1 - v[1] / v[0] / g_p2TanX) * 0.5f * w, y = (1 - v[2] / v[0] / g_p2TanY) * 0.5f * h;
   if (x < 0 || x > w || y < 0 || y > h) return;
   const float on[4] = {0.2f, 1, 0.2f, 1}, off[4] = {1, 0.2f, 1, 1};
@@ -5221,7 +5280,7 @@ void draw_typed(const char* s, float x, float y, int kind, int since) {
   if (!font) return;
   const float size = 12.77f * hud_k() / float(*reinterpret_cast<int*>(font + 8)), white[4] = {1, 1, 1, 1};
   const uintptr_t glow = at<uintptr_t>(kind == 2 ? 0x1406419e8 : kind == 3 ? 0x140641a68 : 0x140641908) + 0x10;
-  reinterpret_cast<Typed_t>(va(0x1401d1c00))(text, int(sizeof text), 0, int(strlen(text)), font, x, y, size, size, white, 3,
+  reinterpret_cast<Typed_t>(va(0x1401d1c00))(text, int(sizeof text), 0, int(strlen(text)), font, g_ox + x, y, size, size, white, 3,
                                              reinterpret_cast<const float*>(va(glow)), 0, 0, 0, 0, nullptr, nullptr);
 }
 
@@ -5264,6 +5323,15 @@ DrawCommand_t g_origCopyScreen = nullptr, g_origDrawOld = nullptr;
 void old_texture_free() {
   if (g_oldTexture) g_oldTexture->Release();
   g_oldTexture = nullptr;
+}
+// Player 1's old picture (trails of thermal pictures, a flash): the game takes it from the top left corner of the screen, where player 2 may be.
+void hook_old_quad(void* material, float x, float y, float w, float h, float u, float v, float u2, float v2, uint32_t rgba, int pass) {  // calls of 0x140188750
+  if (g_split) {
+    const Half r = half_of(1);
+    const float du = float(r.x) / float(vid_w()), dv = float(r.y) / float(vid_h());
+    u += du, u2 += du, v += dv, v2 += dv;
+  }
+  reinterpret_cast<void (*)(void*, float, float, float, float, float, float, float, float, uint32_t, int)>(va(0x140188750))(material, x, y, w, h, u, v, u2, v2, rgba, pass);
 }
 void __fastcall hook_copy_screen(uintptr_t* cmd) {  // 0x14018a780
   const int id = reinterpret_cast<int*>(*cmd)[1];
@@ -5320,7 +5388,7 @@ void p2_old_picture(uintptr_t ps, float top, float w, float h) {
   auto draw = [&](uintptr_t material, const float* c) {
     // the game's own command makes the copy the current picture; here it draws nothing itself
     reinterpret_cast<void(__fastcall*)(float, float, float, float, float, float)>(va(0x1401d1ac0))(0, 0, 8, 0, 0, 0);
-    reinterpret_cast<DrawPic_t>(va(0x1401d2090))(0, top, w, h, 0, top / (top + h), 1, 1, c, at<void*>(material));
+    draw_pic(0, top, w, h, g_ox / float(vid_w()), top / float(vid_h()), (g_ox + w) / float(vid_w()), (top + h) / float(vid_h()), c, at<void*>(material));
   };
   const int now = at<int>(0x14052a074), start = at<int>(ps + 0x51c), length = at<int>(ps + 0x520), left = start + length - now;
   const int* def = start && length > 0 && left > 0 && left <= length ? reinterpret_cast<const int*>(reinterpret_cast<uintptr_t(__fastcall*)(int)>(va(0x14000d380))(at<int>(ps + 0x518))) : nullptr;
@@ -5519,20 +5587,31 @@ void draw_p2_hud() {
   if (!g_split || g_splitMode < 2 || !g_local || at<int>(0x142530ac8) != 4) return;
   const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
   if (!at<uintptr_t>(0x141140c30) || !client_strings_ready()) return;
-  const float W = float(vid_w()), H = float(vid_h()), y0 = H - float(vid_h() - vid_h() / 2), h = H - y0;
+  const Half r1 = half_of(1), r2 = half_of(2);
+  const float W = float(r2.w), k = hud_k(), y0 = float(r2.y), h = float(r2.h), end1 = float(r1.y + r1.h), end2 = y0 + h;
+  g_ox = float(r2.x);
   const float white[4] = {1, 1, 1, 0.85f};
 
   p2_old_picture(ps, y0, W, h);
-  draw_health_bar(0x14052a084, y0);  // player 1
-  if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, W - 24 * hud_k(), y0);
-  if (!g_menu.open) draw_partner_tags(ps, y0);
+  g_ox = float(r1.x);
+  draw_health_bar(0x14052a084, end1);  // player 1
+  if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, float(r1.w) - 24 * k, end1);
+  g_ox = 0;
+  if (!g_menu.open) draw_partner_tags(ps);
 #ifdef MW3SS_TEST
   draw_aim_dot(y0);
 #endif
+  g_ox = float(r1.x);
   if (g_survivalMap && !g_menu.open) {
     if (!game_menu_up() && !p1_remote() && !player_flashed(0x14052a084))
-      draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), 0, reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
+      draw_map_shops(reinterpret_cast<int*>(va(0x14052a084 + 0x548)), float(r1.y), reinterpret_cast<float*>(va(0x140534e60)), at<float>(0x140539d64));
   }
+  struct Back { ~Back() { g_ox = 0; } } back;
+  g_ox = 0;
+  const float line[4] = {0, 0, 0, 1};  // between the halves
+  if (side_by_side()) hud_rect(float(vid_w() / 2 - 1), 0, 2, float(vid_h()), line);
+  else hud_rect(0, float(vid_h() / 2 - 1), float(vid_w()), 2, line);
+  g_ox = float(r2.x);
   if (g_fx.hideHud) return;  // the mission turned player 2's HUD off
   // a scope lies under the rest of the HUD, as for player 1: its black surround hid the map
   const bool scoped = !g_menu.open && !g_p2Remote && p2_ads() >= 1.f && at<int>(ps + 0x160) > 0;
@@ -5568,18 +5647,15 @@ void draw_p2_hud() {
 
   char prompt[320];
   if (!g_menu.open && p2_prompt(ps, prompt, sizeof prompt)) {
-    const float s = 0.36f * H / 720.f;
+    const float s = 0.36f * k;
     hud_text(prompt, cx - hud_width(prompt, s) / 2, y0 + h * 0.68f, s, white);
     // to the right of the text, as for player 1: the hint for climbing is below
-    draw_pickup_picture(ps, cx + hud_width(prompt, s) / 2 + 4 * H / 720.f, y0 + h * 0.68f - 5 * H / 720.f, H / 720.f);
+    draw_pickup_picture(ps, cx + hud_width(prompt, s) / 2 + 4 * k, y0 + h * 0.68f - 5 * k, k);
   }
 
-  draw_health_bar(ps, H);
+  draw_health_bar(ps, end2);
 
-  draw_ammo_corner(ps, W - 24 * hud_k(), H);
-  // Divider between the halves.
-  const float line[4] = {0, 0, 0, 1};
-  hud_rect(0, y0 - 1, W, 2, line);
+  draw_ammo_corner(ps, W - 24 * k, end2);
 }
 
 // Player 1's pause menu is the game's own page: a row at its bottom, in the same look.
@@ -5591,17 +5667,21 @@ void draw_p1_fov() {
   char s[96];
   if (pad) snprintf(s, sizeof s, "PLAYER 1:  %s %s FIELD OF VIEW %d", button_mark("LT", false), button_mark("RT", false), g_fov[0]);
   else snprintf(s, sizeof s, "PLAYER 1:  LEFT / RIGHT ARROW  FIELD OF VIEW %d", g_fov[0]);
-  const float y = fov_preview() ? H / 2 - 44 * k : 660 * k;  // then in their own half
+  const Half r = half_of(1);
+  const float y = fov_preview() ? float(r.y + r.h) - 44 * k : 660 * k;  // then in their own half
+  g_ox = fov_preview() ? float(r.x) : 0;
   hud_rect(30 * k, y, 430 * k, 36 * k, back);
   hud_text(s, 44 * k, y + 25 * k, 0.36f * k, white);
+  g_ox = 0;
 }
 void draw_p2_menu() {
   if (!g_menu.open) return;
-  const float W = float(vid_w()), H = float(vid_h()), y0 = H / 2, k = H / 720.f;
+  const Half r1 = half_of(1), r2 = half_of(2);
+  const float k = hud_k(), y0 = float(r2.y) + (side_by_side() ? float(r2.h) / 4 : 0.f);
   const float dim[4] = {0, 0, 0, 0.6f}, white[4] = {1, 1, 1, 1}, grey[4] = {0.65f, 0.65f, 0.65f, 1};
   const float bar[4] = {1, 1, 1, 0.16f}, hint[4] = {0.8f, 0.8f, 0.8f, 0.8f};
-  hud_rect(0, y0, W, H - y0, dim);
-  const float x = W * 0.34f, w = W * 0.32f;
+  hud_rect(float(r2.x), float(r2.y), float(r2.w), float(r2.h), dim);
+  const float w = float(vid_w()) * 0.32f, x = float(r2.x) + (float(r2.w) - w) / 2;
   hud_text("PLAYER 2 - PAUSED", x, y0 + 62 * k, 0.55f * k, white);
   static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "RESTART MISSION", "QUIT MISSION"};
   for (int i = 0; i < M_COUNT; i++) {
@@ -5621,8 +5701,9 @@ void draw_p2_menu() {
   const bool ps = g_p2.index < 0 && !g_p2.fake;  // a PlayStation pad read over HID
   char h[64];
   snprintf(h, sizeof h, g_menu.confirm ? "%s YES    %s NO" : "%s SELECT    %s BACK", button_mark("A", ps), button_mark("B", ps));
-  hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, H - 32 * k, 0.28f * k, hint);
-  hud_text("PLAYER 2 PAUSED THE GAME", x, y0 - 24 * k, 0.32f * k, white);
+  hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, y0 + 328 * k, 0.28f * k, hint);
+  const char* const told = "PLAYER 2 PAUSED THE GAME";
+  hud_text(told, float(r1.x) + (float(r1.w) - hud_width(told, 0.32f * k)) / 2, float(r1.y + r1.h) - 24 * k, 0.32f * k, white);
 }
 
 // What people say, for both players: at the bottom of the whole screen and in the size of the normal game, not small in
@@ -5823,6 +5904,8 @@ bool install_m3() {
   for (const uintptr_t site : {0x140052f83, 0x140053275})
     if (!patch_call(site, 0x1400384a0, reinterpret_cast<void*>(hook_marker))) logf("markers during a restart: FAILED");
   static const uint8_t copyScreen[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+  for (const uintptr_t site : {0x1401868b0, 0x140186a2a})
+    if (!patch_call(site, 0x140188750, reinterpret_cast<void*>(hook_old_quad))) logf("old picture of a half: FAILED");
   g_origCopyScreen = reinterpret_cast<DrawCommand_t>(detour(0x14018a780, copyScreen, sizeof copyScreen, reinterpret_cast<void*>(hook_copy_screen), &g_origCopyScreen));
   static const uint8_t drawOld[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
   g_origDrawOld = reinterpret_cast<DrawCommand_t>(detour(0x1401868f0, drawOld, sizeof drawOld, reinterpret_cast<void*>(hook_draw_old), &g_origDrawOld));
@@ -6597,7 +6680,7 @@ void shop_send_replies() {  // from the server frame
 // The shop is drawn in player 2's half, after both views, and player 1 plays on: right after the menu opens, the
 // game's "a menu has the input" flag is taken away again; the pad reaches the menu through shop_key and the drawing is
 // done here.
-float g_halfTop = 0.f;  // while > 0: 2D drawing goes to the bottom half
+const Half* g_half = nullptr;  // while set: the game's 2D drawing goes to this half
 using ApplyRect_t = void(__fastcall*)(float* place, float* x, float* y, float* w, float* h, int hAlign, int vAlign);
 ApplyRect_t g_origApplyRect = nullptr;
 void __fastcall hook_apply_rect(float* place, float* x, float* y, float* w, float* h, int hAlign, int vAlign) {  // 0x14008d020
@@ -6613,12 +6696,20 @@ void __fastcall hook_apply_rect(float* place, float* x, float* y, float* w, floa
     }
   }
   // items anchored to an edge or the centre are moved by the placement itself; the rest (raw, full-screen) here
-  const bool anchored = (vAlign >= 1 && vAlign <= 3) || (vAlign >= 7 && vAlign <= 10);
-  if (g_halfTop <= 0.f || GetCurrentThreadId() != g_mainThread) return;
-  if (!anchored) *y += g_halfTop;
-  if (*y < g_halfTop && *w > vid_w() * 0.8f) {  // a dimming background taller than the half: keep it out of player 1's
-    *h -= g_halfTop - *y;
-    *y = g_halfTop;
+  auto anchored = [](int a) { return (a >= 1 && a <= 3) || (a >= 7 && a <= 10); };
+  if (!g_half || GetCurrentThreadId() != g_mainThread) return;
+  const float left = float(g_half->x), top = float(g_half->y), right = left + float(g_half->w), bottom = top + float(g_half->h);
+  if (!anchored(hAlign)) *x += left;
+  if (!anchored(vAlign)) *y += top;
+  if (side_by_side() && *w > float(g_half->w) * 0.95f && *h > float(g_half->h) * 0.6f) {  // made for a wide picture: all of the half
+    *x = left, *y = top, *w = right - left, *h = bottom - top;
+    return;
+  }
+  if (*w > float(g_half->w) * 0.8f) {  // a dimming background larger than the half: keep it out of the other one
+    if (*y < top) *h -= top - *y, *y = top;
+    if (*x < left) *w -= left - *x, *x = left;
+    if (side_by_side() && *x + *w > right) *w = right - *x;
+    if (!side_by_side() && *h > float(g_half->h) * 0.8f && *y + *h > bottom) *h = bottom - *y;
   }
 }
 
@@ -6635,18 +6726,15 @@ void draw_p2_shop() {
   if (!shop_on_top() || !g_split) return;
   static uint8_t saved[3][0x70], half[0x70];
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
-  const float top = float(vid_h() / 2);
-  half_placement(half);
-  float* p = reinterpret_cast<float*>(half);
-  p[9] += 2.f * top;
-  for (const int i : {0xf, 0x11, 0x17, 0x19}) p[i] += top;
+  half_placement(half, 2);
+  const Half r = half_of(2);
   for (int i = 0; i < 3; i++) {
     memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
   }
   const int arrow = at<int>(0x14260506c);
   at<int>(0x14260506c) = 0;  // no mouse arrow
-  g_halfTop = top;
+  g_half = &r;
   {
     ShopData d;
     g_shopText = 2;
@@ -6654,7 +6742,7 @@ void draw_p2_shop() {
     g_shopText = 0;
     at<int>(0x14260506c) = arrow;
   }
-  g_halfTop = 0.f;
+  g_half = nullptr;
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
 
@@ -6765,12 +6853,15 @@ void hook_ui_refresh(int lc) {  // calls of 0x14029d170 by the game: player 1's 
   }
   static uint8_t saved[3][0x70], half[0x70];  // player 1's shop fits in the top half
   const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
-  half_placement(half);
+  half_placement(half, 1);
+  const Half r = half_of(1);
+  if (r.x || r.y) g_half = &r;
   for (int i = 0; i < 3; i++) {
     memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
   }
   draw(lc);
+  g_half = nullptr;
   g_shopText = 0;
   for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
 }
@@ -6949,7 +7040,7 @@ const LobbyMission kSpecOps[] = {
     {"so_littlebird_payback", "SMACK TOWN", {"ON FOOT", "HELICOPTER"}},
     {"so_nyse_ny_manhattan", "FLOOD THE MARKET"},
     {"so_assault_rescue_2", "FIRE MISSION", {"AC-130 GUNNER", "ON FOOT"}}};
-enum { LR_SKILL, LR_ROLE, LR_READY, LR_COUNT };
+enum { LR_SKILL, LR_ROLE, LR_PLACE, LR_READY, LR_COUNT };
 struct Lobby {
   const LobbyMission* chosen = nullptr;  // picked in the list, being set up
   int row = LR_READY, skill = 1;
@@ -7023,7 +7114,7 @@ const LobbyMission* lobby_focus() {  // the map or mission the list stands on
 }
 bool lobby_row_used(int row) {
   const LobbyMission* m = g_lobby.chosen;
-  return row == LR_READY || (m && (row == LR_SKILL ? strncmp(m->map, "so_survival", 11) != 0 : m->role[0] != nullptr));
+  return row >= LR_PLACE || (m && (row == LR_SKILL ? strncmp(m->map, "so_survival", 11) != 0 : m->role[0] != nullptr));
 }
 void lobby_reset() {
   g_lobby.chosen = nullptr;
@@ -7032,6 +7123,10 @@ void lobby_reset() {
 }
 void lobby_step(int by) {  // left and right
   Lobby& l = g_lobby;
+  if (l.row == LR_PLACE) {
+    g_place = (g_place + by) & 3;
+    return settings_save();
+  }
   if (l.row == LR_SKILL) l.skill = (l.skill - 1 + by + 3) % 3 + 1;
   if (l.row == LR_ROLE) l.role2 = !l.role2;
   if (l.row != LR_READY) l.ready[0] = l.ready[1] = false;
@@ -7220,23 +7315,27 @@ void lobby_draw() {  // under the picture of the map
     box(x0, y, w0, 34, head);
     text(s, x0 + (w0 - hud_width(s, 0.42f * k) / k) / 2, y + 24, 0.42f, green);
   } else if (l.chosen) {
-    static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"};
+    static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"}, *const places[] = {"TOP", "BOTTOM", "LEFT", "RIGHT"};
+    int rows = 0;
+    for (int i = 0; i < LR_COUNT; i++) rows += lobby_row_used(i);
+    const float step = rows > 3 ? 27 : 30;
     for (int i = 0; i < LR_COUNT; i++) {
       if (!lobby_row_used(i)) continue;
       const bool on = i == l.row;
-      box(x0, y, w0, 28, on ? bar : head);
+      box(x0, y, w0, step - 2, on ? bar : head);
       const float W = float(vid_w()), H = float(vid_h());
       g_lobbyPlace.x0 = (left + x0 * k) / W, g_lobbyPlace.x1 = (left + (x0 + w0) * k) / W;
-      g_lobbyPlace.y0[i] = y * k / H, g_lobbyPlace.y1[i] = (y + 30) * k / H;
+      g_lobbyPlace.y0[i] = y * k / H, g_lobbyPlace.y1[i] = (y + step) * k / H;
       if (i == LR_READY) snprintf(s, sizeof s, "%s", l.ready[0] ? "WAITING FOR PLAYER 2" : "READY UP");
       if (i == LR_SKILL) snprintf(s, sizeof s, "< %s >", skills[l.skill]);
       if (i == LR_ROLE) snprintf(s, sizeof s, "< P1 %s, P2 %s >", l.chosen->role[l.role2 ? 1 : 0], l.chosen->role[l.role2 ? 0 : 1]);
-      if (i == LR_READY) text(s, x0 + 14, y + 21, 0.38f, on ? white : grey);
+      if (i == LR_PLACE) snprintf(s, sizeof s, "< %s >", places[g_place]);
+      if (i == LR_READY) text(s, x0 + 14, y + step - 8, 0.38f, on ? white : grey);
       else {
-        text(i == LR_SKILL ? "DIFFICULTY" : "ROLES", x0 + 14, y + 21, 0.35f, on ? white : grey);
-        right(s, x0 + w0 - 12, y + 21, 0.33f, on ? white : grey);
+        text(i == LR_SKILL ? "DIFFICULTY" : i == LR_ROLE ? "ROLES" : "PLAYER 1'S HALF", x0 + 14, y + step - 8, 0.35f, on ? white : grey);
+        right(s, x0 + w0 - 12, y + step - 8, 0.33f, on ? white : grey);
       }
-      y += 30;
+      y += step;
     }
   }
 }
@@ -7328,7 +7427,8 @@ void __fastcall hook_game_error(int kind, const char* text, uintptr_t a, uintptr
       p2_hud_data_back();
       at<int>(0x140514584) = 0;  // "we" are player 1 again
     }
-    g_halfTop = 0.f;
+    g_half = nullptr;
+    g_ox = 0;
     g_shopText = 0;
   }
   if (!skip) g_origError(kind, text, a, b, c, d, e, f);
@@ -7458,6 +7558,8 @@ void mod_command(char* line) {
     g_remoteBlur = float(atof(arg));
   } else if (!strcmp(line, "!smear")) {
     if (arg) g_smear = atoi(arg);
+  } else if (!strcmp(line, "!place") && arg) {  // 0 to 3: where player 1's half is
+    g_place = atoi(arg) & 3;
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
     g_testThermal = arg && *arg == '1';
   } else if (!strcmp(line, "!shieldhit")) {  // a mark on player 2's shield
