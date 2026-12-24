@@ -7560,6 +7560,8 @@ void mod_command(char* line) {
     if (arg) g_smear = atoi(arg);
   } else if (!strcmp(line, "!place") && arg) {  // 0 to 3: where player 1's half is
     g_place = atoi(arg) & 3;
+  } else if (!strcmp(line, "!say") && arg) {  // as if somebody in the mission said it
+    reinterpret_cast<void(__fastcall*)(int, int, const char*, int, int, int)>(va(0x140079840))(0, 4, arg, 8000, at<int>(at<uintptr_t>(g_subtitleSetting) + 0x10), 0x20);
   } else if (!strcmp(line, "!thermal")) {  // the thermal picture for player 2 without a missile
     g_testThermal = arg && *arg == '1';
   } else if (!strcmp(line, "!shieldhit")) {  // a mark on player 2's shield
