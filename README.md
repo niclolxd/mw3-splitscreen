@@ -24,6 +24,8 @@ Play offline: the 64-bit MW3 still has remote code execution bugs in Special Ops
 
 ## Install
 
+On Linux (SteamOS, Steam Deck, Steam Machine): `mw3-splitscreen-linux-installer.sh` from the [releases](https://github.com/niclolxd/mw3-splitscreen/releases).
+
 Download `mw3-splitscreen-setup` from the [latest release](https://github.com/niclolxd/mw3-splitscreen/releases) and run it: it finds the
 game through Steam, installs everything and makes a shortcut. Windows may warn that it does not know the program (it is
 not signed). There is also a zip to copy by hand. Both include [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (GPLv3, by

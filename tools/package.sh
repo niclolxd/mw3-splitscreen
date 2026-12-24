@@ -43,3 +43,7 @@ for f in "$R/mw3ss.dll" "$R/mw3ss.exe" "build/release/mw3-splitscreen-setup-$VER
 done
 echo "checked: no test commands, no private paths"
 ls -la build/release/
+
+# The installer for Linux loads the zip above from the release; it only has to lie beside it.
+cp packaging/linux-installer.sh "build/release/mw3-splitscreen-linux-installer.sh"
+bash -n packaging/linux-installer.sh
