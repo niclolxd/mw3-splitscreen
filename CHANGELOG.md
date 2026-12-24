@@ -8,6 +8,7 @@
 - The end screen shows kills, headshots, accuracy, revives and times down of both players.
 - The two controllers can trade places in the lobby (Y).
 - The size of the HUD can be set in the pause menu, and player 1 finds look speed, aim assist and inverted look there, too.
+- The health bars are gone, as in the game itself: the red picture tells it.
 - An installer for Linux (SteamOS, Steam Deck, Steam Machine).
 
 ## v0.3.7 (2026-12-23)

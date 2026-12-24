@@ -4200,7 +4200,7 @@ void half_placement(uint8_t* out, int player, bool own = false, bool sized = tru
   }
   reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, 0.f, 0.f, float(r.w), float(r.h), vid_w(), vid_h(), 0);
   for (int i = 0; i < 4; i++) *safe[i] = was[i];
-  // the game measures the bottom margin from the full screen: give the half its own, clear of the health bar
+  // the game measures the bottom margin from the full screen: give the half its own
   float* p = reinterpret_cast<float*>(out);
   p[0x11] -= 14.f * size;
   p[0x19] -= 14.f * size;
@@ -5324,17 +5324,6 @@ void draw_p2_script_hud(uintptr_t ps) {
 
 
 // Health bar in the bottom left corner of a player's half.
-void draw_health_bar(uintptr_t ps, float bottom) {
-  const int health = at<int>(ps + 0x160), full = at<int>(ps + 0x168) > 0 ? at<int>(ps + 0x168) : 100;
-  if (health <= 0) return;
-  const float k = hud_k(), w = 180 * k, h = 4 * k, x = 24 * k, y = bottom - 9 * k;  // under the money of Survival
-  float frac = float(health) / float(full);
-  if (frac > 1) frac = 1;
-  const bool low = frac < 0.35f;
-  const float back[4] = {0, 0, 0, 0.5f}, fill[4] = {low ? 0.9f : 0.85f, low ? 0.2f : 0.85f, low ? 0.2f : 0.85f, 0.85f};
-  hud_rect(x - 1, y - 1, w + 2, h + 2, back);
-  hud_rect(x, y, w * frac, h, fill);
-}
 
 // Bottom right corner of a player's half: grenades and equipment, weapon name, ammo. Same for both players; player 1's
 // own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
@@ -5877,7 +5866,6 @@ void draw_p2_hud() {
 
   p2_old_picture(ps, y0, W, h);
   g_ox = float(r1.x);
-  draw_health_bar(0x14052a084, end1);  // player 1
   if (!game_menu_up() && !p1_remote() && at<int>(0x14052a084 + 4) < 6) draw_ammo_corner(0x14052a084, float(r1.w) - 24 * k, end1);
   g_ox = 0;
   if (!g_menu.open) draw_partner_tags(ps);
@@ -5935,8 +5923,6 @@ void draw_p2_hud() {
     // to the right of the text, as for player 1: the hint for climbing is below
     draw_pickup_picture(ps, cx + hud_width(prompt, s) / 2 + 4 * k, y0 + h * 0.68f - 5 * k, k);
   }
-
-  draw_health_bar(ps, end2);
 
   draw_ammo_corner(ps, W - 24 * k, end2);
 }
