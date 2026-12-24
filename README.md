@@ -42,6 +42,8 @@ GalvarinoDev) unmodified, for player 1's controller, with its licence and source
 This repository holds only original code, patches and notes. It contains no game files: you need your own copy
 of Modern Warfare 3 on Steam.
 
+The mod stands on its own feet: [docs/PRINCIPLES.md](docs/PRINCIPLES.md).
+
 ## Bug reports
 
 Please use the form under [Issues](https://github.com/niclolxd/mw3-splitscreen/issues/new/choose) and add the file `mw3ss.log` from the game folder.
