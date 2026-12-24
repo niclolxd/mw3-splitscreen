@@ -5703,7 +5703,7 @@ void draw_p2_menu() {
   snprintf(h, sizeof h, g_menu.confirm ? "%s YES    %s NO" : "%s SELECT    %s BACK", button_mark("A", ps), button_mark("B", ps));
   hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, y0 + 328 * k, 0.28f * k, hint);
   const char* const told = "PLAYER 2 PAUSED THE GAME";
-  hud_text(told, float(r1.x) + (float(r1.w) - hud_width(told, 0.32f * k)) / 2, float(r1.y + r1.h) - 24 * k, 0.32f * k, white);
+  hud_text(told, float(r1.x) + (float(r1.w) - hud_width(told, 0.32f * k)) / 2, side_by_side() ? float(r1.y) + float(r1.h) / 2 : float(r1.y + r1.h) - 24 * k, 0.32f * k, white);
 }
 
 // What people say, for both players: at the bottom of the whole screen and in the size of the normal game, not small in
@@ -5735,7 +5735,7 @@ void draw_subtitles() {
     scale = was * 0.76f;
     // and down to the edge; in Survival armour and perks are there
     float *y = reinterpret_cast<float*>(item + 0xc), *y2 = reinterpret_cast<float*>(item + 0x20);
-    const float yWas = *y, y2Was = *y2, down = g_survivalMap ? 0.f : 31.f;
+    const float yWas = *y, y2Was = *y2, down = side_by_side() ? -38.f : g_survivalMap ? 0.f : 31.f;  // side by side the line lies across both: above the ammo
     *y += down;
     *y2 += down;
     g_subtitles = true;

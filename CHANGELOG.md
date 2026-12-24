@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- Side by side: in the lobby you choose where player 1's half is: top (as before), bottom, left or right. The choice is remembered.
+
 ## v0.3.7 (2026-12-23)
 
 - While player 1 changes the field of view, the pause menu goes away for a moment and both halves show what it looks like.
