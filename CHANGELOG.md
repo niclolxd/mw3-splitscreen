@@ -1,5 +1,25 @@
 # Changes
 
+## v0.3.7 (2026-12-23)
+
+- While player 1 changes the field of view, the pause menu goes away for a moment and both halves show what it looks like.
+- Player 2, next to a downed partner: a tap reloads, holding revives. A tap at a shop still opens it. Where a text says "Hold", player 2
+  has to hold now, too.
+- Player 2 has the same gun after reviving as before.
+- Behind a mounted gun player 2 now gets the shaking, the red damage arcs and the full sound of their own gun.
+- When player 1 is hurt or dazed, the sound is no longer muffled for player 2 as well. A Predator missile speeding up shakes only the
+  view of the one who steers it.
+- Two PlayStation controllers without Steam are possible: one for each player. (Tried with made-up controllers only.)
+- Two controllers could be taken for one when both players pressed the same buttons at times; player 2's was then dead. Controllers that
+  go off, even both at once, come back to the same player.
+- Menus with a controller only: a controller switched off in the options can be switched on again (hold START), A always works on the end
+  screen, player 2 can go on there when player 1's controller is gone, and rows of the key settings no longer lose their keys.
+- Quick shots with a pistol count for player 1, too, when the trigger is not let go fully.
+- Subtitles, long ammo counts and the picture of a gun on the ground no longer cover other things.
+- An error of the game in the middle of a shop could have saved level 50, or player 2's data, as player 1's. Never seen; everything is put back first now.
+- Setup: an IW-Pad that was there before the mod stays. The mod no longer reads a file with test commands. The launcher says so when the game
+  is already running, and answers the "optimal settings" question, which no controller could.
+
 ## v0.3.6 (2026-12-23)
 
 - Each player has their own field of view (65 to 90): a new row in player 2's pause menu, and one at the bottom of player 1's (LT and
