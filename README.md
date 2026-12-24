@@ -7,7 +7,7 @@ via Proton).
 **Status: early test version.** See [CHANGELOG.md](CHANGELOG.md). Working on PC:
 - SPLIT SCREEN in the game's own Special Ops menu: map, difficulty, roles, both controllers and "ready" for both players;
   also for the missions that need two players
-- player 1 on the top half, player 2 on the bottom half (player 2 is drawn through the game's own
+- two halves, one above the other or side by side (player 2 is drawn through the game's own
   picture-in-picture camera)
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: the game's own minimap, crosshair and script messages; both players: weapon and ammo, grenades, equipment

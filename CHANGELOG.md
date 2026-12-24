@@ -1,10 +1,11 @@
 # Changes
 
-## Unreleased
+## v0.4.0 (2026-12-24)
 
 - Side by side: in the lobby you choose where player 1's half is: top (as before), bottom, left or right. The choice is remembered.
 - Controllers rumble: shots, wounds, going down, explosions nearby. On or off for each player in the pause menu. (PlayStation controllers
   read without Steam only by cable.)
+  How strong it feels has not been tried by two players yet, nor has the swapping of controllers below: please report what is off.
 - The end screen shows kills, headshots, accuracy, revives and times down of both players.
 - The two controllers can trade places in the lobby (Y).
 - The size of the HUD can be set in the pause menu, and player 1 finds look speed, aim assist and inverted look there, too.

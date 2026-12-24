@@ -23,8 +23,8 @@ PLAY
 2. In the main menu open Special Ops and choose SPLIT SCREEN, under SOLO PLAY. (It takes the place of STORE.)
 3. Choose Survival or Missions, then a map. Both players are shown under its picture. Missions also have a difficulty
    and, some of them, two roles to share out.
-4. Both players press ready. After a short countdown the mission starts: player 1 on the top half, player 2 on the
-   bottom half. Firewall and Fire Mission, which need two players, work too.
+4. Both players press ready. After a short countdown the mission starts. "Player 1's half" is where
+   player 1 plays: top, bottom, left or right. Y (Triangle) swaps the two controllers. Firewall and Fire Mission, which need two players, work too.
 5. When the mission ends you are back at the list.
 
 PLAYER 2 CONTROLS
@@ -39,8 +39,8 @@ PLAYER 2 CONTROLS
 
 KNOWN LIMITS
 - Player 1's controller settings (sensitivity, invert, deadzone, aim assist): pause, Options, Look.
-- START opens a pause menu for either player and pauses the game for both. Player 2's look settings and both players'
-  field of view are kept in mw3ss.cfg.
+- START opens a pause menu for either player and pauses the game for both. Look settings, field of view, rumble and the size of
+  the HUD are set there and kept.
 - Change the screen resolution in the main menu, not during a mission.
 - A level that uses its own picture-in-picture camera has it turned off while split screen is on.
 
