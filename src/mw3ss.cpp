@@ -7497,11 +7497,13 @@ bool lobby_catches(int key, int down) {  // player 1's keys at the menus; true: 
   return true;
 }
 bool can_swap() { return g_p1Slot >= 0 && g_p2.connected && !g_p2.fake; }
+WORD g_lobbyWas = 0xFFFF;  // player 1's buttons in the lobby, one picture ago
 void swap_pads() {
   if (!can_swap()) return;
   if (g_swap[0] >= 0) g_swap[0] = g_swap[1] = -1;
   else g_swap[1] = g_p2.index < 0 ? g_p2Raw : g_p2.index, g_swap[0] = g_p1Slot;
   g_p2.heldMask = 0xFFFF;
+  g_lobbyWas = 0xFFFF;  // pressed by player 2, the button is player 1's now and still down: it swapped them back at once
   g_lobby.ready[0] = g_lobby.ready[1] = false;
   logf("the controllers are swapped: player 1 %s, player 2 %s", pad_name(g_p1Slot), pad_name(g_p2.index < 0 ? g_p2Raw : g_p2.index));
 }
@@ -7530,11 +7532,11 @@ void lobby_menus() {  // every frame at the menus
   }
   if (!strcmp(top, "main_specops")) add_split_button(raw_top_menu_ptr());
   {
-    static WORD was = 0xFFFF;
     XPad p{};
     const WORD now = lobby_page() && pad_read(g_p1Slot, p) ? p.buttons : 0xFFFF;
-    if (now & ~was & X_Y) swap_pads();
-    was = now;
+    const bool swap = now & ~g_lobbyWas & X_Y;
+    g_lobbyWas = now;
+    if (swap) swap_pads();
   }
   const bool page = lobby_page(), want = page && strstr(top, "mission");
   if (want != open && g_origCbuf) {

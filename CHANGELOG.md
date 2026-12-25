@@ -1,5 +1,9 @@
 # Changes
 
+## v0.4.1 (2026-12-25)
+
+- Swapping the controllers in the lobby (Y): pressed by player 2, it swapped them and at once back again. Now both players can do it.
+
 ## v0.4.0 (2026-12-24)
 
 - Side by side: in the lobby you choose where player 1's half is: top (as before), bottom, left or right. The choice is remembered.
