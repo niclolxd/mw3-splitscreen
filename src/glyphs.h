@@ -6,7 +6,7 @@
 // The pictures travel inside the mod (glyphs_data.h, made by tools/make-glyphs.sh from assets/glyphs). One of the player's own in <game>\glyphs\xbox\A.png or <game>\glyphs\ps3\cross.png
 // is used instead when it is there. They are read with the decoder of Windows (also in Wine and Proton).
 // Before this file each mod says what its game needs: GLYPH_TABLE (place of the list of textures in a material, 0: look for it), GLYPH_MATERIAL, GLYPH_IMAGE (sizes), GLYPH_TEXTURE
-// (place of the texture in an image), GLYPH_ENTRY_IMAGE, and glyph_like(), glyph_quad(), glyph_pad_ps().
+// (place of the texture in an image), GLYPH_ENTRY_IMAGE, GLYPH_FONTS and GLYPH_L1 (sizes of its console version), glyph_like(), glyph_quad(), glyph_pad_ps(), capital_place().
 #pragma once
 #include <d3d9.h>
 #include <objbase.h>
@@ -102,9 +102,33 @@ Glyph* glyph_for(char id, bool ps) {  // nullptr: there is no such picture
   }
   return g.px ? &g : nullptr;
 }
-float button_aspect(char id) {
-  const Glyph* const g = glyph_for(id, glyph_style(id));
-  return g ? float(g->w) / float(g->h) : 1.f;
+// As large as on the consoles, from the tables of their fonts: size of the picture and room for it, in points of the font. How large that is on the screen follows from the capitals, which are
+// drawn differently on the PC: there their height is known, too. All of it stands in the middle of the capitals.
+struct GlyphBox { float w, h, room; };
+float glyph_capital(void* font, bool* large) {  // height of a "B" in the same font of the console
+  const char* const name = font ? *static_cast<const char* const*>(font) : nullptr;
+  static const struct { const char* name; float high; bool large; } fonts[] = GLYPH_FONTS;
+  for (const auto& f : fonts)
+    if (name && !_stricmp(name, f.name)) return *large = f.large, f.high;
+  return *large = false, 19.f;
+}
+GlyphBox glyph_box(char id, void* font) {  // at text scale 1; tall: the capitals of this font here
+  bool large = false;
+  float middle, tall;
+  capital_place(font, &middle, &tall);
+  const float unit = tall / glyph_capital(font, &large);
+  const bool ps = glyph_style(id);
+  GlyphBox b = {32, 32, 32};
+  if (strchr("ABCDabcd", id)) b = large ? GlyphBox{40, 40, 42} : ps ? GlyphBox{31, 31, 32} : GlyphBox{28, 28, 32};
+  else if (strchr("ef", id)) b = GLYPH_L1;
+  else if (strchr("gh", id)) b = {32, 28, 32};
+  else if (strchr("ij", id)) b = {32, 24, 32};
+  else if (strchr("kl", id)) b = {24, 32, 32};
+  else if (strchr("mnq", id)) b = ps ? GlyphBox{57, 28, 58} : GlyphBox{52, 32, 54};
+  else if (strchr("yo", id)) b = {32, 19, 32};
+  else if (strchr("zs", id)) b = {32, 27, 32};
+  if (const Glyph* const g = glyph_for(id, ps)) b.h = b.w * float(g->h) / float(g->w);  // a picture of the player's own may have another shape
+  return {b.w * unit, b.h * unit, b.room * unit};
 }
 // Smaller and smaller copies for the card to choose from. A colour counts by how much of it is seen, or the edges would turn dark.
 void glyph_halve(const uint8_t* from, int w, int h, uint8_t* to, int w2, int h2) {
