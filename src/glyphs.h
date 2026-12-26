@@ -119,7 +119,7 @@ GlyphBox glyph_box(char id, void* font) {  // at text scale 1; tall: the capital
   const float unit = tall / glyph_capital(font, &large);
   const bool ps = glyph_style(id);
   GlyphBox b = {32, 32, 32};
-  if (strchr("ABCDabcd", id)) b = large ? GlyphBox{40, 40, 42} : ps ? GlyphBox{31, 31, 32} : GlyphBox{28, 28, 32};
+  if (strchr("ABCDabcd", id)) b = large ? GlyphBox{40, 40, 42} : GlyphBox{31, 31, 32};
   else if (strchr("ef", id)) b = GLYPH_L1;
   else if (strchr("gh", id)) b = {32, 28, 32};
   else if (strchr("ij", id)) b = {32, 24, 32};

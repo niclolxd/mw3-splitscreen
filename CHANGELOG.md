@@ -2,10 +2,10 @@
 
 ## Not released yet
 
-- Buttons have the size they have on the consoles (taken from the fonts of MW2 on the PS3, the same engine)
+- Buttons have the size they have on the consoles (taken from the fonts of MW2 on the PS3, the same engine). The round Xbox buttons are as large as the PlayStation ones
 - The corner with the ammo is laid out as in a video of the console: the D-pad on the right, always there, the ammo on a line to its left, the grenades below it
 - The arrow of the mouse is above our lobby, no longer below it; texts stand in the middle of the highlighted line
-- Not tried: the new corner with real items on every direction (seen with stand-ins)
+- Not tried: the new corner with real items on every direction (seen with stand-ins); the larger Xbox buttons in a picture of this game (seen in MW2, the code is the same)
 - Button pictures: after about three of them on the screen everything drawn later was missing, texts too (each was made of hundreds of small rectangles, and the game's list of things
   to draw was full). Each is one picture now
 - The D-pad cross at the ammo is that of each player's own pad
