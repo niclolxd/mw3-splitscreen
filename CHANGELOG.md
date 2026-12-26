@@ -5,6 +5,7 @@
 - Button pictures: after about three of them on the screen everything drawn later was missing, texts too (each was made of hundreds of small rectangles, and the game's list of things
   to draw was full). Each is one picture now
 - The D-pad cross at the ammo is that of each player's own pad
+- The D-pad no longer shines through the pause menu
 - The simple drawn buttons of older versions are gone; if a picture cannot be read, the name of the button stands there
 - Tried with a test program: all 27 buttons in four sizes, an Xbox pad and a PlayStation pad for either player
 

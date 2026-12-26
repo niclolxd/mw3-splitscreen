@@ -4324,7 +4324,7 @@ char __fastcall hook_menu_paint(uintptr_t dc, uintptr_t menu) {
         const float k = float(vid_h()) / 480.f;
         const float right = float(vid_w()) * (1.f + *reinterpret_cast<float*>(at<uintptr_t>(0x1407172b0) + 0x10)) / 2.f;
         const float bottom = float(vid_h()) * (1.f + *reinterpret_cast<float*>(at<uintptr_t>(0x1407172b8) + 0x10)) / 2.f;
-        if (g_soloFade > 0.01f) draw_equipment(va(0x14052a084), right - 43.f * k, bottom - 26.f * k, g_soloFade);  // the middle of the ring (compassv2)
+        if (g_soloFade > 0.01f && !game_menu_up()) draw_equipment(va(0x14052a084), right - 43.f * k, bottom - 26.f * k, g_soloFade);  // the middle of the ring (compassv2)
         return 0;
       }
     }
