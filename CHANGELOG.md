@@ -1,5 +1,22 @@
 # Changes
 
+## v0.5.1 (2026-12-25)
+
+- **The buttons in hints, menus and labels are pictures, as on the consoles**: the mod carries its own drawings of every button, in an Xbox set and a
+  PlayStation set, and draws the one that belongs to the controller in that player's hands (DualSense or DualShock 4: cross, circle, square, triangle,
+  L1..R3; Xbox pads and the Steam Controller: A, B, X, Y, LB..RT). With two different pads each half follows its own.
+- A picture of your own is used instead when it lies in `<game>\glyphs\xbox\...` or `<game>\glyphs\ps3\...` (same file names, PNG). None is needed:
+  the mod works without that folder.
+- The D-pad of the equipment cluster (bottom right of each half) is the console's own cross now, not a plain square.
+- Player 2's button in a hint sat far to the right, in the middle of the other half: the half's left edge was counted twice. Fixed.
+
+Not tried:
+- A real PlayStation pad: the pictures were checked on screen with the Steam Controller (Xbox set) and the DualSense was seen in the lobby, but the
+  hints were only measured in pictures of the test build
+- The lit arm of the D-pad (the direction pressed) is not drawn; the cross is plain
+- Xbox pads borrow the PlayStation cross for the D-pad: one picture serves both
+
+
 ## v0.5.0 (2026-12-25)
 
 - **Classic layout**, as on the consoles: two pictures set off against each other, the map of each player in the black corner beside their picture. In the lobby under PLAYER 1'S HALF:
