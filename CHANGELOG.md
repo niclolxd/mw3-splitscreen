@@ -1,5 +1,13 @@
 # Changes
 
+## v0.5.0 (2026-12-25)
+
+- **Classic layout**, as on the consoles: two pictures set off against each other, the map of each player in the black corner beside their picture. In the lobby under PLAYER 1'S HALF:
+  CLASSIC, TOP or CLASSIC, BOTTOM. Sizes and places were measured in a video of the console version; the rest of the HUD is as in the other layouts
+- The number of the wave and of the enemies stand at the top there, where the map was
+- There the directions (N, NE, E ..) stand outside the map: above it for the upper picture, below it for the lower one
+- Tried with a test program on all 18 maps; nobody has played with it yet
+
 ## v0.4.1 (2026-12-25)
 
 - Swapping the controllers in the lobby (Y): pressed by player 2, it swapped them and at once back again. Now both players can do it.

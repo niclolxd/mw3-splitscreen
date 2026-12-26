@@ -24,7 +24,7 @@ PLAY
 3. Choose Survival or Missions, then a map. Both players are shown under its picture. Missions also have a difficulty
    and, some of them, two roles to share out.
 4. Both players press ready. After a short countdown the mission starts. "Player 1's half" is where
-   player 1 plays: top, bottom, left or right. Y (Triangle) swaps the two controllers. Firewall and Fire Mission, which need two players, work too.
+   player 1 plays: top, bottom, left, right or classic (as on the consoles). Y (Triangle) swaps the two controllers. Firewall and Fire Mission, which need two players, work too.
 5. When the mission ends you are back at the list.
 
 PLAYER 2 CONTROLS
