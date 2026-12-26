@@ -4687,7 +4687,7 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
   if (!any) return;
   const float f = hud_k();
   if (g_split && (weapon[1] || special[1])) cy -= 13.f * f;  // room for the lower picture above the edge
-  // The D-pad itself, as on the console: the cross of our own picture set, behind the items (the four lit arms are theirs to show)
+  // The D-pad itself, as on the console: the cross of the picture set, behind the items (the four lit arms are theirs to show)
   g_glyphHint = (ps == 0x14052a084 || ps == va(0x14052a084) ? p1_ps() : p2_ps()) ? 1 : 0;  // the cross of their own pad
   glyph_draw('H', g_ox + cx - 15.f * f, cy - 15.f * f, 30.f * f, 30.f * f, 0.85f * fade);
   g_glyphHint = -1;

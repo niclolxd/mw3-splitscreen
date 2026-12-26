@@ -1,8 +1,16 @@
 # Changes
 
+## Not released yet
+
+- Button pictures: after about three of them on the screen everything drawn later was missing, texts too (each was made of hundreds of small rectangles, and the game's list of things
+  to draw was full). Each is one picture now
+- The D-pad cross at the ammo is that of each player's own pad
+- The simple drawn buttons of older versions are gone; if a picture cannot be read, the name of the button stands there
+- Tried with a test program: all 27 buttons in four sizes, an Xbox pad and a PlayStation pad for either player
+
 ## v0.5.1 (2026-12-25)
 
-- **The buttons in hints, menus and labels are pictures, as on the consoles**: the mod carries its own drawings of every button, in an Xbox set and a
+- **The buttons in hints, menus and labels are pictures, as on the consoles**: the mod carries a picture of every button, in an Xbox set and a
   PlayStation set, and draws the one that belongs to the controller in that player's hands (DualSense or DualShock 4: cross, circle, square, triangle,
   L1..R3; Xbox pads and the Steam Controller: A, B, X, Y, LB..RT). With two different pads each half follows its own.
 - A picture of your own is used instead when it lies in `<game>\glyphs\xbox\...` or `<game>\glyphs\ps3\...` (same file names, PNG). None is needed:

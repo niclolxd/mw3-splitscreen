@@ -11,7 +11,7 @@ via Proton).
   picture-in-picture camera)
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: the game's own minimap, crosshair and script messages; both players: weapon and ammo, grenades, equipment
-- button pictures as on the consoles (our own drawings, inside the mod; pictures of your own in `<game>\glyphs\xbox` or `<game>\glyphs\ps3` are used instead when they are there)
+- button pictures as on the consoles (inside the mod; pictures of your own in `<game>\glyphs\xbox` or `<game>\glyphs\ps3` are used instead when they are there)
 - both players count as level 50 in split screen, without changing the saved rank
 - Survival: player 2 has their own cash, wave, challenges and wave summary, can ready up (B / Circle) and use the
   armories (the shop opens in their half while player 1 plays on)

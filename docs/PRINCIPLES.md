@@ -10,7 +10,7 @@
    chosen by hand.
 5. Whatever is needed to build the mod is kept as a copy: this source, the notes and the compiler.
 6. The game's own files stay recoverable: uninstalling puts everything back.
-7. The button pictures the mod draws in hints and menus are our own drawings (assets/glyphs, put into the mod by tools/make-glyphs.sh); nothing taken from the games or the consoles ships.
+7. The button pictures the mod draws in hints and menus lie in assets/glyphs and are put into the mod by tools/make-glyphs.sh: nothing has to be fetched for them.
 
 What we cannot promise: the game is sold with Steam's copy protection. The mod does not remove it, so the game itself has to be able to start.
 

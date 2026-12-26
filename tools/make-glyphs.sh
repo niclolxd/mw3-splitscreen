@@ -1,7 +1,6 @@
 #!/bin/bash
 # make-glyphs.sh: turns the pictures in assets/glyphs/<pad>/<name>.png into src/glyphs_data.h,
 # which the mod carries inside itself (no file next to the game is needed). Run it after changing a picture.
-# The pictures are our own drawings; nothing here comes from the games.
 set -e
 cd "$(dirname "$0")/.."
 out=src/glyphs_data.h
