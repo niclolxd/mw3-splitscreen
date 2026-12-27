@@ -2779,7 +2779,18 @@ uint32_t __fastcall hook_snd_play(void* a, void* b, float c, float d, float e, u
                                   float k, uint32_t l, int m) {  // 0x140274100: start a sound (distance cut-off)
   EarScope s;
   ear_select(org);
-  return g_origSndPlay(a, b, c, d, e, ent, org, h, i, j, k, l, m);
+#ifdef MW3SS_TEST
+  static int shouts = 0;
+  if (const char* n = a ? *static_cast<const char**>(a) : nullptr; n && org && g_earDepth && shouts < 300)
+    for (const char* w : {"_order_", "_inform", "_callout", "hostile", "_resp", "_exposed", "_threat", "_taunt"})
+      if (strstr(n, w)) {  // who shouts how far from either player
+        auto away = [&](const Ear& e) { return int(sqrtf((org[0] - e.pos[0]) * (org[0] - e.pos[0]) + (org[1] - e.pos[1]) * (org[1] - e.pos[1]) + (org[2] - e.pos[2]) * (org[2] - e.pos[2]))); };
+        shouts++, logf("shout %s, entity %d: %d from player 1, %d from player 2", n, int(ent), away(g_ear1), away(g_ear2));
+        break;
+      }
+#endif
+  return g_origSndPlay(a, b,
+ c, d, e, ent, org, h, i, j, k, l, m);
 }
 typedef void(__fastcall* SndPlace_t)(int);
 SndPlace_t g_origSndPlace = nullptr;
@@ -8180,6 +8191,64 @@ LONG CALLBACK crash_handler(EXCEPTION_POINTERS* ep) {
   logf("%s", line);
   return EXCEPTION_CONTINUE_SEARCH;
 }
+// Soldiers shout only while level.player, who is always player 1, is near: an enemy next to player 2 alone was silent. The scripts of this game
+// are compiled, so the answer is corrected instead: where the distance() of these very places in the scripts of the shouts measures from
+// player 1, it measures from the nearer player. A place is known by the bytes around the call: level.player.origin before, the limit after.
+bool shout_distance_here(const uint8_t* p) {  // p: just after the call in the script
+  static const uint8_t kPlayer[] = {0x67, 0x62, 0x08, 0x94, 0x6a, 0x85, 0x06};
+  static const struct { int before, n; uint8_t after[9]; } kPlaces[] = {
+      {0, 7, {0x67, 0x78, 0x0b, 0x4b, 0x57, 0x02, 0x00}},                    // battlechatter: farther than bcs_maxTalkingDistFromPlayer
+      {3, 7, {0x04, 0xdc, 0x05, 0x4b, 0x57, 0x02, 0x00}},                    // the same: farther than 1500
+      {0, 7, {0x68, 0x72, 0x0b, 0x4b, 0x96, 0x57, 0x55}},                    // shouts in a fight: farther than fbt_desiredDistMax
+      {0, 9, {0x04, 0x00, 0x08, 0x4b, 0x57, 0x0b, 0x00, 0x09, 0xcd}},        // names of places: farther than 2048 (two places)
+      {3, 7, {0x04, 0x00, 0x04, 0x4a, 0x57, 0x27, 0x00}},                    // battlechatter_ai: nearer than 1024
+      {4, 7, {0x04, 0x00, 0x02, 0x4a, 0x57, 0x0c, 0x00}},                    // a grenade nearer than 512
+      {3, 7, {0x02, 0xaf, 0x4a, 0x57, 0x02, 0x00, 0x0c}}};                   // pain: a dying soldier's last grenade, not within 175 of a player
+  if (p[-3] != 0x86 || p[-2] != 0xd2 || p[-1] != 0) return false;            // distance()
+  for (const auto& k : kPlaces)
+    if (!memcmp(p, k.after, k.n) && !memcmp(p - 3 - k.before - sizeof kPlayer, kPlayer, sizeof kPlayer)) return true;
+  return false;
+}
+void hook_script_distance(float d) {  // call of 0x14025c0a0 (hand a number back to the script) at the end of distance()
+  const uint8_t* const* frame = at<const uint8_t* const*>(0x14246a338);
+  if (g_local && g_split && frame && *frame && shout_distance_here(*frame)) {
+    const uintptr_t clients = at<uintptr_t>(0x141140c30);
+    const float* one = clients ? reinterpret_cast<const float*>(clients + 0x1c) : nullptr;
+    const float* two = clients ? reinterpret_cast<const float*>(clients + 0xb0d8 + 0x1c) : nullptr;
+    float a[2][3];
+    for (int i = 0; i < 2; i++) reinterpret_cast<void (*)(int, float*)>(va(0x14025d600))(i, a[i]);
+    auto len = [](const float* x, const float* y) { return sqrtf((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])); };
+    if (one && two)
+      for (int i = 0; i < 2; i++)
+        if (len(a[i], one) < 40) {  // player 1 (may have moved a little within this frame)
+          const float other = len(a[1 - i], two);
+#ifdef MW3SS_TEST
+          static int told = 0;
+          if (told < 60 && other < d) told++, logf("shout distance: %.0f from player 1, %.0f from player 2", d, other);
+#endif
+          if (other < d) d = other;
+          break;
+        }
+  }
+  reinterpret_cast<void (*)(float)>(va(0x14025c0a0))(d);
+}
+
+// Scripts wait for a spoken line to end. How long it takes is told to the server ("sl"), in co-op by the one of the two computers the
+// line belongs to. Here is only one: a line of the other's was never told, and every line of the radio after it could wait for good.
+void hook_sound_length(uint64_t line, uint32_t ms, int always, int whose) {  // calls of 0x14004c6d0
+#ifdef MW3SS_TEST
+  static int told = 0;
+  if (told < 200) told++, logf("sound length: %d, %d ms, always %d, whose %d%s", int(line), int(ms), always, whose, whose && !always ? " (was not told)" : "");
+#endif
+  reinterpret_cast<void (*)(uint64_t, uint32_t, int, int)>(va(0x14004c6d0))(line, ms, g_local ? 1 : always, whose);
+}
+bool sound_lengths_hooked() {
+  bool ok = true;
+  for (const uintptr_t site : {0x14005b01a, 0x14026f8b0, 0x14026f972, 0x140270437, 0x140272b66, 0x140274d47})
+    ok = patch_call(site, 0x14004c6d0, reinterpret_cast<void*>(hook_sound_length)) && ok;
+  return ok;
+}
+
 
 DWORD WINAPI init(void*) {
   g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -8233,6 +8302,8 @@ DWORD WINAPI init(void*) {
   logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
+  logf("shouts near player 2: %s", patch_call(0x14014f906, 0x14025c0a0, reinterpret_cast<void*>(hook_script_distance)) ? "ok" : "FAILED");
+  logf("sound lengths: %s", sound_lengths_hooked() ? "ok" : "FAILED");
   logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
                                  patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");
   logf("ready");

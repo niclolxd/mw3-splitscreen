@@ -2,6 +2,9 @@
 
 ## Not released yet
 
+- Enemies beside player 2 alone were silent: the game lets soldiers shout only near player 1. Now it is the nearer of the two players that counts (tried in Survival: before, none of 26 shouts came from
+  farther than 1500 units from player 1; now enemies 33 units from player 2 and 2080 from player 1 shout). The same for a dying soldier's last grenade, which is not dropped right beside a player (not tried in play)
+- The voice on the radio could fall silent for good after a line: about half of the lines never told the mission that they were over. All do now (seen in four missions; a mission that had fallen silent was only seen in MW2, whose code is the same)
 - Buttons have the size they have on the consoles (taken from the fonts of MW2 on the PS3, the same engine). The round Xbox buttons are as large as the PlayStation ones
 - The corner with the ammo is laid out as in a video of the console: the D-pad on the right, always there, the ammo on a line to its left, the grenades below it
 - The arrow of the mouse is above our lobby, no longer below it; texts stand in the middle of the highlighted line
