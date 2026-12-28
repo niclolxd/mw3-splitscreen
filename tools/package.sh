@@ -44,6 +44,10 @@ done
 echo "checked: no test commands, no private paths"
 ls -la build/release/
 
-# The installer for Linux loads the zip above from the release; it only has to lie beside it.
-cp packaging/linux-installer.sh "build/release/mw3-splitscreen-linux-installer.sh"
-bash -n packaging/linux-installer.sh
+# The same for Linux: one script with the files at its end.
+L=build/release/mw3-splitscreen-linux-installer-$VER.sh
+tar -C "$R" --sort=name --mtime='2026-01-01 00:00' --owner=0 --group=0 --numeric-owner -cf - mw3ss.exe mw3ss.dll iw-pad.dll README.txt third-party | gzip -n9 > build/release/linux.tar.gz
+sed -e "s/^VERSION=.*/VERSION=$VER/" -e "s/^SUM=\@SUM\@/SUM=$(sha256sum build/release/linux.tar.gz | cut -d' ' -f1)/" packaging/linux-installer.sh > "$L"
+base64 -w 120 build/release/linux.tar.gz >> "$L"
+rm build/release/linux.tar.gz
+bash -n "$L"

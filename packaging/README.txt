@@ -7,13 +7,14 @@ INSTALL
 1. Easiest: run mw3-splitscreen-setup.exe. It finds the game, installs everything and can uninstall it again.
    By hand (zip): copy mw3ss.exe, mw3ss.dll and iw-pad.dll into the game folder (next to iw5sp.exe).
    Steam: right-click the game > Manage > Browse local files.
-2. Start the game with mw3ss.exe instead of the normal launcher.
-   - Windows: the desktop shortcut, or double-click mw3ss.exe (Steam must be running).
-   - Steam Machine / Steam Deck / Linux: get mw3-splitscreen-linux-installer.sh from the releases on GitHub, right-click it in
-     Desktop Mode, make it executable under Properties > Permissions, and run it (or: bash mw3-splitscreen-linux-installer.sh).
-     It finds the game, installs the mod and shows the launch option to set in Steam:
+2. Start the game. The setup asks how you want to do that: Play in Steam, an icon of its own, or both. Run it again to change that.
+   - Play in Steam: the setup puts the mod into the game's launch options (Steam closes for a moment). Launch options of your own stay.
+   - Windows by hand: double-click mw3ss.exe (Steam must be running), or put this into the launch options, with your folder:
+       "D:\...\mw3ss.exe" %command%
+   - Steam Machine / Steam Deck / Linux: get mw3-splitscreen-linux-installer from the releases on GitHub and run it in a terminal in
+     Desktop Mode: bash mw3-splitscreen-linux-installer-VERSION.sh   Everything is inside, nothing is downloaded. By hand the launch option is
        bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%
-     and in Steam Input use a gamepad layout for each controller.
+     In Steam Input use a gamepad layout for each controller.
    Starting iw5sp.exe directly runs the game without the mod.
 
 PLAY
@@ -50,4 +51,4 @@ FILES
   iw-pad.dll   IW-Pad, controller support for player 1 (licence and source: see the IW-Pad files)
   mw3ss.cfg    settings
 Uninstall: run the setup again and choose Uninstall, or delete these files, mw3ss.log and noship_create_steam_appid.txt.
-If you set the launch option in Steam, clear it, too: the game does not start with it any more.
+If you set the launch option in Steam by hand, clear it, too: the game does not start with it any more. The setup does that for you.

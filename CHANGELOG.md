@@ -2,6 +2,11 @@
 
 ## Not released yet
 
+- Classic view and side by side: when the game draws at a lower size than the screen has (as on a Steam Machine), player 2's picture began too far to the right, with old remains in the strip beside it
+- Player 1's prompts showed codes such as "iwpad09" where a button belongs (dog attack, armories). The buttons are there now (seen on a test page with the same codes, not yet in play)
+- Player 1's half (top, bottom, left, right, classic) can be changed during a match: in player 1's pause menu with the D-pad left and right, in player 2's in the row PLAYER 1'S HALF. Changing it with a controller has not been tried
+- The setup asks how the game shall start with the mod: with Play in Steam (it sets the launch option itself, launch options of your own stay), with an icon of its own, or both; run again it changes that, and uninstalling takes it back.
+  On Linux everything is inside the installer now, nothing is downloaded. Not tried: closing Steam from the setup on Windows, and starting the game from the new icon on Linux
 - Enemies beside player 2 alone were silent: the game lets soldiers shout only near player 1. Now it is the nearer of the two players that counts (tried in Survival: before, none of 26 shouts came from
   farther than 1500 units from player 1; now enemies 33 units from player 2 and 2080 from player 1 shout). The same for a dying soldier's last grenade, which is not dropped right beside a player (not tried in play)
 - The voice on the radio could fall silent for good after a line: about half of the lines never told the mission that they were over. All do now (seen in four missions; a mission that had fallen silent was only seen in MW2, whose code is the same)

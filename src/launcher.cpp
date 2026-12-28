@@ -110,7 +110,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const std::wstring first(start, end);
     if (first.size() >= 9 && _wcsicmp(first.c_str() + first.size() - 9, L"iw5sp.exe") == 0) args = end + (q && *end == L'"');
   }
-  std::wstring cmd = L"\"" + exe + L"\"" + args;
+  std::wstring rest = args;
+  if (const size_t at = rest.find(L" -splitscreen"); at != std::wstring::npos) rest.erase(at, 13);  // from the icon on Linux, not for the game
+  std::wstring cmd = L"\"" + exe + L"\"" + rest;
 
   // Started outside Steam on Windows, the game asks Steam to relaunch it (without our DLL) unless the Steam app id
   // is in its environment, as when Steam starts it.

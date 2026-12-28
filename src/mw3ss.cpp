@@ -665,7 +665,9 @@ float norm180(float a) {
 // The game's pause menu only freezes the game in solo play (0x140083ae0: not in co-op, where the partner is online).
 // Here both players sit at one PC, so either player's menu pauses for both, through the game's own cl_paused dvar.
 void hud_step(int by);
-enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_FOV, M_HUD, M_RUMBLE, M_RESTART, M_QUIT, M_COUNT };
+void place_step(int by);
+const char* const kPlaceNames[] = {"TOP", "BOTTOM", "LEFT", "RIGHT", "CLASSIC, TOP", "CLASSIC, BOTTOM"};
+enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_FOV, M_HUD, M_VIEW, M_RUMBLE, M_RESTART, M_QUIT, M_COUNT };
 extern bool g_aimAssist;
 struct P2Menu {
   bool open = false;
@@ -843,6 +845,7 @@ void p2_menu_input(const XPad& p, WORD pressed) {
       break;
     case M_FOV: fov_step(1, dx); break;
     case M_HUD: hud_step(dx); break;
+    case M_VIEW: if (a || dx) place_step(dx < 0 ? -1 : 1); break;
     case M_RUMBLE: if (a || dx) g_rumble[1] = !g_rumble[1]; break;
     case M_INVERT: if (a || dx) g_p2Invert = !g_p2Invert; break;
     case M_ASSIST: if (a || dx) g_aimAssist = !g_aimAssist; break;
@@ -859,6 +862,7 @@ bool fov_preview() {
   if (g_p1FovAt && (int(GetTickCount() - g_p1FovAt) > 1500 || !g_local || !g_p1Menu || !strstr(raw_top_menu(), "pausedmenu"))) g_p1FovAt = 0;
   return g_p1FovAt != 0;
 }
+void place_step(int by) { g_place = (g_place + by + 6) % 6; }  // player 1's half
 void hud_step(int by) { g_hudSize = g_hudSize + by * 5 < 70 ? 70 : g_hudSize + by * 5 > 140 ? 140 : g_hudSize + by * 5; }
 uintptr_t pad_setting(const char* name) { return reinterpret_cast<uintptr_t (*)(const char*)>(va(0x1402c3890))(name); }
 constexpr float kLook[10] = {0.6f, 0.8f, 1.f, 1.25f, 1.5f, 1.8f, 2.2f, 2.7f, 3.3f, 4.f};  // what 1 to 10 stand for
@@ -883,6 +887,7 @@ void p1_pad_settings(WORD pressed) {
   if (pressed & X_BACK) g_rumble[0] = !g_rumble[0], settings_save();
   if (pressed & X_X) snprintf(s, sizeof s, "set gpad_invert %d\n", !p1_flag("gpad_invert")), console(s);
   if (const int size = (pressed & X_R3) ? 1 : (pressed & X_L3) ? -1 : 0) hud_step(size), settings_save(), g_p1FovAt = GetTickCount() | 1;
+  if (const int on = (pressed & X_RIGHT) ? 1 : (pressed & X_LEFT) ? -1 : 0) place_step(on), settings_save(), g_p1FovAt = GetTickCount() | 1;
 }
 void p1_fov_input() {  // player 1's pause menu: the triggers, or the arrow keys left and right, do nothing else there
   static int was = 0;
@@ -4808,7 +4813,36 @@ const char* reload_hint(const char* s) {
   return out;
 }
 
+// IW-Pad writes its own pictures into the texts: "^\x01", width, height, length of the name, "iwpad" and two digits. Ours are "\x01" and a letter, so theirs came out in
+// pieces ("^ 2.iwpad09"). Here they become ours. 17 for Xbox, then the same 17 for PlayStation.
+const char* iwpad_mark(const char* s, size_t* length) {  // s: at the "^"; null when it is none of these
+  if (s[0] != '^' || (s[1] != 1 && s[1] != 2) || !s[2] || !s[3] || s[4] != 7 || strncmp(s + 5, "iwpad", 5) || !isdigit(uint8_t(s[10])) || !isdigit(uint8_t(s[11]))) return nullptr;
+  static const char* const names[] = {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "D-PAD UP", "D-PAD DOWN", "D-PAD LEFT", "D-PAD RIGHT", "BACK", "START", "D-PAD"};
+  const int n = ((s[10] - '0') * 10 + s[11] - '0') % 17;
+  *length = 12;
+#ifdef MW3SS_TEST
+  static uint64_t told = 0;
+  if (!(told >> (n & 63) & 1)) told |= 1ull << (n & 63), logf("picture of IW-Pad: %d", n);
+#endif
+  return button_mark(names[n], p1_ps());
+}
+const char* own_marks(const char* s) {
+  if (!s || !strstr(s, "iwpad")) return s;
+  static char out[1100];
+  size_t o = 0;
+  while (*s && o < sizeof out - 8) {
+    size_t n = 0;
+    if (const char* m = iwpad_mark(s, &n)) {
+      while (*m) out[o++] = *m++;
+      s += n;
+    } else out[o++] = *s++;
+  }
+  out[o] = 0;
+  return out;
+}
+
 int __fastcall hook_text_width(const char* s, int max, void* font, int style) {  // 0x1401b80f0
+  if (GetCurrentThreadId() == g_mainThread) s = own_marks(s);
   s = reload_hint(s);
   if (!s || !strchr(s, '\x01')) return g_origWidth(s, max, font, style);
   const GlyphHint hint(s);
@@ -4827,6 +4861,7 @@ int __fastcall hook_text_width(const char* s, int max, void* font, int style) { 
 }
 void* __fastcall hook_text(const char* s, int max, void* font, float x, float y, float sx, float sy, float rot, const float* rgba,
                            int style, int cursor, char cursorChar) {  // 0x1401d1790
+  if (GetCurrentThreadId() == g_mainThread) s = own_marks(s);
   s = reload_hint(s);
   if (!s || !strchr(s, '\x01') || GetCurrentThreadId() != g_mainThread)
     return g_origText(s, max, font, x, y, sx, sy, rot, rgba, style, cursor, cursorChar);
@@ -4886,6 +4921,13 @@ const char* button_mark(const char* name, bool ps) {
 void p1_key_name(char* out, size_t size) {
   char all[256];
   snprintf(all, sizeof all, "%s", out);
+  if (const char* code = strstr(all, "iwpad"); code && code - all >= 5) {
+    size_t n;
+    if (const char* m = iwpad_mark(code - 5, &n)) {
+      snprintf(out, size, "%s", m);
+      return;
+    }
+  }
   const bool pad = p1_on_pad();
   std::string rest;
   for (char* part = all; part;) {
@@ -5947,6 +5989,11 @@ void draw_p1_fov() {
   g_ox = fov_preview() ? float(r.x) : 0;
   hud_rect(30 * k, y, hud_width(s, 0.36f * k) + 28 * k, 36 * k, back);
   hud_text(s, 44 * k, y + 25 * k, 0.36f * k, white);
+  if (pad) {
+    snprintf(s, sizeof s, "PLAYER 1'S HALF:  D-PAD LEFT, RIGHT  < %s >", kPlaceNames[g_place]);
+    hud_rect(30 * k, y - 38 * k, hud_width(s, 0.36f * k) + 28 * k, 36 * k, back);
+    hud_text(s, 44 * k, y - 13 * k, 0.36f * k, white);
+  }
   g_ox = 0;
 }
 void draw_p2_menu() {
@@ -5958,11 +6005,11 @@ void draw_p2_menu() {
   hud_rect(float(r2.x), float(r2.y), float(r2.w), float(r2.h), dim);
   const float w = float(vid_w()) * 0.32f, x = float(r2.x) + (float(r2.w) - w) / 2;
   hud_text("PLAYER 2 - PAUSED", x, y0 + 62 * k, 0.55f * k, white);
-  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "HUD SIZE (BOTH)", "RUMBLE", "RESTART MISSION", "QUIT MISSION"};
+  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "HUD SIZE (BOTH)", "PLAYER 1'S HALF", "RUMBLE", "RESTART MISSION", "QUIT MISSION"};
   for (int i = 0; i < M_COUNT; i++) {
-    const float y = y0 + (94 + 26 * i) * k;
+    const float y = y0 + (92 + 24 * i) * k;
     const bool sel = i == g_menu.item;
-    if (sel) hud_rect(x - 10 * k, y - (line_in(0, 26, 0.38f)) * k, w + 20 * k, 26 * k, bar);
+    if (sel) hud_rect(x - 10 * k, y - (line_in(0, 24, 0.38f)) * k, w + 20 * k, 24 * k, bar);
     const bool ask = sel && g_menu.confirm;
     hud_text(ask ? (i == M_QUIT ? "QUIT FOR BOTH PLAYERS?" : "RESTART FOR BOTH PLAYERS?") : names[i], x, y, 0.38f * k,
              sel ? white : grey);
@@ -5973,7 +6020,8 @@ void draw_p2_menu() {
     if (i == M_HUD) snprintf(v, sizeof v, "%d", g_hudSize);
     if (i == M_INVERT) snprintf(v, sizeof v, "%s", g_p2Invert ? "ON" : "OFF");
     if (i == M_ASSIST) snprintf(v, sizeof v, "%s", g_aimAssist ? "ON" : "OFF");
-    if (v[0]) hud_text(v, x + w - 50 * k, y, 0.38f * k, sel ? white : grey);
+    if (i == M_VIEW) snprintf(v, sizeof v, "%s", kPlaceNames[g_place]);
+    if (v[0]) hud_text(v, fminf(x + w - 50 * k, x + w - hud_width(v, 0.38f * k)), y, 0.38f * k, sel ? white : grey);
   }
   const bool ps = p2_ps();  // a PlayStation pad read over HID
   char h[64];
@@ -6065,6 +6113,31 @@ void __fastcall hook_pip_scene(uintptr_t a1, uintptr_t parms, uintptr_t a3, uint
   }
   if (g_viewLog & 2) { g_viewLog &= ~2; log_view("P2", parms, a3); }
   reinterpret_cast<DrawScene_t>(va(0x1401d7f70))(a1, parms, a3, a4);
+}
+// The last step of a view, its picture copied to the screen, takes the place of the view in pixels of the render size. The extra camera's (at +0x160)
+// is still in those of the display there: at a lower render size the picture began too far to the right, with old remains beside it.
+void hook_view_out(uintptr_t view, char direct) {  // calls of 0x1401939f0, in the thread that draws
+  const uint32_t rw = at<uint32_t>(0x141888670), rh = at<uint32_t>(0x141888674), dw = at<uint32_t>(0x141888678), dh = at<uint32_t>(0x14188867c);
+  uint32_t* const r = reinterpret_cast<uint32_t*>(view + 0x160);
+#ifdef MW3SS_TEST
+  static int told = 0;
+  if (g_split && told < 400) {
+    const uint32_t* v = reinterpret_cast<const uint32_t*>(view + 0x140);
+    if (++told % 80 < 2) logf("view out: %u %u %u %u | %u %u %u %u | %u %u %u %u, direct %d, render %u %u display %u %u target %d %d", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], direct, rw, rh, dw, dh, at<int>(0x1415e9480), at<int>(0x1415e9484));
+  }
+#endif
+  if (g_split && dw && dh && (rw != dw || rh != dh)) {
+    const Half h = half_of(2);
+    if (r[0] == uint32_t(h.x) && r[1] == uint32_t(h.y) && r[2] == uint32_t(h.w) && r[3] == uint32_t(h.h)) {
+      const uint32_t x = r[0] * rw / dw, y = r[1] * rh / dh;
+      r[2] = (r[0] + r[2]) * rw / dw - x, r[3] = (r[1] + r[3]) * rh / dh - y, r[0] = x, r[1] = y;
+#ifdef MW3SS_TEST
+      static bool said = false;
+      if (!said) said = true, logf("view out: player 2 moved to %u %u %u %u", r[0], r[1], r[2], r[3]);
+#endif
+    }
+  }
+  reinterpret_cast<void (*)(uintptr_t, char)>(va(0x1401939f0))(view, direct);
 }
 typedef void(__fastcall* DrawMain_t)(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5);
 void __fastcall hook_main_scene(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5) {  // 0x1401d86a3: log only
@@ -7606,7 +7679,7 @@ void glyph_sheet() {
   if (!g_sheet) return;
   const float w = float(vid_w()), h = float(vid_h()), back[4] = {0.1f, 0.1f, 0.12f, 1}, white[4] = {1, 1, 1, 1};
   hud_rect(0, 0, w, h, back);
-  static const char* const rows[] = {"Xbox  \x01""A \x01""B \x01""C \x01""D \x01""i \x01""j \x01""k \x01""l \x01""z \x01""s end", "PS  \x01""a \x01""b \x01""c \x01""d \x01""e \x01""f \x01""g \x01""h \x01""y \x01""o end", "Pad  \x01""m \x01""n \x01""u \x01""v \x01""w \x01""x \x01""q end"};
+  static const char* const rows[] = {"Press [^7^\x01\x32\x2e\x07iwpad09 ]  Press ^7^\x01\x32\x2e\x07iwpad02 to use  ^7^\x01\x32\x2e\x07iwpad10 ^7^\x01\x32\x2e\x07iwpad13 ^7^\x01\x32\x2e\x07iwpad15 ^7^\x01\x32\x2e\x07iwpad19 ^7^\x01\x32\x2e\x07iwpad24 end", "Xbox  \x01""A \x01""B \x01""C \x01""D \x01""i \x01""j \x01""k \x01""l \x01""z \x01""s end", "PS  \x01""a \x01""b \x01""c \x01""d \x01""e \x01""f \x01""g \x01""h \x01""y \x01""o end", "Pad  \x01""m \x01""n \x01""u \x01""v \x01""w \x01""x \x01""q end"};
   float y = h * 0.08f;
   for (const float s : {0.3f, 0.5f, 0.75f, 1.2f})
     for (const char* r : rows) hud_text(r, w * 0.03f, y, s * h / 720, white), y += h * (0.022f + 0.058f * s);
@@ -7649,7 +7722,7 @@ void lobby_draw() {  // under the picture of the map
     box(x0, y, w0, 34, head);
     text(s, x0 + (w0 - hud_width(s, 0.42f * k) / k) / 2, line_in(y, 34, 0.42f), 0.42f, green);
   } else if (l.chosen) {
-    static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"}, *const places[] = {"TOP", "BOTTOM", "LEFT", "RIGHT", "CLASSIC, TOP", "CLASSIC, BOTTOM"};
+    static const char* const skills[] = {"", "REGULAR", "HARDENED", "VETERAN"};
     int rows = 0;
     for (int i = 0; i < LR_COUNT; i++) rows += lobby_row_used(i);
     const float step = rows > 3 ? 27 : 30;
@@ -7663,7 +7736,7 @@ void lobby_draw() {  // under the picture of the map
       if (i == LR_READY) snprintf(s, sizeof s, "%s", l.ready[0] ? "WAITING FOR PLAYER 2" : "READY UP");
       if (i == LR_SKILL) snprintf(s, sizeof s, "< %s >", skills[l.skill]);
       if (i == LR_ROLE) snprintf(s, sizeof s, "< P1 %s, P2 %s >", l.chosen->role[l.role2 ? 1 : 0], l.chosen->role[l.role2 ? 0 : 1]);
-      if (i == LR_PLACE) snprintf(s, sizeof s, "< %s >", places[g_place]);
+      if (i == LR_PLACE) snprintf(s, sizeof s, "< %s >", kPlaceNames[g_place]);
       if (i == LR_READY) text(s, x0 + 14, line_in(y, step - 2, 0.38f), 0.38f, on ? white : grey);
       else {
         text(i == LR_SKILL ? "DIFFICULTY" : i == LR_ROLE ? "ROLES" : "PLAYER 1'S HALF", x0 + 14, line_in(y, step - 2, 0.35f), 0.35f, on ? white : grey);
@@ -7919,6 +7992,8 @@ void mod_command(char* line) {
   } else if (!strcmp(line, "!sheet") && arg) {
     extern bool g_sheet;
     g_sheet = atoi(arg) != 0;
+  } else if (!strcmp(line, "!render") && arg) {  // as if the game ran at a lower render size
+    sscanf(arg, "%u %u", &at<unsigned>(0x141888670), &at<unsigned>(0x141888674));
   } else if (!strcmp(line, "!place") && arg) {  // 0 to 3: where player 1's half is
     g_place = atoi(arg) % 6;
   } else if (!strcmp(line, "!say") && arg) {  // as if somebody in the mission said it
@@ -8303,6 +8378,8 @@ DWORD WINAPI init(void*) {
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
   logf("shouts near player 2: %s", patch_call(0x14014f906, 0x14025c0a0, reinterpret_cast<void*>(hook_script_distance)) ? "ok" : "FAILED");
+  logf("picture of player 2 at a lower render size: %s", patch_call(0x14018e7b6, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) && patch_call(0x14018e8b5, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) &&
+                                                          patch_call(0x1401941c9, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) ? "ok" : "FAILED");
   logf("sound lengths: %s", sound_lengths_hooked() ? "ok" : "FAILED");
   logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
                                  patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");

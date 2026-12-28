@@ -8,6 +8,7 @@
 #include <tlhelp32.h>
 #include <string>
 #include <vector>
+#include "steam_play.h"
 
 #ifndef SETUP_VERSION
 #define SETUP_VERSION L"dev"
@@ -23,6 +24,8 @@ static const File kFiles[] = {{101, L"mw3ss.exe"},
                               {104, L"mw3ss-readme.txt"},
                               {105, L"mw3ss-iw-pad.txt"},
                               {106, L"mw3ss-iw-pad-license.txt"}};
+
+static const char* const kApp = "42680";  // number of the game on Steam
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 static bool is_game(const std::wstring& dir) { return !dir.empty() && exists(dir + L"\\iw5sp.exe"); }
@@ -201,10 +204,15 @@ static std::wstring pick_folder() {
   return out;
 }
 
-static int ask(const wchar_t* head, const std::wstring& text, const std::vector<TASKDIALOG_BUTTON>& buttons, const wchar_t* check, BOOL* checked, PCWSTR icon) {
+// How the mod is started: the ways to choose from, and the chosen one.
+enum { kBoth = 21, kSteam, kIcon };
+static int ask(const wchar_t* head, const std::wstring& text, const std::vector<TASKDIALOG_BUTTON>& buttons, int* way, PCWSTR icon) {
+  static const TASKDIALOG_BUTTON ways[] = {{kBoth, L"Play in Steam and an icon on the desktop both start the mod"},
+                                           {kSteam, L"Only Play in Steam starts the mod"},
+                                           {kIcon, L"Only an icon on the desktop; Play in Steam starts the game without the mod"}};
   TASKDIALOGCONFIG c{};
   c.cbSize = sizeof c;
-  c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (buttons.empty() ? 0 : TDF_USE_COMMAND_LINKS) | (check && *checked ? TDF_VERIFICATION_FLAG_CHECKED : 0);
+  c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (buttons.empty() ? 0 : TDF_USE_COMMAND_LINKS);
   c.dwCommonButtons = buttons.empty() ? TDCBF_OK_BUTTON : TDCBF_CANCEL_BUTTON;
   c.pszWindowTitle = kTitle;
   c.pszMainIcon = icon;
@@ -212,9 +220,9 @@ static int ask(const wchar_t* head, const std::wstring& text, const std::vector<
   c.pszContent = text.c_str();
   c.cButtons = UINT(buttons.size());
   c.pButtons = buttons.data();
-  c.pszVerificationText = check;
+  if (way) c.pRadioButtons = ways, c.cRadioButtons = 3, c.nDefaultRadioButton = *way;
   int hit = IDCANCEL;
-  TaskDialogIndirect(&c, &hit, nullptr, checked);
+  TaskDialogIndirect(&c, &hit, way, nullptr);
   return hit;
 }
 static std::wstring error_text(DWORD e) {
@@ -237,48 +245,79 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   }
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   std::wstring dir = find_game();
-  BOOL shortcut = TRUE;
+  int way = 0;
   for (;;) {
     const bool have = is_game(dir), old = have && (exists(dir + L"\\mw3ss.dll") || exists(dir + L"\\mw3ss.exe") || exists(dir + L"\\" + kList));  // a virus scanner may have taken one
+    if (!way) {
+      const bool play = old && steam::is_set(kApp, "mw3ss.exe"), icon = old && exists(shortcut_path());
+      way = play && !icon ? kSteam : icon && !play ? kIcon : kBoth;  // as it is now
+    }
     std::vector<TASKDIALOG_BUTTON> b;
     if (have) b.push_back({10, old ? L"Update\nInstall this version over the one that is there" : L"Install\nPuts the mod and IW-Pad (controller support) into the game's folder"});
     b.push_back({11, have ? L"Choose another folder" : L"Choose the game's folder"});
     if (old) b.push_back({12, L"Uninstall\nRemoves the mod; the game itself is not changed"});
     const std::wstring text = have ? L"Game folder:\n" + dir + L"\n\nNothing else is needed. Your saves and the game's own files stay as they are."
                                    : L"Modern Warfare 3 (2011) was not found in your Steam libraries. Install it with Steam first, or choose its folder.";
-    const int hit = ask(L"Two players on one screen, for Spec Ops and Survival", text, b, have ? L"Make a shortcut on the desktop" : nullptr, &shortcut, have ? TD_INFORMATION_ICON : TD_WARNING_ICON);
+    const int hit = ask(L"Two players on one screen, for Spec Ops and Survival", text, b, have ? &way : nullptr, have ? TD_INFORMATION_ICON : TD_WARNING_ICON);
     if (hit == 11) {
       const std::wstring d = pick_folder();
       if (d.empty()) continue;
       if (is_game(d)) dir = d;
-      else ask(L"That is not the right folder", L"There is no iw5sp.exe in\n" + d, {}, nullptr, nullptr, TD_WARNING_ICON);
+      else ask(L"That is not the right folder", L"There is no iw5sp.exe in\n" + d, {}, nullptr, TD_WARNING_ICON);
       continue;
     }
     if (hit != 10 && hit != 12) return 0;
     if (game_running()) {
-      ask(L"The game is running", L"Close Modern Warfare 3 first, then try again.", {}, nullptr, nullptr, TD_WARNING_ICON);
+      ask(L"The game is running", L"Close Modern Warfare 3 first, then try again.", {}, nullptr, TD_WARNING_ICON);
       continue;
     }
     if (hit == 10 && !is_64bit(dir)) {
-      ask(L"This is another version of the game", L"The mod needs the 64 bit Modern Warfare 3 from Steam. Let Steam check the game's files (right-click the game, Properties, Installed Files), then try again.", {}, nullptr, nullptr, TD_WARNING_ICON);
+      ask(L"This is another version of the game", L"The mod needs the 64 bit Modern Warfare 3 from Steam. Let Steam check the game's files (right-click the game, Properties, Installed Files), then try again.", {}, nullptr, TD_WARNING_ICON);
       continue;
     }
     DWORD e = hit == 10 ? install(dir) : uninstall(dir);
     if (e == ERROR_ACCESS_DENIED) e = elevated(hit == 10 ? L"/install" : L"/uninstall", dir);
     if (e) {
-      ask(L"That did not work", error_text(e), {}, nullptr, nullptr, TD_ERROR_ICON);
+      ask(L"That did not work", error_text(e), {}, nullptr, TD_ERROR_ICON);
       continue;
+    }
+    // Steam's launch options: only when they have to change, as Steam must be closed for that.
+    const bool want = hit == 10 && way != kIcon;
+    bool done = steam::is_set(kApp, "mw3ss.exe") == want;
+    if (!done || want) {  // the folder may be another one now
+      const bool on = steam::running();
+      if (!done && on && steam::in_game()) {
+        ask(L"Another game is running", L"Steam has to close for a moment to change how the game starts. Close the other game first.", {}, nullptr, TD_WARNING_ICON);
+      }
+      if (!done && on && !steam::in_game()) {
+        const std::vector<TASKDIALOG_BUTTON> go = {{31, L"Close Steam, set it and start Steam again\nTakes a few seconds; downloads go on afterwards"}, {32, L"Not now"}};
+        if (ask(want ? L"Let Play in Steam start the mod" : L"Let Play in Steam start the game without the mod", L"This is kept in Steam's settings, which can only be changed while Steam is closed. Launch options you have set yourself stay.", go, nullptr, TD_INFORMATION_ICON) == 31) {
+          if (steam::close()) {
+            done = steam::set(kApp, want ? dir + L"\\mw3ss.exe" : L"", "mw3ss.exe");
+            steam::open();
+          }
+        }
+      } else if (!on) {
+        done = steam::set(kApp, want ? dir + L"\\mw3ss.exe" : L"", "mw3ss.exe");
+      }
     }
     if (hit == 12) {
       DeleteFileW(shortcut_path().c_str());
-      ask(L"Uninstalled", L"The mod is gone. Start the game with Steam as before.\n\nDid you put mw3ss.exe into the game's launch options in Steam? Then clear them, or the game does not start any more.", {}, nullptr, nullptr, TD_INFORMATION_ICON);
+      ask(L"Uninstalled", done ? L"The mod is gone. Start the game with Steam as before."
+                               : L"The mod is gone, but Steam still wants to start it. In Steam right-click the game, Properties, General, and clear the Launch Options, or the game does not start any more.",
+          {}, nullptr, done ? TD_INFORMATION_ICON : TD_WARNING_ICON);
       return 0;
     }
-    if (shortcut) make_shortcut(dir);
+    if (way == kSteam && done) DeleteFileW(shortcut_path().c_str());
+    else make_shortcut(dir);  // also when Steam could not be set: there has to be a way to start it
+    std::wstring how = way == kSteam && done ? L"Press Play in Steam" : way == kBoth && done ? L"Press Play in Steam, or use \"MW3 Split-Screen\" on the desktop" : L"Start the game with \"MW3 Split-Screen\" on the desktop";
+    std::wstring hint;
+    if (!done && want) hint = L"\n\nPlay in Steam was not changed. Run this setup again, or put this into the game's Launch Options in Steam (right-click, Properties, General):\n\"" + dir + L"\\mw3ss.exe\" %command%";
+    if (!done && !want) hint = L"\n\nPlay in Steam still starts the mod. Clear the game's Launch Options in Steam (right-click, Properties, General) to change that.";
     ask(L"Installed",
-        std::wstring(L"1. Start Steam and connect both controllers.\n2. Start the game with ") + (shortcut ? L"\"MW3 Split-Screen\" on the desktop" : L"mw3ss.exe in the game's folder") +
-            L".\n3. Choose Special Ops, then SPLIT SCREEN.\n\nPlay offline: the PC version still has security holes in online Special Ops.\nControls and help: mw3ss-readme.txt in the game's folder.",
-        {}, nullptr, nullptr, TD_INFORMATION_ICON);
+        L"1. Start Steam and connect both controllers.\n2. " + how +
+            L".\n3. Choose Special Ops, then SPLIT SCREEN.\n\nPlay offline: the PC version still has security holes in online Special Ops.\nControls and help: mw3ss-readme.txt in the game's folder." + hint,
+        {}, nullptr, done ? TD_INFORMATION_ICON : TD_WARNING_ICON);
     return 0;
   }
 }
