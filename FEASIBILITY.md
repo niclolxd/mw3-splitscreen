@@ -27,10 +27,10 @@ second camera.
 - Controller-to-player mapping and "is local client valid" helpers are constant stubs (0x14008df10/30/40).
 - The 4 split-screen commands share an empty handler (0x1400045f0); the split-screen flag (0x140717484) is never set.
 - Loopback networking has one client queue (0x141fed620) and only routes socket 0 to the server (0x140249670).
-- No native gamepad code (IW-Pad supplies it and assumes player 1).
+- No native gamepad code (the mod brings its own for both players).
 
 ## Plan (Phase 2)
-Mod = a DLL loaded next to IW-Pad, with its own launcher.
+Mod = a DLL of our own with its own launcher; nothing else is needed.
 1. **Player 2 in the game:** start a Spec Ops mission as a local co-op host and occupy co-op slot 1 with a
    local "guest" whose usercmds the DLL injects directly into the server's per-client usercmd buffer
    (no second client, no network). Snapshots for slot 1 are dropped (no client reads them).
