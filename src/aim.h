@@ -205,7 +205,7 @@ void aim_frame(int player, uintptr_t ps, const AimView& v, bool assist, float x,
         for (int k = 0; k < 2; k++) s.meleeNow[k] = v.angles[k];
         float a[2];
         aim_angles(v.eye, t->at, a);
-        const float gap = sqrtf(t->distSq) - 30;
+        const float gap = at<uint32_t>(ps + 0xc) & 1 ? 0 : sqrtf(t->distSq) - 30;  // no step while lying down
         s.chargeDist = uint8_t(gap > 255 ? 255 : gap > 0 ? gap : 0), s.chargeYaw = a[1], s.chargeLeft = 0.3f;  // until the server has begun it
       }
     }
