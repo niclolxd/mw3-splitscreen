@@ -4359,9 +4359,8 @@ void hud_rect(float x, float y, float w, float h, const float* rgba) {
   draw_pic(x, y, w, h, 0, 0, 1, 1, rgba, at<void*>(0x14064fe88));
 }
 
-void* hud_font() {
-  static void* font = nullptr;
-  if (!font) font = reinterpret_cast<FindAsset_t>(va(0x1400a5a20))(0x18, "fonts/hudbigfont", 0);
+void* hud_font() {  // asked for every time: new video settings load the fonts again, and a remembered one is another font then
+  void* font = reinterpret_cast<FindAsset_t>(va(0x1400a5a20))(0x18, "fonts/hudbigfont", 0);
   return font ? font : at<void*>(0x14064fe38);
 }
 

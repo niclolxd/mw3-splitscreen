@@ -17,6 +17,8 @@ For whoever works on this, person or AI. The aim: find faults before a player do
 
 ## Known open in MW3
 
+- [ ] Crosshair green over the other player: both players, near and far, and not through a wall. Player 1's crosshair and scopes in all three layouts and with another HUD SIZE
+- [ ] Change the resolution in the options, then play for two: the pause menu of player 2 and the ammo in the usual font (`hud_font`). `vid_restart` in the mailbox ENDS the match
 - [ ] Player 1's controller is our own code since 12-28 (`p1_buttons`, `hook_p1_mouse`, `hook_p1_remote`): with real pads of both kinds in missiles, drones and hacked turrets, behind mounted guns, in the armories, in the campaign and alone
 - [ ] Player 1's prompts at the armories and in a dog attack, with a controller, on both kinds of pad
 - [ ] `!render W H` in a test build imitates a lower render size: look at drones, scopes and cameras of both players with it

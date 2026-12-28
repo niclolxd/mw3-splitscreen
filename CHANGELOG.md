@@ -1,5 +1,12 @@
 # Changes
 
+## Not released yet
+
+- Side by side, player 1's crosshair was only half as large as player 2's, and its gap did not show where the bullets go. It also changed with HUD SIZE, in every layout. Same gun, same crosshair now (seen in pictures, side by side)
+- The crosshair turns green over the other player, for both, as far as the gun reaches. The game itself does that for its own soldiers only. Not seen in play yet
+- After a change of the video settings the pause menu of player 2 and the ammo came in another, smaller font until the game was started again. Not tried yet
+- Player 2 with a real controller (DualSense) in Survival, four waves: moving, aiming with the aim assist, buying, changing guns, pausing and changing the layout
+
 ## v0.6.0 (2026-12-28)
 
 - **All Special Ops missions and Survival maps can be chosen from the start.** Their groups opened with the rank (up to 24); now none needs one. Rank, stars and best times stay as they are
