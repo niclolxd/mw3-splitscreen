@@ -4893,7 +4893,10 @@ const char* mark_of(const char* binding, bool ps) {
       {"+gostand", "CROSS", "A"},        {"+stance", "CIRCLE", "B"},        {"+togglecrouch", "CIRCLE", "B"},
       {"toggleprone", "CIRCLE", "B"},      {"togglecrouch", "CIRCLE", "B"},      {"+prone", "CIRCLE", "B"},
       {"+throw", "L2", "LT"},             {"+speed", "L2", "LT"},             {"+holdbreath", "L3", "L3"},
-      {"weapnext", "TRIANGLE", "Y"},     {"+frag", "R1", "RB"},             {"+smoke", "L1", "LB"},
+      {"goprone", "CIRCLE", "B"},          {"gocrouch", "CIRCLE", "B"},          {"lowerstance", "CIRCLE", "B"},
+      {"+movedown", "CIRCLE", "B"},        {"+moveup", "CROSS", "A"},            {"raisestance", "CROSS", "A"},
+      {"+scores", "BACK", "BACK"},         {"togglemenu", "START", "START"},     {"pause", "START", "START"},
+      {"weapprev", "TRIANGLE", "Y"},       {"weapnext", "TRIANGLE", "Y"},     {"+frag", "R1", "RB"},             {"+smoke", "L1", "LB"},
       {"+attack", "R2", "RT"},           {"+speed_throw", "L2", "LT"},      {"+toggleads", "L2", "LT"},
       {"+melee", "R3", "R3"}, {"+changezoom", "R3", "R3"},            {"+sprint", "L3", "L3"},           {"+breath", "L3", "L3"},
       {"+actionslot 1", "D-PAD UP", "D-PAD UP"},     {"+actionslot 2", "D-PAD DOWN", "D-PAD DOWN"},
@@ -4920,7 +4923,7 @@ int __fastcall hook_key_name(int lc, const char* binding, char* out, int size) {
 #endif
   if (GetCurrentThreadId() != g_mainThread || !binding) return r;
   // driving and boats: the left stick
-  const bool move = !strncmp(binding, "+forward", 8) || !strncmp(binding, "+back", 5) || !strncmp(binding, "+move", 5);
+  const bool move = !strncmp(binding, "+forward", 8) || !strncmp(binding, "+back", 5) || (!strncmp(binding, "+move", 5) && strncmp(binding, "+moveup", 7));
   if (g_local && move && strncmp(binding, "+movedown", 9) && (g_p2Text || p1_on_pad())) {
     snprintf(out, size_t(size), "%s", button_mark("LEFT STICK", p1_ps()));
     return r;
@@ -7885,6 +7888,7 @@ bool install_m5() {
   if (!g_origMenuPaint) return false;
   static const uint8_t rect[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x63, 0x44, 0x24, 0x30};
   if (!patch_call(0x1402b07ae, 0x1402adb00, reinterpret_cast<void*>(hook_key_name))) return false;
+  logf("button names in menus: %s", patch_call(0x1402a9ff7, 0x1402adb00, reinterpret_cast<void*>(hook_key_name)) ? "ok" : "FAILED");
   g_origApplyRect = reinterpret_cast<ApplyRect_t>(detour(0x14008d020, rect, sizeof rect, reinterpret_cast<void*>(hook_apply_rect), &g_origApplyRect));
   if (!g_origApplyRect) return false;
   static const uint8_t cbuf[] = {0x48, 0x89, 0x5c, 0x24, 0x08};
@@ -8147,6 +8151,29 @@ void mod_command(char* line) {
     g_aimDot = arg && *arg == '1';
   } else if (!strcmp(line, "!shop1") && arg) {  // open a menu for player 1
     reinterpret_cast<int(__fastcall*)(int, const char*, char)>(va(0x14029ce80))(0, arg, 1);
+  } else if (!strcmp(line, "!prompts1")) {  // what the game makes of player 1's prompts, in all its ways
+    auto tell = [](const char* what, const char* from, const char* s) {
+      std::string t;
+      for (const char* c = s ? s : "-"; *c; c++) t += *c == '\x01' ? std::string("<PICTURE ") + (c[1] ? *++c : '?') + ">" : std::string(1, *c);
+      logf("prompt %s: %s -> %s", what, from, t.c_str());
+    };
+    logf("prompts: player 1 on a pad %d", p1_on_pad());
+    const int hint = at<int>(0x140539e5c);
+    for (int i = 0; i < 32; i++) {
+      const char* raw = reinterpret_cast<const char* (*)(int)>(va(0x140078c20))(i + 0x92);
+      if (!raw || !*raw) continue;
+      at<int>(0x140539e5c) = i;
+      tell("hint", raw, hook_hint_text(0));
+    }
+    at<int>(0x140539e5c) = hint;
+    for (const char* b : {"+activate", "+usereload", "+reload", "+gostand", "+stance", "togglecrouch", "toggleprone", "goprone", "gocrouch", "lowerstance", "raisestance", "+movedown", "+moveup", "+prone", "weapnext", "weapprev", "+frag", "+smoke",
+                          "+attack", "+speed_throw", "+toggleads_throw", "+throw", "+ads", "+melee", "+melee_zoom", "+melee_breath", "+breath_sprint", "+sprint", "+holdbreath", "+changezoom", "+actionslot 1", "+actionslot 2", "+actionslot 3",
+                          "+actionslot 4", "+scores", "togglemenu", "pause", "skip", "+forward", "+back", "+moveleft", "+moveright"}) {
+      char from[80], out[400] = "";
+      snprintf(from, sizeof from, "[{%s}]", b);
+      reinterpret_cast<void (*)(int, const char*, char*, int)>(va(0x1402b06f0))(0, from, out, sizeof out);
+      tell("text", b, out);
+    }
   } else if (!strcmp(line, "!key1") && arg) {
     reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0))(0, atoi(arg), 1);
     reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14029baa0))(0, atoi(arg), 0);
