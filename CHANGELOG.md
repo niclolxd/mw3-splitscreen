@@ -2,6 +2,7 @@
 
 ## Not released yet
 
+- **All Special Ops missions and Survival maps can be chosen from the start.** Their groups opened with the rank (up to 24); now none needs one. Rank, stars and best times stay as they are
 - **Turning with the stick and the aim assist follow the rules and numbers of the console game**, for both players (`src/aim.h`): the stick's curve, slower turning while an enemy is near the crosshair and in the gun's range,
   the view following an enemy who moves past, swinging onto the nearest one when starting to aim, and the turn and the step of the knife (player 2 had neither; player 1's is the game's own).
   Measured in Survival with simulated controllers. AIM ASSIST in either pause menu still switches it off (tried for player 2). Not tried: with a real controller, behind a mounted gun, with a riot shield, two guns at once

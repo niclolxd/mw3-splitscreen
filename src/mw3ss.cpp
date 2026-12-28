@@ -7691,7 +7691,41 @@ void lobby_pad_menu(WORD pressed) {  // player 2's pad at the menus
     if (pressed & X_B) g_lobby.ready[1] = false;
   }
 }
+// The groups of Survival maps and missions open with the rank (7, 14, 24 and 4, 9, 14); two friends on a new PC could only choose from the first.
+// The menus compare the rank with a table of the game (row: group, column 5: rank needed): there every group gets what the first one has, 0.
+// Rank, stars, best times and what is saved stay as they are.
+#ifdef MW3SS_TEST
+bool g_lockGroups = false;  // "!lock 1": to see them locked
+#endif
+void open_all_groups() {
+  struct Cell { const char* text; int hash; };
+  struct Table { const char* name; int columns, rows; Cell* cells; }* t = nullptr;
+  reinterpret_cast<void(__fastcall*)(const char*, Table**)>(va(0x1402c0430))("sp/specOpsTable.csv", &t);
+  if (!t || !t->cells || t->columns < 6) return;
+  auto cell = [&](int row, int column) -> Cell& { return t->cells[row * t->columns + column]; };
+  auto row_of = [&](const char* group) {
+    for (int r = 0; r < t->rows; r++)
+      if (cell(r, 1).text && !strcmp(cell(r, 1).text, group)) return r;
+    return -1;
+  };
+  const int first = row_of("so_survival_1");
+  if (first < 0 || !cell(first, 5).text || strcmp(cell(first, 5).text, "0")) return;  // not the table we know
+  Cell none = cell(first, 5);
+#ifdef MW3SS_TEST
+  if (g_lockGroups) none.text = "99";
+#endif
+  int opened = 0;
+  for (const char* kind : {"so_survival_", "so_mw3_mission_", "so_chaos_"})
+    for (int i = 2; i <= 4; i++) {
+      char group[32];
+      snprintf(group, sizeof group, "%s%d", kind, i);
+      if (const int r = row_of(group); r >= 0 && cell(r, 5).text && strcmp(cell(r, 5).text, none.text)) cell(r, 5) = none, opened++;
+    }
+  if (opened) logf("groups of missions: %d now need rank %s", opened, none.text);
+}
 void lobby_menus() {  // every frame at the menus
+  static DWORD looked = 0;
+  if (GetTickCount() - looked > 200) looked = GetTickCount(), open_all_groups();
   static char last[64] = "";
   static bool open = false;  // the two missions for two players only are open
   Lobby& l = g_lobby;
@@ -8122,6 +8156,8 @@ void mod_command(char* line) {
       }
       if (row[0] != ';') logf("csv %d: %s", r, row);
     }
+  } else if (!strcmp(line, "!lock")) {
+    g_lockGroups = arg && *arg == '1';
   } else if (!strcmp(line, "!level50")) {
     g_level50 = !arg || *arg != '0';
 #ifdef MW3SS_TEST
