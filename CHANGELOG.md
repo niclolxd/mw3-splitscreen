@@ -1,6 +1,6 @@
 # Changes
 
-## Not released yet
+## v0.6.1 (2026-12-28)
 
 - Side by side, player 1's crosshair was only half as large as player 2's, and its gap did not show where the bullets go. It also changed with HUD SIZE, in every layout. Same gun, same crosshair now (seen in pictures, side by side)
 - The crosshair turns green over the other player, for both, as far as the gun reaches. The game itself does that for its own soldiers only. Not seen in play yet
