@@ -6043,6 +6043,9 @@ void log_view(const char* who, uintptr_t parms, uintptr_t v) {
        f[16], f[21], f[24], f[25]);
   logf("%s render %d %d %d %d display %d %d %d %d scissor %d %d %d %d", who, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
 }
+#ifdef MW3SS_TEST
+int g_viewFix = 2;  // "!viewfix N", 0: as the game does it, 1: only the last step put right, 2: the wiping too
+#endif
 void __fastcall hook_pip_scene(uintptr_t a1, uintptr_t parms, uintptr_t a3, uintptr_t a4) {  // 0x1401d831e
 #ifdef MW3SS_TEST
   const Timed t(2);
@@ -6065,24 +6068,76 @@ void hook_view_out(uintptr_t view, char direct) {  // calls of 0x1401939f0, in t
   const uint32_t rw = at<uint32_t>(0x141888670), rh = at<uint32_t>(0x141888674), dw = at<uint32_t>(0x141888678), dh = at<uint32_t>(0x14188867c);
   uint32_t* const r = reinterpret_cast<uint32_t*>(view + 0x160);
 #ifdef MW3SS_TEST
+  if (g_split) {  // every new combination of places, once
+    static uint32_t seen[64][13];
+    static int n = 0;
+    uint32_t now[13];
+    memcpy(now, reinterpret_cast<const void*>(view + 0x140), 48);
+    now[12] = uint32_t(direct) | uint32_t(at<int>(0x1415e9480)) << 8;
+    bool known = false;
+    for (int i = 0; i < n; i++) known |= !memcmp(seen[i] + 4, now + 4, 36);
+    if (!known && n < 64) {
+      memcpy(seen[n++], now, sizeof now);
+      logf("view place: %u %u %u %u | %u %u %u %u, direct %d, target %d, blur %d, render %u %u, fix %d", now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11], direct, at<int>(0x1415e9480),
+           *reinterpret_cast<uint8_t*>(view + 0x32c), rw, rh, g_viewFix);
+    }
+  }
+#endif
+#ifdef MW3SS_TEST
   static int told = 0;
   if (g_split && told < 400) {
     const uint32_t* v = reinterpret_cast<const uint32_t*>(view + 0x140);
     if (++told % 80 < 2) logf("view out: %u %u %u %u | %u %u %u %u | %u %u %u %u, direct %d, render %u %u display %u %u target %d %d", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], direct, rw, rh, dw, dh, at<int>(0x1415e9480), at<int>(0x1415e9484));
   }
 #endif
-  if (g_split && dw && dh && (rw != dw || rh != dh)) {
-    const Half h = half_of(2);
-    if (r[0] == uint32_t(h.x) && r[1] == uint32_t(h.y) && r[2] == uint32_t(h.w) && r[3] == uint32_t(h.h)) {
-      const uint32_t x = r[0] * rw / dw, y = r[1] * rh / dh;
-      r[2] = (r[0] + r[2]) * rw / dw - x, r[3] = (r[1] + r[3]) * rh / dh - y, r[0] = x, r[1] = y;
 #ifdef MW3SS_TEST
-      static bool said = false;
-      if (!said) said = true, logf("view out: player 2 moved to %u %u %u %u", r[0], r[1], r[2], r[3]);
+  if (g_viewFix)
 #endif
+  if (g_split && dw && dh && (rw != dw || rh != dh)) {
+    for (int player = 1; player <= 2; player++) {  // player 1's too, when it is the right or the lower one
+      const Half h = half_of(player);
+      if (r[0] != uint32_t(h.x) || r[1] != uint32_t(h.y) || r[2] != uint32_t(h.w) || r[3] != uint32_t(h.h)) continue;
+      uint32_t was[4];
+      memcpy(was, r, sizeof was);
+      r[0] = was[0] * rw / dw, r[1] = was[1] * rh / dh;
+      r[2] = (was[0] + was[2]) * rw / dw - r[0], r[3] = (was[1] + was[3]) * rh / dh - r[1];
+      reinterpret_cast<void (*)(uintptr_t, char)>(va(0x1401939f0))(view, direct);
+      if (player == 1) memcpy(r, was, sizeof was);  // its texts and menus come after this; player 2's place is still needed to cut it out of player 1's
+      return;
     }
   }
   reinterpret_cast<void (*)(uintptr_t, char)>(va(0x1401939f0))(view, direct);
+}
+// Before the extra camera is drawn its place is wiped in the picture of the render size, but with the numbers of the display: at a lower render size the wiping of
+// player 2's right half began too far to the right, and the strip before it now and then stayed black. Only for the wiping: what comes after it (blur, texts, menus)
+// needs the place as it is.
+void hook_view_wipe(float depth, uint32_t colour) {  // 0x14018e380
+  const auto wipe = reinterpret_cast<void (*)(float, uint32_t)>(va(0x14018e010));
+  const uint32_t rw = at<uint32_t>(0x141888670), rh = at<uint32_t>(0x141888674), dw = at<uint32_t>(0x141888678), dh = at<uint32_t>(0x14188867c);
+  const uintptr_t list = at<uintptr_t>(0x1415e5078);
+  if (!g_split || !list || !dw || !dh || (rw == dw && rh == dh)) return wipe(depth, colour);
+  const int which = *reinterpret_cast<int*>(list + 0x41a30) + (*reinterpret_cast<int*>(list + 0x41a3c) != 0);  // as the game picks it
+  uint32_t* const r = reinterpret_cast<uint32_t*>(*reinterpret_cast<uintptr_t*>(list + 0x41a40) + uintptr_t(which) * 0x14c0 + 0x160);
+  uint32_t was[4];
+  memcpy(was, r, sizeof was);
+#ifdef MW3SS_TEST
+  static uint32_t seen[16][6];
+  static int n = 0;
+  const uint32_t now[6] = {uint32_t(which), was[0], was[1], was[2], was[3], uint32_t(g_viewFix)};
+  bool known = false;
+  for (int i = 0; i < n; i++) known |= !memcmp(seen[i], now, sizeof now);
+  if (!known && n < 16) memcpy(seen[n++], now, sizeof now), logf("wipe: view %d, %u %u %u %u, render %u %u, fix %d", which, was[0], was[1], was[2], was[3], rw, rh, g_viewFix);
+  if (g_viewFix < 2) return wipe(depth, colour);
+#endif
+  for (int player = 1; player <= 2; player++) {
+    const Half h = half_of(player);
+    if (was[0] != uint32_t(h.x) || was[1] != uint32_t(h.y) || was[2] != uint32_t(h.w) || was[3] != uint32_t(h.h)) continue;
+    r[0] = was[0] * rw / dw, r[1] = was[1] * rh / dh;
+    r[2] = (was[0] + was[2]) * rw / dw - r[0], r[3] = (was[1] + was[3]) * rh / dh - r[1];
+    break;
+  }
+  wipe(depth, colour);
+  memcpy(r, was, sizeof was);
 }
 typedef void(__fastcall* DrawMain_t)(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5);
 void __fastcall hook_main_scene(uintptr_t a1, uintptr_t view, uintptr_t parms, uintptr_t a4, uintptr_t a5) {  // 0x1401d86a3: log only
@@ -6193,7 +6248,26 @@ void hook_pip_grade(uintptr_t lc, uintptr_t view, uintptr_t visions, char night,
   if (g_split) *reinterpret_cast<uint8_t*>(visions + 0xe3a) = 0;  // or the game takes it for a fade of its own
 }
 
+#ifdef MW3SS_TEST
+// MW3SS_RENDER=1152x648: the scene really is drawn at this size and stretched to the screen, as the game does it on a Steam Machine
+// ("!render" only changes the numbers: the picture is not stretched and stops short).
+using MakeTargets_t = uint32_t(__fastcall*)();
+MakeTargets_t g_origMakeTargets = nullptr;
+uint32_t __fastcall hook_make_targets() {  // 0x1401d4040
+  unsigned w = 0, h = 0;
+  const char* const s = getenv("MW3SS_RENDER");
+  if (s && sscanf(s, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 180) {
+    at<unsigned>(0x141888670) = w, at<unsigned>(0x141888674) = h;
+    logf("test: drawn at %u x %u, shown at %u x %u", w, h, at<unsigned>(0x141888678), at<unsigned>(0x14188867c));
+  }
+  return g_origMakeTargets();
+}
+#endif
 bool install_m3() {
+#ifdef MW3SS_TEST
+  static const uint8_t targets[6] = {0x41, 0x56, 0x48, 0x83, 0xec, 0x70};
+  if (getenv("MW3SS_RENDER")) g_origMakeTargets = reinterpret_cast<MakeTargets_t>(detour(0x1401d4040, targets, sizeof targets, reinterpret_cast<void*>(hook_make_targets), &g_origMakeTargets));
+#endif
   if (!patch_call(0x14005482c, 0x1401d5ee0, reinterpret_cast<void*>(hook_pip_staged))) logf("hidden things: FAILED");
   if (!patch_call(0x14005478e, 0x14006c680, reinterpret_cast<void*>(hook_pip_grade))) logf("hurt look: FAILED");
   if (!patch_call(0x14006b838, 0x14006c680, reinterpret_cast<void*>(hook_grade))) logf("night vision glow: FAILED");
@@ -7932,6 +8006,8 @@ void mod_command(char* line) {
     g_sheet = atoi(arg) != 0;
   } else if (!strcmp(line, "!render") && arg) {  // as if the game ran at a lower render size
     sscanf(arg, "%u %u", &at<unsigned>(0x141888670), &at<unsigned>(0x141888674));
+  } else if (!strcmp(line, "!viewfix") && arg) {
+    g_viewFix = atoi(arg);
   } else if (!strcmp(line, "!place") && arg) {  // 0 to 3: where player 1's half is
     g_place = atoi(arg) % 6;
   } else if (!strcmp(line, "!say") && arg) {  // as if somebody in the mission said it
@@ -8322,6 +8398,7 @@ DWORD WINAPI init(void*) {
   logf("player 1's controller: %s", patch_call(0x14007e3c3, 0x14007d9f0, reinterpret_cast<void*>(hook_p1_mouse)) && patch_call(0x14007e37c, 0x14007de20, reinterpret_cast<void*>(hook_p1_remote)) ? "ok" : "FAILED");
   logf("picture of player 2 at a lower render size: %s", patch_call(0x14018e7b6, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) && patch_call(0x14018e8b5, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) &&
                                                           patch_call(0x1401941c9, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) ? "ok" : "FAILED");
+  logf("wiping at a lower render size: %s", patch_call(0x14018e380, 0x14018e010, reinterpret_cast<void*>(hook_view_wipe)) ? "ok" : "FAILED");
   logf("sound lengths: %s", sound_lengths_hooked() ? "ok" : "FAILED");
   logf("hint keys: %s", patch_call(0x1400527a2, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) &&
                                  patch_call(0x140052547, 0x1402b0050, reinterpret_cast<void*>(hook_key_of)) ? "ok" : "FAILED");

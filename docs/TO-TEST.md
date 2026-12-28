@@ -20,6 +20,7 @@ For whoever works on this, person or AI. The aim: find faults before a player do
 - [ ] Player 1's controller is our own code since 12-28 (`p1_buttons`, `hook_p1_mouse`, `hook_p1_remote`): with real pads of both kinds in missiles, drones and hacked turrets, behind mounted guns, in the armories, in the campaign and alone
 - [ ] Player 1's prompts at the armories and in a dog attack, with a controller, on both kinds of pad
 - [ ] `!render W H` in a test build imitates a lower render size: look at drones, scopes and cameras of both players with it
+- [ ] `MW3SS_RENDER=1152x648` in the environment of a test build really draws at that size (after `vid_restart` in a match); look at every place of the halves with it, by eye: a count of black strips does not see a strip of the other picture
 - [ ] The scripts of the missions themselves (`so_*.ff`) have not been searched for `level.player`; the 78 shared ones have, for distances only: all found are corrected (`shout_distance_here`). Not searched: looking
       directions, touching an area, rumble. The scripts are compiled, so text cannot be replaced as in MW2: correct the answer of the engine's function at that place instead
 - [ ] Mission scripts first: rumble, shaking and rockets, which were player-1-only in MW2
