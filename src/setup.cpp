@@ -20,10 +20,7 @@ static const wchar_t* const kList = L"mw3ss-installed.txt";  // what was install
 struct File { int id; const wchar_t* name; };
 static const File kFiles[] = {{101, L"mw3ss.exe"},
                               {102, L"mw3ss.dll"},
-                              {103, L"iw-pad.dll"},
-                              {104, L"mw3ss-readme.txt"},
-                              {105, L"mw3ss-iw-pad.txt"},
-                              {106, L"mw3ss-iw-pad-license.txt"}};
+                              {104, L"mw3ss-readme.txt"}};
 
 static const char* const kApp = "42680";  // number of the game on Steam
 
@@ -110,13 +107,17 @@ static std::string installed_list(const std::wstring& dir) {  // "" when the mod
   return list;
 }
 
+// Versions before 0.6 brought IW-Pad for player 1's controller. The mod does that itself now: what our setup put there goes.
+static void remove_iwpad(const std::wstring& dir, const std::string& list) {
+  if (list.find("iw-pad.dll") != std::string::npos)
+    for (const wchar_t* n : {L"iw-pad.dll", L"iw-pad.log", L"iw-pad.old.log"}) DeleteFileW((dir + L"\\" + n).c_str());
+  for (const wchar_t* n : {L"mw3ss-iw-pad.txt", L"mw3ss-iw-pad-license.txt"}) DeleteFileW((dir + L"\\" + n).c_str());
+}
 static DWORD install(const std::wstring& dir) {  // 0 or the Windows error
   const std::string before = installed_list(dir);
-  const bool ours = before.empty() ? exists(dir + L"\\mw3ss.dll") : before.find("iw-pad.dll") != std::string::npos;
   std::string list;
   for (const File& file : kFiles) {
     const std::wstring to = dir + L"\\" + file.name;
-    if (file.id == 103 && !ours && exists(to)) continue;  // IW-Pad was installed by itself before: leave it
     HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(file.id), RT_RCDATA);
     HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
     if (!g) return ERROR_RESOURCE_DATA_NOT_FOUND;
@@ -124,6 +125,7 @@ static DWORD install(const std::wstring& dir) {  // 0 or the Windows error
     for (const wchar_t* c = file.name; *c; c++) list += char(*c);
     list += "\r\n";
   }
+  remove_iwpad(dir, before);
   return write_file(dir + L"\\" + kList, list.data(), DWORD(list.size()));
 }
 
@@ -148,15 +150,14 @@ static void make_shortcut(const std::wstring& dir) {
 
 static DWORD uninstall(const std::wstring& dir) {
   std::string list = installed_list(dir);
-  if (list.empty()) list = "mw3ss.exe mw3ss.dll iw-pad.dll";  // copied by hand
+  if (list.empty()) list = "mw3ss.exe mw3ss.dll";  // copied by hand
   for (const File& file : kFiles) {  // only names this setup knows, whatever the list says
     std::string name;
     for (const wchar_t* c = file.name; *c; c++) name += char(*c);
     if (list.find(name) != std::string::npos && !DeleteFileW((dir + L"\\" + file.name).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
   }
   for (const wchar_t* n : {L"mw3ss.log", L"mw3ss.cfg", kList}) DeleteFileW((dir + L"\\" + n).c_str());
-  if (list.find("iw-pad.dll") != std::string::npos)  // ours, so are its logs
-    for (const wchar_t* n : {L"iw-pad.log", L"iw-pad.old.log"}) DeleteFileW((dir + L"\\" + n).c_str());
+  remove_iwpad(dir, list);
   // The launcher makes this one, empty; with it the game started outside Steam does not go back to Steam.
   const std::wstring mark = dir + L"\\noship_create_steam_appid.txt";
   WIN32_FILE_ATTRIBUTE_DATA a{};
@@ -253,7 +254,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       way = play && !icon ? kSteam : icon && !play ? kIcon : kBoth;  // as it is now
     }
     std::vector<TASKDIALOG_BUTTON> b;
-    if (have) b.push_back({10, old ? L"Update\nInstall this version over the one that is there" : L"Install\nPuts the mod and IW-Pad (controller support) into the game's folder"});
+    if (have) b.push_back({10, old ? L"Update\nInstall this version over the one that is there" : L"Install\nPuts the mod into the game's folder"});
     b.push_back({11, have ? L"Choose another folder" : L"Choose the game's folder"});
     if (old) b.push_back({12, L"Uninstall\nRemoves the mod; the game itself is not changed"});
     const std::wstring text = have ? L"Game folder:\n" + dir + L"\n\nNothing else is needed. Your saves and the game's own files stay as they are."

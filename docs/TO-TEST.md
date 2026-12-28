@@ -17,10 +17,8 @@ For whoever works on this, person or AI. The aim: find faults before a player do
 
 ## Known open in MW3
 
-- [ ] A job of its own: take IW-Pad out. It does all of player 1's controller work (moving, aiming, triggers, menus, options, part of the HUD), about 40 places here refer to it. MW2 shows how player 1's pad works without it.
-      It is also the one part of another project in the mod (docs/PRINCIPLES.md)
+- [ ] Player 1's controller is our own code since 12-28 (`p1_buttons`, `hook_p1_mouse`, `hook_p1_remote`): with real pads of both kinds in missiles, drones and hacked turrets, behind mounted guns, in the armories, in the campaign and alone
 - [ ] Player 1's prompts at the armories and in a dog attack, with a controller, on both kinds of pad
-- [ ] Changing player 1's half in both pause menus with a controller, in the middle of a match
 - [ ] `!render W H` in a test build imitates a lower render size: look at drones, scopes and cameras of both players with it
 - [ ] The scripts of the missions themselves (`so_*.ff`) have not been searched for `level.player`; the 78 shared ones have, for distances only: all found are corrected (`shout_distance_here`). Not searched: looking
       directions, touching an area, rumble. The scripts are compiled, so text cannot be replaced as in MW2: correct the answer of the engine's function at that place instead

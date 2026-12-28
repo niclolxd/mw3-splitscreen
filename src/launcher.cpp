@@ -1,5 +1,4 @@
-// mw3ss.exe: starts iw5sp.exe from its own folder, passing all arguments through, then loads mw3ss.dll (and
-// IW-Pad's iw-pad.dll when it is installed next to the game, for controller support) into it.
+// mw3ss.exe: starts iw5sp.exe from its own folder, passing all arguments through, then loads mw3ss.dll into it.
 // Steam: set the MW3 launch option to   bash -c 'exec "${@/iw5sp.exe/mw3ss.exe}"' -- %command%   (SteamOS/Proton)
 // or start mw3ss.exe directly on Windows while Steam runs.
 #include <windows.h>
@@ -72,7 +71,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   dir.resize(dir.find_last_of(L"\\/") + 1);
   const std::wstring exe = dir + L"iw5sp.exe";
   if (!exists(exe)) {  // before anything is written into a folder that is not the game's
-    MessageBoxW(nullptr, L"iw5sp.exe is not in this folder.\n\nPut mw3ss.exe, mw3ss.dll and iw-pad.dll into the folder of Modern Warfare 3 (Steam: right-click the game, Manage, Browse local files).", L"MW3 split-screen", MB_ICONERROR);
+    MessageBoxW(nullptr, L"iw5sp.exe is not in this folder.\n\nPut mw3ss.exe and mw3ss.dll into the folder of Modern Warfare 3 (Steam: right-click the game, Manage, Browse local files).", L"MW3 split-screen", MB_ICONERROR);
     return 1;
   }
   if (!exists(dir + L"mw3ss.dll")) {
@@ -129,7 +128,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   WaitForInputIdle(pi.hProcess, 15000);
   Sleep(1500);
   bool ok = inject(pi.hProcess, dir + L"mw3ss.dll");
-  if (ok && exists(dir + L"iw-pad.dll")) inject(pi.hProcess, dir + L"iw-pad.dll");
   if (!ok && WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) {
     MessageBoxW(nullptr, L"The game exited before mw3ss.dll could load.", L"MW3 split-screen", MB_ICONERROR);
   } else if (!ok) {

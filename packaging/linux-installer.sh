@@ -216,13 +216,9 @@ put() { cp -- "$1" "$game/$2.new" && mv -f -- "$game/$2.new" "$game/$2" || { rm 
 installed="$MOD.exe $MOD.dll"
 put "$tmp/mod/$MOD.exe" "$MOD.exe"
 put "$tmp/mod/$MOD.dll" "$MOD.dll"
-# IW-Pad (controller of player 1) comes with it; one that was there before the mod stays
-if [ ! -f "$game/iw-pad.dll" ] || grep -qs iw-pad.dll "$game/$LIST"; then
-  put "$tmp/mod/iw-pad.dll" iw-pad.dll
-  installed="$installed iw-pad.dll"
-fi
-put "$tmp/mod/third-party/IW-Pad.txt" "$MOD-iw-pad.txt"
-put "$tmp/mod/third-party/IW-Pad-LICENSE.txt" "$MOD-iw-pad-license.txt"
+# Versions before 0.6 brought IW-Pad for player 1's controller; the mod does that itself now. One that was there before the mod stays.
+if grep -qs iw-pad.dll "$game/$LIST"; then rm -f -- "${game:?}/iw-pad.dll" "${game:?}/iw-pad.log" "${game:?}/iw-pad.old.log"; fi
+rm -f -- "${game:?}/${MOD:?}-iw-pad.txt" "${game:?}/${MOD:?}-iw-pad-license.txt"
 [ -f "$tmp/mod/README.txt" ] && put "$tmp/mod/README.txt" "$MOD-readme.txt"
 printf '%s' "$installed" > "$game/$LIST"
 

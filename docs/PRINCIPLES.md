@@ -16,4 +16,4 @@ What we cannot promise: the game is sold with Steam's copy protection. The mod d
 
 ## In use now
 
-IW-Pad v0.1.3 (controller of player 1) is the one part that is not ours. It lies in the release itself, the exact version we tested, checked by SHA-256 when the release is built. It is to be replaced by our own code.
+Nothing. IW-Pad, which did player 1's controller before, is replaced by our own code (`p1_buttons`, `hook_p1_mouse` in `src/mw3ss.cpp`).

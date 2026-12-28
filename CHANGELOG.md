@@ -2,6 +2,12 @@
 
 ## Not released yet
 
+- **Player 1's controller is the mod's own code now; IW-Pad is no longer needed or included.** The setup removes the copy it once installed (one you installed yourself stays, but is not loaded any more).
+  Turning and walking were measured before and after and are the same; the look settings are taken over from the game's config. PlayStation controllers work for player 1 as well.
+  Settings of player 1 stand at the bottom of the pause menu, when playing alone too. Playing alone shows the PC version's own HUD again, without the console style one IW-Pad made
+- When player 1's controller dropped out in the pause menu, that counted as all buttons at once and changed the settings
+- "Back ESC" in the game's menus shows the B (Circle) button when a controller is used
+- Not tried: player 1 with a real controller on the new code (tried with a simulated one: menus, lobby, pause, moving, aiming, shooting, grenades, knife, reviving), a PlayStation controller for player 1, steering missiles and drones, mounted guns, the armories, the campaign and playing alone
 - Classic view and side by side: when the game draws at a lower size than the screen has (as on a Steam Machine), player 2's picture began too far to the right, with old remains in the strip beside it
 - Player 1's prompts showed codes such as "iwpad09" where a button belongs (dog attack, armories). The buttons are there now (seen on a test page with the same codes, not yet in play)
 - Player 1's half (top, bottom, left, right, classic) can be changed during a match: in player 1's pause menu with the D-pad left and right, in player 2's in the row PLAYER 1'S HALF. Changing it with a controller has not been tried

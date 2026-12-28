@@ -29,12 +29,11 @@ On Linux (SteamOS, Steam Deck, Steam Machine): download `mw3-splitscreen-linux-i
 
 Download `mw3-splitscreen-setup` from the [latest release](https://github.com/niclolxd/mw3-splitscreen/releases) and run it: it finds the
 game through Steam, installs everything and lets you choose: start with Play in Steam, with an icon of its own, or both. Windows may warn that it does not know the program (it is
-not signed). There is also a zip to copy by hand. Both include [IW-Pad](https://github.com/GalvarinoDev/IW-Pad) (GPLv3, by
-GalvarinoDev) unmodified, for player 1's controller, with its licence and source link.
+not signed). There is also a zip to copy by hand.
 
 ## How it works
 
-- `src/launcher.cpp` (`mw3ss.exe`): starts `iw5sp.exe` and loads `mw3ss.dll` (and `iw-pad.dll`).
+- `src/launcher.cpp` (`mw3ss.exe`): starts `iw5sp.exe` and loads `mw3ss.dll`.
 - `src/mw3ss.cpp` (`mw3ss.dll`): hooks the game. Player 2 is the second client of the game's own Spec Ops co-op
   mode, hosted locally with no network; its input is built from a controller each server frame.
 - `FEASIBILITY.md` and `reports/` hold the reverse-engineering notes for each milestone.
