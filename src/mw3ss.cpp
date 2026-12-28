@@ -1,8 +1,10 @@
 // mw3ss.dll: MW3 split-screen mod for iw5sp.exe (Steam x64 build, see FEASIBILITY.md). Loaded by mw3ss.exe.
 // Milestone 0: logging, call-site hooks, and a command mailbox (mw3ss_cmd.txt next to the exe is executed as
 // console commands once per frame, then deleted) for driving tests from outside the game.
+#include <algorithm>
 #include <new>
 #include <string>
+#include <vector>
 #include <windows.h>
 #include <d3d9.h>
 #include <objbase.h>
@@ -1085,6 +1087,8 @@ void rumble_frame();
 void game_key(int command, int id) {  // 0x14007c3a0: what stands behind every bound key; numbers as in the list at 0x1404c1870, up is one more than down
   reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14007c3a0))(0, command, id);
 }
+// Buttons for the shortcuts of the menus: outside a match only (in one X shares money and the triggers change settings), not in our lobby (Y swaps the controllers), and not while a name is typed.
+bool menu_shortcuts() { return at<int>(0x1406e2558) <= 1 && !lobby_page() && !at<int>(0x142615f80) && !at<int>(0x142615f84); }
 void menu_key(int key) {  // 0x14007eaf0, a key of the keyboard: down and up
   auto event = reinterpret_cast<void(__fastcall*)(int, int, int)>(va(0x14007eaf0));
   event(0, key, 1), event(0, key, 0);
@@ -1138,6 +1142,15 @@ void p1_buttons() {  // once per picture
       const bool first = !(was & k.button);
       if (first || ((k.button & (X_UP | X_DOWN | X_LEFT | X_RIGHT)) && int(t - next) > 0)) menu_key(k.key), next = t + (first ? 400 : 120);
     }
+    // Shortcuts that only had a key: Friends (F), Filter (F1), pages, top and bottom of a list. The hints name them the same way (shop_label).
+    static WORD shortWas = 0;
+    static const struct { WORD button; int key; } kShort[] = {{X_Y, 'f'}, {X_X, 167}, {X_LB, 164}, {X_RB, 163}, {1, 165}, {2, 166}};  // 1, 2: the triggers
+    const WORD s = WORD((p.buttons & (X_Y | X_X | X_LB | X_RB)) | (p.lt > 100 ? 1 : 0) | (p.rt > 100 ? 2 : 0));
+    if (!menuWas) shortWas = s;
+    if (menu_shortcuts())
+      for (const auto& k : kShort)
+        if (s & ~shortWas & k.button) menu_key(k.key);
+    shortWas = s;
     was = m;
     g_p1PadHeld |= p.buttons;  // what is down when the menu closes does nothing in the match
   } else if (match) {
@@ -7144,7 +7157,19 @@ const char* shop_label(const char* text) {
   if (!text || GetCurrentThreadId() != g_mainThread) return text;
   const bool ps = g_shopText == 2 ? p2_ps() : p1_ps();
   if (g_shopText != 2 && !p1_on_pad()) return text;
-  if (!g_shopText && (strlen(text) > 40 || !strstr(text, "ESC") || !game_menu_up())) return text;  // "Back ESC" in every other menu of the game
+  if (!g_shopText && (strlen(text) > 40 || !game_menu_up())) return text;
+  if (!g_shopText && !strstr(text, "ESC")) {  // "Friends ^2F^7" and so on in the menus outside a match; "Back ESC" below in every menu
+    static const struct { const char *key, *button; } kKeys[] = {{"F", "Y"}, {"F1", "X"}, {"PGUP", "LB"}, {"PGDN", "RB"}, {"HOME", "LT"}, {"END", "RT"}};
+    const char* c = menu_shortcuts() ? strchr(text, '^') : nullptr;
+    if (!c || !c[1]) return text;
+    for (const auto& k : kKeys)
+      if (const size_t n = strlen(k.key); !strncmp(c + 2, k.key, n) && (!c[2 + n] || c[2 + n] == '^')) {
+        char* o = out[turn++ & 3];
+        snprintf(o, sizeof out[0], "%.*s%s%s", int(c - text), text, button_mark(k.button, ps), c + 2 + n);
+        return o;
+      }
+    return text;
+  }
   const size_t n = strlen(text);
   if (n < 2 || n > 200) return text;
   const char *from = nullptr, *to = nullptr;
@@ -7928,6 +7953,83 @@ void pdata_dump(const char* want) {
 }
 
 // Mailbox lines starting with '!' are mod commands: "!start <map> [survival]", "!stop", "!split 0|1".
+// "!walk MENU MENU ...": opens each menu, goes through it with player 1's (simulated) controller alone, and tells which rows it never came to and
+// whether B leaves it.
+struct { char list[2000]; char menu[64]; int step = 0, moves = 0, dir = 0; DWORD at = 0; std::vector<int> seen; } g_walk;
+void walk_frame() {
+  auto& w = g_walk;
+  const DWORD t = GetTickCount();
+  if (w.at && int(t - w.at) < 0) return;
+  const uintptr_t m = reinterpret_cast<uintptr_t(*)(uintptr_t)>(va(0x1402aaa80))(va(0x142605050));
+  const char* name = m ? *reinterpret_cast<const char* const*>(m + 8) : "";
+  if (!name) name = "";
+  if (w.step == 0) {
+    if (!w.list[0]) return;
+    if (name[0] && strcmp(name, "main_selection") && strcmp(name, "main_specops") && w.moves++ < 12) {  // what the last one left open
+      char line[100];
+      snprintf(line, sizeof line, "closemenu %s\n", name);
+      reinterpret_cast<Cbuf_AddText_t>(va(kCbufAddText))(0, line);
+      w.at = t + 150;
+      return;
+    }
+    char* sp = strchr(w.list, ' ');
+    if (sp) *sp = 0;
+    snprintf(w.menu, sizeof w.menu, "%s", w.list);
+    if (sp) memmove(w.list, sp + 1, strlen(sp + 1) + 1); else w.list[0] = 0;
+    if (!w.menu[0]) return;
+    char line[100];
+    snprintf(line, sizeof line, "openmenu %s\n", w.menu);
+    reinterpret_cast<Cbuf_AddText_t>(va(kCbufAddText))(0, line);
+    w.step = 1, w.moves = w.dir = 0, w.seen.clear(), w.at = t + 1300;
+    return;
+  }
+  const int cur = m ? *reinterpret_cast<int*>(*reinterpret_cast<uintptr_t*>(m) + 0xa8) : -1;
+  if (w.step == 1) {
+    if (strcmp(name, w.menu)) { logf("WALK %s: did not open (\"%s\" is there)", w.menu, name); w.step = 0; return; }
+    if (std::find(w.seen.begin(), w.seen.end(), cur) == w.seen.end()) w.seen.push_back(cur), w.moves = 0;
+    else w.moves++;
+    if (w.moves > 2) w.moves = 0, w.dir++;  // round: down, then up
+    if (w.dir < 2 && w.seen.size() < 90) {
+      static const WORD kDir[] = {X_DOWN, X_UP};
+      g_p1Fake = XPad{}, g_p1Fake.buttons = kDir[w.dir], g_p1FakeUntil = GetTickCount() + 60;
+      w.at = t + 130;
+      return;
+    }
+    const int n = *reinterpret_cast<int*>(m + 0xb8);
+    uintptr_t* items = *reinterpret_cast<uintptr_t**>(m + 0xc0);
+    auto rect = [&](int i) { return reinterpret_cast<float*>(items[i] + 8); };
+    std::string got, lost, keys;
+    auto list = [&](uintptr_t k) {
+      for (int left = 40; k && left; k = *reinterpret_cast<uintptr_t*>(k + 16), left--) keys += " " + std::to_string(*reinterpret_cast<int*>(k)) + (*reinterpret_cast<int*>(k) > 32 && *reinterpret_cast<int*>(k) < 127 ? std::string("=") + char(*reinterpret_cast<int*>(k)) : "");
+    };
+    list(*reinterpret_cast<uintptr_t*>(*reinterpret_cast<uintptr_t*>(m) + 0x40));
+    for (int i = 0; i < n; i++)
+      if (items[i] && *reinterpret_cast<uintptr_t*>(items[i] + 0x160) && reinterpret_cast<uintptr_t (*)(int, uintptr_t)>(va(0x1402b21b0))(0, items[i])) keys += " [" + std::to_string(i) + "]", list(*reinterpret_cast<uintptr_t*>(items[i] + 0x160));
+    if (!keys.empty()) logf("WALK %s KEYS:%.500s", w.menu, keys.c_str());
+    for (int i : w.seen)
+      if (i >= 0 && i < n) got += std::string(" ") + std::to_string(i) + ":" + (*reinterpret_cast<const char**>(items[i]) ? *reinterpret_cast<const char**>(items[i]) : "-");
+    for (int i = 0; i < n; i++) {
+      if (!items[i] || !reinterpret_cast<uintptr_t (*)(int, uintptr_t)>(va(0x1402b1de0))(0, items[i])) continue;
+      bool ok = false;
+      for (int k : w.seen) ok = ok || (k >= 0 && k < n && (k == i || (fabsf(rect(k)[0] - rect(i)[0]) < 2 && fabsf(rect(k)[1] - rect(i)[1]) < 2)));
+      char one[160];
+      snprintf(one, sizeof one, " %d:%s(type %d at %.0f %.0f, %.0f x %.0f)", i, *reinterpret_cast<const char**>(items[i]) ? *reinterpret_cast<const char**>(items[i]) : "-", *reinterpret_cast<int*>(items[i] + 0xc4), rect(i)[0], rect(i)[1], rect(i)[2], rect(i)[3]);
+      if (!ok) lost += one;
+    }
+    logf("WALK %s: %d rows:%.700s", w.menu, int(w.seen.size()), got.c_str());
+    if (!lost.empty()) logf("WALK %s NOT REACHED:%.900s", w.menu, lost.c_str());
+    g_p1Fake = XPad{}, g_p1Fake.buttons = X_B, g_p1FakeUntil = GetTickCount() + 60;
+    w.step = 2, w.at = t + 500;
+    return;
+  }
+  if (!strcmp(name, w.menu)) {
+    logf("WALK %s: B does not leave it", w.menu);
+    char line[100];
+    snprintf(line, sizeof line, "closemenu %s\n", w.menu);
+    reinterpret_cast<Cbuf_AddText_t>(va(kCbufAddText))(0, line);
+  }
+  w.step = 0, w.at = t + 200;
+}
 void mod_command(char* line) {
   char* arg = strchr(line, ' ');
   if (arg) *arg++ = 0;
@@ -8066,6 +8168,8 @@ void mod_command(char* line) {
       }
   } else if (!strcmp(line, "!walklog")) {
     g_walkLog = 80;
+  } else if (!strcmp(line, "!walk") && arg) {
+    snprintf(g_walk.list + strlen(g_walk.list), sizeof g_walk.list - strlen(g_walk.list), "%s%s", g_walk.list[0] ? " " : "", arg);
   } else if (!strcmp(line, "!p1pad") && arg) {  // "!p1pad BUTTONS MS": player 1's controller holds these
     unsigned b = 0;
     int ms = 100;
@@ -8269,6 +8373,7 @@ void hook_draw_screen_field() {
   menu_frame();
   reinterpret_cast<Void_t>(va(kScrDrawScreenField))();
 #ifdef MW3SS_TEST
+  walk_frame();
   run_mailbox();
 #endif
 }

@@ -2,6 +2,7 @@
 
 ## Not released yet
 
+- Shortcuts of the menus that only had a key have buttons now, and the hints show them: Friends (Y), Filter (X), pages (LB, RB), top and bottom of the leaderboards (LT, RT). Seen with a simulated controller; every menu that could be opened was walked through with it, and each row was reached
 - **Player 1's controller is the mod's own code now; IW-Pad is no longer needed or included.** The setup removes the copy it once installed (one you installed yourself stays, but is not loaded any more).
   Turning and walking were measured before and after and are the same; the look settings are taken over from the game's config. PlayStation controllers work for player 1 as well.
   Settings of player 1 stand at the bottom of the pause menu, when playing alone too. Playing alone shows the PC version's own HUD again, without the console style one IW-Pad made
