@@ -611,9 +611,10 @@ float norm180(float a) {
 // The game's pause menu only freezes the game in solo play (0x140083ae0: not in co-op, where the partner is online).
 // Here both players sit at one PC, so either player's menu pauses for both, through the game's own cl_paused dvar.
 void hud_step(int by);
-void place_step(int by);
+void layout_step(int by);
+void side_step();
 const char* const kPlaceNames[] = {"TOP", "BOTTOM", "LEFT", "RIGHT", "CLASSIC, TOP", "CLASSIC, BOTTOM"};
-enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_FOV, M_HUD, M_VIEW, M_RUMBLE, M_RESTART, M_QUIT, M_COUNT };
+enum { M_RESUME, M_SENS, M_INVERT, M_ASSIST, M_FOV, M_HUD, M_LAYOUT, M_VIEW, M_RUMBLE, M_RESTART, M_QUIT, M_COUNT };
 extern bool g_aimAssist;
 struct P2Menu {
   bool open = false;
@@ -815,7 +816,8 @@ void p2_menu_input(const XPad& p, WORD pressed) {
       break;
     case M_FOV: fov_step(1, dx); break;
     case M_HUD: hud_step(dx); break;
-    case M_VIEW: if (a || dx) place_step(dx < 0 ? -1 : 1); break;
+    case M_LAYOUT: if (a || dx) layout_step(dx < 0 ? -1 : 1); break;
+    case M_VIEW: if (a || dx) side_step(); break;
     case M_RUMBLE: if (a || dx) g_rumble[1] = !g_rumble[1]; break;
     case M_INVERT: if (a || dx) g_p2Invert = !g_p2Invert; break;
     case M_ASSIST: if (a || dx) g_aimAssist = !g_aimAssist; break;
@@ -826,13 +828,20 @@ void p2_menu_input(const XPad& p, WORD pressed) {
 // Every frame: decide whether the game should be paused, and close player 2's menu when it can no longer be used.
 bool p1_read(XPad* out);
 const char* raw_top_menu();
+struct { bool open = false; int row = 0; } g_page;  // "SPLIT-SCREEN"
 DWORD g_p1FovAt = 0;  // when player 1 last changed their view
 // For a moment the pause menu is away and both halves are back: the menu's picture is a single one, with the game's own angle.
 bool fov_preview() {
+  if (g_page.open && (!g_local || !g_p1Menu || !strstr(raw_top_menu(), "pausedmenu"))) g_page.open = false;
+  if (g_page.open) return true;
   if (g_p1FovAt && (int(GetTickCount() - g_p1FovAt) > 1500 || !g_local || !g_p1Menu || !strstr(raw_top_menu(), "pausedmenu"))) g_p1FovAt = 0;
   return g_p1FovAt != 0;
 }
-void place_step(int by) { g_place = (g_place + by + 6) % 6; }  // player 1's half
+// The two choices as in the World at War mod: how the screen is shared, and which part is player 1's.
+const char* layout_name() { return g_place >= 4 ? "CLASSIC" : g_place >= 2 ? "SIDE BY SIDE" : "TOP AND BOTTOM"; }
+const char* side_name() { return g_place == 2 ? "LEFT" : g_place == 3 ? "RIGHT" : g_place & 1 ? "BOTTOM" : "TOP"; }
+void layout_step(int by) { g_place = (g_place / 2 + by + 3) % 3 * 2 + (g_place & 1), settings_save(); }
+void side_step() { g_place ^= 1, settings_save(); }
 void hud_step(int by) { g_hudSize = g_hudSize + by * 5 < 70 ? 70 : g_hudSize + by * 5 > 140 ? 140 : g_hudSize + by * 5; }
 constexpr float kLook[10] = {0.6f, 0.8f, 1.f, 1.25f, 1.5f, 1.8f, 2.2f, 2.7f, 3.3f, 4.f};  // what 1 to 10 stand for
 int p1_look() {
@@ -851,7 +860,6 @@ void p1_pad_settings(WORD pressed) {
   if (pressed & (X_RB | X_LB | X_Y | X_BACK | X_X)) settings_save();
   if (!g_local) return;  // the rest is about the two halves
   if (const int size = (pressed & X_R3) ? 1 : (pressed & X_L3) ? -1 : 0) hud_step(size), settings_save(), g_p1FovAt = GetTickCount() | 1;
-  if (const int on = (pressed & X_RIGHT) ? 1 : (pressed & X_LEFT) ? -1 : 0) place_step(on), settings_save(), g_p1FovAt = GetTickCount() | 1;
 }
 void p1_fov_input() {  // player 1's pause menu: the triggers, or the arrow keys left and right, do nothing else there
   static int was = 0;
@@ -859,7 +867,7 @@ void p1_fov_input() {  // player 1's pause menu: the triggers, or the arrow keys
   static WORD wasButtons = 0xFFFF;
   WORD buttons = 0xFFFF;
   int now = 0;
-  const bool up = g_p1Menu && !g_menu.open && strstr(raw_top_menu(), "pausedmenu");
+  const bool up = g_p1Menu && !g_menu.open && !g_page.open && strstr(raw_top_menu(), "pausedmenu");
   if (up) {
     XPad p{};
     if (p1_read(&p)) {
@@ -876,6 +884,7 @@ void p1_fov_input() {  // player 1's pause menu: the triggers, or the arrow keys
   wasButtons = buttons;
   if (fov_preview()) at<float>(0x14062d034) = at<float>(0x142605084) = 0.f;  // the blur behind open menus, set anew when they are painted
 }
+void pause_entry();
 void pause_frame() {
   using MenuOpen_t = bool (*)(int lc, const char* name);
   using SetInt_t = void (*)(uintptr_t dvar, int v);
@@ -889,6 +898,7 @@ void pause_frame() {
   if (!inMatch || !game_menu_up()) g_p1Menu = false;
   else if (reinterpret_cast<MenuOpen_t>(va(0x1402999b0))(0, "pausedmenu")) g_p1Menu = true;
   p1_fov_input();
+  pause_entry();
   if (g_menu.open && !p2_menu_allowed()) p2_menu_close();
   // Sometimes the game keeps "a menu has the input" after the mission briefing with no menu open: player 1 has no HUD
   // and no controls. Clear it when that lasts a second.
@@ -951,108 +961,17 @@ bool p2_trigger(BYTE rt) {
   return trigger_down(1, ch && !(at<uint32_t>(ch + 0xb0d8 + 0xac) & 0x1800) ? at<int>(ch + 0xb0d8 + 0x330) : 0, rt);
 }
 
-// ---- Aim assist ----
-// The server still builds the console game's target lists: per player, the enemies in view with a clear line (0x2c bytes
-// each at 0x1404dad90 + player * 0x210c: entity, distance squared, bounds min[3], max[3], velocity[3]; count after 0x40
-// of them). What the console game did with them is gone, so this part is new: slower look near a target, following it
-// while the player moves, and a short pull onto it when starting to aim down sights.
+// ---- Turning and aim assist ----
 bool g_aimAssist = true;  // player 2's pause menu; kept in mw3ss.cfg
 float p2_ads();
 int p2_camera_turret();
 extern float g_rawAng[3];
+extern float g_p2TanX, g_p2TanY;
 extern bool g_p2Remote;
 bool p2_eye_now(float out[3]);
-
-struct AimTarget {
-  int ent;
-  float yaw, pitch;    // from the view direction, degrees
-  float sizeYaw, sizePitch;  // half the target's size as seen, degrees
-  float dist;
-  float at[3];               // the point aimed at, in the world
-};
-
-bool best_target(int player, const float* eye, const float* view, AimTarget& best) {
-  const uintptr_t list = 0x1404dad90 + uintptr_t(player) * 0x210c;
-  const int count = at<int>(0x1404db890 + uintptr_t(player) * 0x210c);
-  float bestScore = 1e9f;
-  for (int i = 0; i < count && i < 64; i++) {
-    const uintptr_t t = list + uintptr_t(i) * 0x2c;
-    const int ent = at<int>(t);
-    if (ent < 2 || ent >= 0x7fe || at<uint8_t>(0x140f57cf0 + uintptr_t(ent) * 0x2a0) != 0xd) continue;  // soldiers only
-    const uintptr_t cent = 0x14054ea00 + uintptr_t(ent) * 0x1a8;
-    if (!(at<uint8_t>(cent + 0x18c) & 1)) continue;
-    // Aim at the body where it is drawn now, so it is right for someone crouching, crawling or lying down.
-    using TagOrigin_t = int(__fastcall*)(uintptr_t pose, uintptr_t obj, uint32_t tag, float* origin);
-    const uintptr_t obj = reinterpret_cast<uintptr_t(__fastcall*)(int, int)>(va(0x140246870))(at<uint16_t>(cent + 0x160), 0);
-    float chest[3], headAt[3];
-    auto tagAt = reinterpret_cast<TagOrigin_t>(va(0x1400403f0));
-    if (!obj || !tagAt(va(cent), obj, at<uint16_t>(0x1413b8284), chest)) continue;
-    if (!tagAt(va(cent), obj, at<uint16_t>(0x1413b8286), headAt)) memcpy(headAt, chest, sizeof headAt);
-    float d[3];
-    for (int k = 0; k < 3; k++) d[k] = chest[k] - eye[k];
-    float tall = headAt[2] - at<float>(cent + 0x20);  // head above the feet
-    tall = tall < 16.f ? 16.f : tall > 70.f ? 70.f : tall;
-    const float flat = sqrtf(d[0] * d[0] + d[1] * d[1]), dist = sqrtf(flat * flat + d[2] * d[2]);
-    if (flat < 20.f || dist > 2500.f) continue;
-    AimTarget a;
-    a.ent = ent;
-    a.yaw = norm180(atan2f(d[1], d[0]) * 57.29578f - view[1]);
-    a.pitch = norm180(-atan2f(d[2], flat) * 57.29578f - view[0]);
-    a.sizeYaw = atan2f(16.f, flat) * 57.29578f;
-    a.sizePitch = atan2f(tall * 0.45f, flat) * 57.29578f;
-    a.dist = dist;
-    memcpy(a.at, chest, sizeof a.at);
-    const float score = fabsf(a.yaw) / (a.sizeYaw + 2.f) + 0.5f * fabsf(a.pitch) / (a.sizePitch + 2.f);
-    if (score < bestScore) {
-      bestScore = score;
-      best = a;
-    }
-  }
-  return bestScore < 1e8f;
-}
-
-// Called every frame with the stick look of this frame (degrees); changes it and adds the assist.
-void aim_assist(int player, const float* eye, const float* view, const XPad& p, float& lookYaw, float& lookPitch, float dt) {
-  static struct { int lastEnt = -1; float lastYaw = 0, lastPitch = 0, pullLeft = 0; bool wasAds = false; } both[2];
-  auto& [lastEnt, lastYaw, lastPitch, pullLeft, wasAds] = both[player];
-  const bool ads = p.lt > 30;
-  if (ads && !wasAds) pullLeft = 0.25f;  // seconds of pull after starting to aim
-  if (!ads) pullLeft = 0;
-  wasAds = ads;
-  AimTarget t;
-  if (!(player ? g_aimAssist : g_p1Assist) || !eye || dt <= 0 || !best_target(player, eye, view, t)) {
-    lastEnt = -1;
-    return;
-  }
-  // 0..1: how close the crosshair is to the target (1 on it, 0 about two and a half body widths away)
-  const float ny = fabsf(t.yaw) / (t.sizeYaw * 2.5f + 0.8f), np = fabsf(t.pitch) / (t.sizePitch * 1.6f + 0.8f);
-  float on = 1.f - (ny > np ? ny : np);
-  on = on < 0 ? 0 : on > 0.6f ? 1.f : on / 0.6f;
-  lookYaw *= 1.f - 0.5f * on;
-  lookPitch *= 1.f - 0.5f * on;
-  // Follow the target's movement across the view while the player is steering or walking.
-  const float absYaw = t.yaw + view[1], absPitch = t.pitch + view[0];
-  const bool active = lookYaw != 0 || lookPitch != 0 || stick(p.lx, 0.24f) != 0 || stick(p.ly, 0.24f) != 0;
-  if (lastEnt == t.ent && active && on > 0) {
-    const float dy = norm180(absYaw - lastYaw), dp = norm180(absPitch - lastPitch);
-    if (fabsf(dy) < 6.f && fabsf(dp) < 6.f) {
-      lookYaw += dy * 0.45f * on;
-      lookPitch += dp * 0.3f * on;
-    }
-  }
-  lastEnt = t.ent;
-  lastYaw = absYaw;
-  lastPitch = absPitch;
-  if (pullLeft > 0) {
-    pullLeft -= dt;
-    if (fabsf(t.yaw) < t.sizeYaw + 5.f && fabsf(t.pitch) < t.sizePitch + 4.f && t.dist < 2000.f) {
-      const float k = 1.f - expf(-dt * 14.f);
-      lookYaw += t.yaw * k;
-      lookPitch += t.pitch * k;
-    } else {
-      pullLeft = 0;
-    }
-  }
+#include "aim.h"
+int mounted_gun(uintptr_t ps) {  // -1: not behind one
+  return at<uint32_t>(ps + 0xac) & 0x1800 ? int(reinterpret_cast<uint32_t(__fastcall*)(uintptr_t)>(va(0x140072200))(va(ps)) & 0xff) : -1;
 }
 
 // Every rendered frame: read the pad, integrate look, run the stance and weapon-switch button logic.
@@ -1178,13 +1097,12 @@ void hook_p1_mouse(UserCmd* c, float weaponTime) {  // 0x14007e3c3: buttons and 
   stick2(p.lx, p.ly, 0.2f, mx, my);
   if (g_p1PadOn && !(at<uint32_t>(ps + 0xc) & 0x800) && !g_menu.open) {
     float &pitch = at<float>(0x1406e2738), &yaw = at<float>(0x1406e273c);
-    const float push = sqrtf(rx * rx + ry * ry), curve = push > 0 ? powf(push > 1 ? 1.f : push, 1.5f) : 0.f;
-    const bool mounted = at<uint32_t>(ps + 0xac) & 0x1800;
-    const float ads = at<float>(0x14052a084 + 0x338), speed = 0.5f * at<float>(0x1406e2728) * float(g_p1Speed) / 100;
-    float dp = (g_p1Invert ? 1.f : -1.f) * ry * curve * (90.f - 35.f * ads) * speed * dt;
-    float dy = -rx * curve * (260.f - 170.f * ads) * speed * dt;
-    const float view[2] = {norm180(pitch + at<float>(ps + 0x60)), norm180(yaw + at<float>(ps + 0x64))};
-    if (!mounted) aim_assist(0, reinterpret_cast<const float*>(va(0x140534e60)), view, p, dy, dp, dt);
+    AimView view{reinterpret_cast<const float*>(va(0x140534e60)), {norm180(pitch + at<float>(ps + 0x60)), norm180(yaw + at<float>(ps + 0x64))}, {}, at<float>(0x140534e58), at<float>(0x140534e5c), at<float>(0x1406e2728)};
+    aim_axis(view.angles[0], view.angles[1], view.axis);
+    if (!(view.zoom > 0.01f && view.zoom < 1)) view.zoom = 1;  // a wide view does not turn faster; a sight turns slower
+    float turn[2];
+    aim_frame(0, 0x14052a084, view, g_p1Assist && view.tanX > 0 && view.tanY > 0, rx, g_p1Invert ? -ry : ry, mx, p.lt > 30, false, mounted_gun(0x14052a084), 0.5f * float(g_p1Speed) / 100, dt, turn);
+    float dp = turn[0], dy = turn[1];
     const float most[2] = {at<float>(0x1406e272c), at<float>(0x1406e2730)};  // a stun's limit, degrees a second; 0 none
     if (most[0] > 0) dp = fmaxf(-most[0] * dt, fminf(most[0] * dt, dp));
     if (most[1] > 0) dy = fmaxf(-most[1] * dt, fminf(most[1] * dt, dy));
@@ -1396,20 +1314,18 @@ void pad_poll() {
   float rx, ry, mx, my;
   stick2(p.rx, p.ry, 0.2f, rx, ry);
   stick2(p.lx, p.ly, 0.2f, mx, my);
-  const bool mounted = at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0xac) & 0x1800);
-  // behind a turret as player 1 has it: much slower while aiming, besides the zoom (measured)
-  const float scale = (mounted ? 1.f - 0.81f * p2_ads() : p.lt > 30 ? 0.33f : 1.f) * (g_p2LookZoom < 1.f ? g_p2LookZoom : 1.f) * (g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5));
   const float step = dt < 0.1f ? dt : 0.1f;
-  {  // a gentler start, as measured for player 1
-    const float r = sqrtf(rx * rx + ry * ry), k = r > 0.f ? powf(r > 1.f ? 1.f : r, 0.35f) : 0.f;
-    rx *= k;
-    ry *= k;
+  float lookYaw = 0, lookPitch = 0;
+  if (at<uintptr_t>(0x141140c30)) {
+    float eye[3] = {}, turn[2];
+    const bool seen = p2_eye_now(eye) && g_p2TanX > 0 && g_p2TanY > 0;
+    AimView view{eye, {norm180(g_rawAng[0]), norm180(g_rawAng[1])}, {}, g_p2TanX, g_p2TanY, g_p2LookZoom > 0.01f && g_p2LookZoom < 1 ? g_p2LookZoom : 1.f};
+    aim_axis(view.angles[0], view.angles[1], view.axis);
+    const uintptr_t me = at<uintptr_t>(0x141140c30) + 0xb0d8;
+    aim_frame(1, me - reinterpret_cast<uintptr_t>(va(0)), view, g_aimAssist && seen && !g_p2Remote, rx, g_p2Invert ? -ry : ry, mx, p.lt > 30, p.buttons & X_R3, mounted_gun(me - reinterpret_cast<uintptr_t>(va(0))),
+              g_p2Sens < 5 ? 0.2f * g_p2Sens : 1.f + 0.25f * (g_p2Sens - 5), step, turn);
+    lookPitch = turn[0], lookYaw = turn[1];
   }
-  float lookYaw = -rx * (rx < 0 ? -rx : rx) * 220.f * scale * step;
-  float lookPitch = -(g_p2Invert ? -1.f : 1.f) * ry * (ry < 0 ? -ry : ry) * 160.f * scale * step;
-  // not on mounted guns and hacked turrets: starting to aim there pulled the view to the nearest enemy
-  float eye[3];
-  if (!mounted) aim_assist(1, p2_eye_now(eye) ? eye : nullptr, g_rawAng, p, lookYaw, lookPitch, step);
   // in the missile the stick steers; in the drone before that it looks around
   if (g_p2Remote && at<uintptr_t>(0x141140c30) && (at<uint32_t>(at<uintptr_t>(0x141140c30) + 0xb0d8 + 0x10) & 2)) lookYaw = lookPitch = 0;
   if (at<uintptr_t>(0x141140c30)) {
@@ -1702,6 +1618,11 @@ void p2_build_cmd(UserCmd& c, const P2Input& in, bool pick) {
     auto s8 = [](float v) { return uint8_t(int8_t(v > 1 ? 127.f : v < -1 ? -127.f : v * 127.f)); };
     c.rest[0x3e - 0x2c] = s8((g_p2Invert ? 1.f : -1.f) * stick(g_p2.pad.ry, 0.2f));
     c.rest[0x3f - 0x2c] = s8(-stick(g_p2.pad.rx, 0.2f));
+  }
+  if (const AimState& aim = g_aim[1]; aim.chargeDist && (c.buttons & 4)) {  // the step of the knife, which the game works out for player 1 only (end of 0x14007d9f0)
+    const int16_t yaw = int16_t(int(floorf(aim.chargeYaw * (65536.f / 360.f) + 0.5f)));
+    memcpy(&c.rest[0x38 - 0x2c], &yaw, 2);
+    c.rest[0x3a - 0x2c] = aim.chargeDist;
   }
   if (g_p2.connected) {
     c.forward = in.forward;
@@ -4421,6 +4342,13 @@ float hud_k() { return float(vid_h()) / 720.f * g_hudMul; }
 
 float g_ox = 0;  // left edge of the half the mod draws into: x counts from there, y from the top of the screen
 void draw_pic(float x, float y, float w, float h, float u, float v, float u2, float v2, const float* rgba, void* material) {
+  // A moving picture (the missile control on the D-pad) is a sheet of small ones, rows and columns at +0xa and +0xb: one after the other
+  const uint8_t* sheet = reinterpret_cast<const uint8_t*>(material);
+  if (const int rows = sheet[0xa], cols = sheet[0xb]; rows * cols > 1 && rows <= 16 && cols <= 16 && u == 0 && v == 0 && u2 == 1 && v2 == 1) {
+    const int n = int(GetTickCount() / 66) % (rows * cols);
+    u = float(n % cols) / float(cols), v = float(n / cols) / float(rows);
+    u2 = u + 1.f / float(cols), v2 = v + 1.f / float(rows);
+  }
   reinterpret_cast<DrawPic_t>(va(0x1401d2090))(g_ox + x, y, w, h, u, v, u2, v2, rgba, material);
 }
 void hud_rect(float x, float y, float w, float h, const float* rgba) {
@@ -4715,9 +4643,10 @@ void draw_equipment(uintptr_t ps, float cx, float cy, float fade) {
   }
 #ifdef MW3SS_TEST
   if (g_fullDpad)  // "!dpad 1": something on every arm
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++) {
       if (i == 1 || i == 2) weapon[i] = held;
       else special[i] = reinterpret_cast<void*(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(i ? "hud_icon_claymore" : "specialty_predator_missile", 7);
+    }
 #endif
   if (!any && !g_split) return;  // the console shows the cross at all times
   const float f = hud_k();
@@ -5301,9 +5230,8 @@ void draw_p2_script_hud(uintptr_t ps) {
 // both players; player 1's own (hidden in split screen, see hook_menu_paint) is laid out for a full screen.
 void draw_ammo_corner(uintptr_t ps, const Half& half) {
   if (ps == at<uintptr_t>(0x141140c30) + 0xb0d8 && (g_p2Remote || g_fx.hideAmmo || p2_camera_turret() >= 0)) return;  // looking through the drone or missile
-  const float k = hud_k(), u = k / 1.5f, inch = float(vid_h()) / 1080;
-  const bool low = classic() && half.y;  // there the lower picture touches the edges of the screen, which a TV may cut off
-  const float cx = float(half.w) - fmaxf(low ? 257 * inch : 0, 118 * u), cy = float(half.y + half.h) - fmaxf(low ? 142 * inch : 0, 65 * u);
+  const float k = hud_k(), u = k / 1.5f;
+  const float cx = float(half.w) - 118 * u, cy = float(half.y + half.h) - 65 * u;  // the same corner in every layout
   draw_grenades(ps, cx, cy);
   draw_equipment(ps, cx, cy);
   const float line[4] = {1, 1, 1, 0.45f};
@@ -5508,9 +5436,13 @@ void draw_partner_tags(uintptr_t ps2) {
 bool g_aimDot = false;  // "!aimdot 1"
 void draw_aim_dot(float top) {
   if (!g_aimDot) return;
-  AimTarget t;
-  float aimEye[3];
-  if (!g_aimAssist || g_p2Remote || !g_ear2Valid || !p2_eye_now(aimEye) || !best_target(1, aimEye, g_rawAng, t)) return;
+  if (g_p2Remote || !g_ear2Valid) return;
+  static AimTarget list[64];
+  AimView view{g_ear2.pos, {}, {}, g_p2TanX, g_p2TanY, 1};
+  aim_axis(g_rawAng[0], g_rawAng[1], view.axis);
+  const int n = aim_targets(1, view, list);
+  if (!n) return;
+  const AimTarget& t = list[0];
   float d[3], v[3] = {};
   for (int i = 0; i < 3; i++) d[i] = t.at[i] - g_ear2.pos[i];
   for (int r = 0; r < 3; r++)
@@ -5520,7 +5452,7 @@ void draw_aim_dot(float top) {
   const float x = (1 - v[1] / v[0] / g_p2TanX) * 0.5f * w, y = (1 - v[2] / v[0] / g_p2TanY) * 0.5f * h;
   if (x < 0 || x > w || y < 0 || y > h) return;
   const float on[4] = {0.2f, 1, 0.2f, 1}, off[4] = {1, 0.2f, 1, 1};
-  hud_rect(x - 3, top + y - 3, 6, 6, fabsf(t.yaw) < t.sizeYaw && fabsf(t.pitch) < t.sizePitch ? on : off);
+  hud_rect(x - 3, top + y - 3, 6, 6, aim_find(list, n, view, 1e6f, 90, 90, false) ? on : off);
 }
 #endif
 
@@ -5928,7 +5860,44 @@ void draw_p2_hud() {
 }
 
 // Player 1's pause menu is the game's own page: a row at its bottom, in the same look.
+// ---- "SPLIT-SCREEN" in the pause menu: a page of its own; behind it both halves show at once what is chosen ----
+enum { PG_LAYOUT, PG_SIDE, PG_HUD, PG_BACK, PG_COUNT };
+void page_key(int key) {  // the keys of the menus; a controller's buttons come as such
+  if (key == 0x1b) return void(g_page.open = false);
+  if (key == 0x9a || key == 0x9b) g_page.row = (g_page.row + (key == 0x9a ? PG_COUNT - 1 : 1)) % PG_COUNT;
+  const bool enter = key == 0xd || key == 0xbf;
+  const int by = key == 0x9c ? -1 : key == 0x9d || enter ? 1 : 0;
+  if (!by) return;
+  if (g_page.row == PG_LAYOUT) layout_step(by);
+  if (g_page.row == PG_SIDE) side_step();
+  if (g_page.row == PG_HUD && !enter) hud_step(by), settings_save();
+  if (g_page.row == PG_BACK && enter) g_page.open = false;
+}
+void page_draw() {
+  const float k = float(vid_h()) / 720.f, W = float(vid_w()), w = 470 * k, x = (W - w) / 2, y = 246 * k;
+  const float back[4] = {0.03f, 0.04f, 0.04f, 0.86f}, bar[4] = {1, 1, 1, 0.16f}, white[4] = {1, 1, 1, 1}, grey[4] = {0.65f, 0.65f, 0.65f, 1};
+  hud_rect(x, y, w, 212 * k, back);
+  hud_text("SPLIT-SCREEN", x + 20 * k, y + 40 * k, 0.55f * k, white);
+  for (int i = 0; i < PG_COUNT; i++) {
+    static const char* const names[] = {"SCREEN LAYOUT", "PLAYER 1 POSITION", "HUD SIZE", "BACK"};
+    const float at = y + (78 + 28 * i) * k;
+    const bool on = i == g_page.row;
+    if (on) hud_rect(x + 10 * k, at - line_in(0, 28, 0.42f) * k, w - 20 * k, 28 * k, bar);
+    hud_text(names[i], x + 20 * k, at, 0.42f * k, on ? white : grey);
+    char v[40] = "";
+    if (i == PG_HUD) snprintf(v, sizeof v, "< %d >", g_hudSize);
+    else if (i != PG_BACK) snprintf(v, sizeof v, "< %s >", i == PG_LAYOUT ? layout_name() : side_name());
+    if (v[0]) hud_text(v, x + w - 20 * k - hud_width(v, 0.42f * k), at, 0.42f * k, on ? white : grey);
+  }
+  char h[120];
+  XPad p;
+  const bool ps = p1_ps();
+  if (!g_p1Keyboard && p1_any_pad(p)) snprintf(h, sizeof h, "%s %s CHANGE    %s BACK", button_mark("D-PAD LEFT", ps), button_mark("D-PAD RIGHT", ps), button_mark("B", ps));
+  else snprintf(h, sizeof h, "ARROW KEYS: CHANGE    ESC: BACK");
+  hud_text(h, x + 20 * k, y + 196 * k, 0.32f * k, grey);
+}
 void draw_p1_fov() {
+  if (g_page.open) return;  // drawn after both halves
   if (!g_p1Menu || g_menu.open || !strstr(raw_top_menu(), "pausedmenu")) return;
   const float H = float(vid_h()), k = H / 720.f, back[4] = {0, 0, 0, 0.55f}, white[4] = {1, 1, 1, 0.9f};
   XPad p{};
@@ -5950,14 +5919,10 @@ void draw_p1_fov() {
   g_ox = fov_preview() ? float(r.x) : 0;
   hud_rect(30 * k, y, hud_width(s, 0.36f * k) + 28 * k, 36 * k, back);
   hud_text(s, 44 * k, y + 25 * k, 0.36f * k, white);
-  if (pad && g_local) {
-    snprintf(s, sizeof s, "PLAYER 1'S HALF:  D-PAD LEFT, RIGHT  < %s >", kPlaceNames[g_place]);
-    hud_rect(30 * k, y - 38 * k, hud_width(s, 0.36f * k) + 28 * k, 36 * k, back);
-    hud_text(s, 44 * k, y - 13 * k, 0.36f * k, white);
-  }
   g_ox = 0;
 }
 void draw_p2_menu() {
+  if (g_page.open) page_draw();
   if (!g_menu.open) return;
   const Half r1 = half_of(1), r2 = half_of(2);
   const float k = hud_k(), y0 = float(r2.y) + (side_by_side() ? float(r2.h) / 4 : 0.f);
@@ -5966,11 +5931,11 @@ void draw_p2_menu() {
   hud_rect(float(r2.x), float(r2.y), float(r2.w), float(r2.h), dim);
   const float w = float(vid_w()) * 0.32f, x = float(r2.x) + (float(r2.w) - w) / 2;
   hud_text("PLAYER 2 - PAUSED", x, y0 + 62 * k, 0.55f * k, white);
-  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "HUD SIZE (BOTH)", "PLAYER 1'S HALF", "RUMBLE", "RESTART MISSION", "QUIT MISSION"};
+  static const char* const names[M_COUNT] = {"RESUME", "LOOK SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "FIELD OF VIEW", "HUD SIZE (BOTH)", "SCREEN LAYOUT", "PLAYER 1 POSITION", "RUMBLE", "RESTART MISSION", "QUIT MISSION"};
   for (int i = 0; i < M_COUNT; i++) {
-    const float y = y0 + (92 + 24 * i) * k;
+    const float y = y0 + (92 + 22 * i) * k;
     const bool sel = i == g_menu.item;
-    if (sel) hud_rect(x - 10 * k, y - (line_in(0, 24, 0.38f)) * k, w + 20 * k, 24 * k, bar);
+    if (sel) hud_rect(x - 10 * k, y - (line_in(0, 22, 0.38f)) * k, w + 20 * k, 22 * k, bar);
     const bool ask = sel && g_menu.confirm;
     hud_text(ask ? (i == M_QUIT ? "QUIT FOR BOTH PLAYERS?" : "RESTART FOR BOTH PLAYERS?") : names[i], x, y, 0.38f * k,
              sel ? white : grey);
@@ -5981,13 +5946,14 @@ void draw_p2_menu() {
     if (i == M_HUD) snprintf(v, sizeof v, "%d", g_hudSize);
     if (i == M_INVERT) snprintf(v, sizeof v, "%s", g_p2Invert ? "ON" : "OFF");
     if (i == M_ASSIST) snprintf(v, sizeof v, "%s", g_aimAssist ? "ON" : "OFF");
-    if (i == M_VIEW) snprintf(v, sizeof v, "%s", kPlaceNames[g_place]);
+    if (i == M_LAYOUT) snprintf(v, sizeof v, "%s", layout_name());
+    if (i == M_VIEW) snprintf(v, sizeof v, "%s", side_name());
     if (v[0]) hud_text(v, fminf(x + w - 50 * k, x + w - hud_width(v, 0.38f * k)), y, 0.38f * k, sel ? white : grey);
   }
   const bool ps = p2_ps();  // a PlayStation pad read over HID
   char h[64];
   snprintf(h, sizeof h, g_menu.confirm ? "%s YES    %s NO" : "%s SELECT    %s BACK", button_mark("A", ps), button_mark("B", ps));
-  hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, y0 + 328 * k, 0.28f * k, hint);
+  hud_text(g_p2.connected ? h : "CONNECT A CONTROLLER (PLAYER 1: PAUSE AND RESUME TO GO ON WITHOUT)", x, y0 + 338 * k, 0.28f * k, hint);
   const char* const told = "PLAYER 2 PAUSED THE GAME";
   hud_text(told, float(r1.x) + (float(r1.w) - hud_width(told, 0.32f * k)) / 2, side_by_side() ? float(r1.y) + float(r1.h) / 2 : float(r1.y + r1.h) - 24 * k, 0.32f * k, white);
 }
@@ -7226,8 +7192,72 @@ bool choose_first_row() {
     if (items[i] && (*reinterpret_cast<uint32_t*>(items[i] + 0x50) & 6) == 6) return false;  // shown and chosen
   return items && reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t, uintptr_t, int)>(va(0x1402ac5d0))(dc, menu, 1) != 0;
 }
+uintptr_t raw_top_menu_ptr();
+const char* menu_item_name(uintptr_t menu, int i);
+int menu_cursor(uintptr_t menu);
+const char* menu_focus();
+// "LOWER DIFFICULTY" and "LAST CHECKPOINT" are always grey in Special Ops. With two players the first becomes "SPLIT-SCREEN": a copy of the entry "OPTIONS"
+// (a button, two icons, the text) in its place. Without split screen the menu gets its own row back.
+constexpr char kPageEntry[] = "PAUSE_LIST_2";
+void pause_entry() {
+  constexpr size_t kSize = 0x1f8;
+  alignas(16) static uint8_t mine[4][kSize];
+  static uintptr_t own[4] = {};
+  if (!strstr(raw_top_menu(), "pausedmenu")) return;
+  const uintptr_t m = raw_top_menu_ptr();
+  uintptr_t* items = m ? *reinterpret_cast<uintptr_t**>(m + 0xc0) : nullptr;
+  const int count = items ? *reinterpret_cast<int*>(m + 0xb8) : 0;
+  int from = -1, to = -1;
+  for (int i = 0; i + 3 < count; i++) {
+    if (!strcmp(menu_item_name(m, i), "PAUSE_LIST_1")) from = i;
+    if (!strcmp(menu_item_name(m, i), kPageEntry)) to = i;
+  }
+  if (from < 0 || to != from + 4) return;
+  const bool there = items[to] == reinterpret_cast<uintptr_t>(mine[0]);
+  if (there == g_local) return;
+  for (int k = 0; k < 4; k++) {
+    if (there) {
+      items[to + k] = own[k];
+      continue;
+    }
+    own[k] = items[to + k];
+    memcpy(mine[k], reinterpret_cast<void*>(items[from + k]), kSize);
+    memcpy(mine[k], reinterpret_cast<void*>(own[k]), 0x30);  // the name and the place
+    memcpy(mine[k] + 0x108, reinterpret_cast<void*>(own[k] + 0x108), 0x20);  // what happens under the mouse and when it is chosen: that moves the bar
+    memcpy(mine[k] + 0x138, reinterpret_cast<void*>(own[k] + 0x138), 0x10);
+    *reinterpret_cast<uint32_t*>(mine[k] + 0x50) &= ~3u;
+    struct Formula { int what; const void* how; };  // worked out in every picture; below 4: the place, the others are colours
+    static Formula kept[4][24];
+    int n = 0;
+    for (const uintptr_t it : {own[k], items[from + k]}) {
+      const auto* formulas = *reinterpret_cast<const Formula* const*>(it + 0x1a0);
+      for (int i = 0; formulas && i < *reinterpret_cast<int*>(it + 0x198) && n < 24; i++)
+        if ((formulas[i].what < 4) == (it == own[k])) kept[k][n++] = formulas[i];
+    }
+    *reinterpret_cast<int*>(mine[k] + 0x198) = n;
+    *reinterpret_cast<const Formula**>(mine[k] + 0x1a0) = kept[k];
+    items[to + k] = reinterpret_cast<uintptr_t>(mine[k]);
+  }
+  if (!there) {
+    *reinterpret_cast<const char**>(mine[3] + 0xf0) = "SPLIT-SCREEN";
+    *reinterpret_cast<uintptr_t*>(mine[3] + 0x1b8) = 0;
+    logf("split-screen entry in the pause menu");
+  }
+  menus_recalculate();
+}
 void __fastcall hook_ui_key(int lc, int key, int down) {  // 0x14029baa0
   if (at<int>(0x1406e2558) <= 1 && lobby_catches(key, down)) return;
+  if (!g_inP2Ui && g_page.open) {
+    if (down) page_key(key);
+    return;
+  }
+  if (!g_inP2Ui && down && g_local && (key == 13 || key == 200) && g_p1Menu && strstr(raw_top_menu(), "pausedmenu") && !strcmp(menu_focus(), kPageEntry)) {
+    const uintptr_t m = raw_top_menu_ptr(), item = (*reinterpret_cast<uintptr_t**>(m + 0xc0))[menu_cursor(m)];
+    if (key == 200 && !reinterpret_cast<int(__fastcall*)(int, uintptr_t, float, float)>(va(0x1402add80))(0, item + 8, at<float>(0x142605060), at<float>(0x142605064))) return;
+    g_page.open = true, g_page.row = 0;
+    logf("split-screen page");
+    return;
+  }
   if (down && !g_inP2Ui) {
     XPad p;
     // A row for a key of the keyboard waits for one: a controller's arrow or enter took the place of the real key. Call it off.
@@ -8166,6 +8196,60 @@ void mod_command(char* line) {
           logf("hud picture %s: %s", n ? n : "?", b);
         }
       }
+  } else if (!strcmp(line, "!pic") && arg) {  // is this picture there? "!pic own": those of the weapons on the D-pad
+    auto tell = [](const char* n, uintptr_t m) {
+      char b[900] = "";
+      int q = 0;
+      for (int k = 0; m && k < 0x98; k += 8) q += snprintf(b + q, sizeof b - q, "%llx ", (unsigned long long)*reinterpret_cast<uint64_t*>(m + k));
+      logf("picture %s: \"%s\" %s", n, m ? *reinterpret_cast<const char**>(m) : "-", b);
+      const uintptr_t im = m ? *reinterpret_cast<uintptr_t*>(m + 0x80) : 0;
+      const uintptr_t tex = im ? *reinterpret_cast<uintptr_t*>(im + 8) : 0;
+      q = 0;
+      for (int k = 0; im && k < 0x18; k += 8) q += snprintf(b + q, sizeof b - q, "%llx ", (unsigned long long)*reinterpret_cast<uint64_t*>(im + k));
+      if (tex > 0x10000 && !IsBadReadPtr(reinterpret_cast<void*>(tex), 0x60))
+        for (int k = 0; k < 0x60; k += 8) q += snprintf(b + q, sizeof b - q, "| %llx ", (unsigned long long)*reinterpret_cast<uint64_t*>(tex + k));
+      if (im) logf("  image %s", b);
+    };
+    if (!strcmp(arg, "own")) {
+      const uintptr_t ps = at<uintptr_t>(0x141140c30) + 0xb0d8;
+      for (int i = 0; i < 4; i++)
+        if (const uint32_t w = at<uint32_t>(ps + 0x4ec + i * 4); at<int>(ps + 0x4dc + i * 4) == 1 && (w & 0xff))
+          tell(at<const char*>(at<uintptr_t>(0x1404e86e0 + (w & 0xff) * 8)), reinterpret_cast<uintptr_t>(reinterpret_cast<void*(__fastcall*)(uint32_t, uint8_t)>(va(0x1400230b0))(w, 0)));
+    } else {
+      tell(arg, reinterpret_cast<uintptr_t(__fastcall*)(const char*, int)>(va(0x1401c4ba0))(arg, 7));
+    }
+  } else if (!strcmp(line, "!aimgun")) {  // the aim numbers of both players' guns
+    for (int pl = 0; pl < 2 && at<uintptr_t>(0x141140c30); pl++) {
+      const uint32_t w = at<uint32_t>(at<uintptr_t>(0x141140c30) + uintptr_t(pl) * 0xb0d8 + 0x330) & 0xff;
+      const uintptr_t def = at<uintptr_t>(0x1404e8e60 + uintptr_t(w) * 8);
+      char b[600] = "";
+      for (int k = 0x510, q = 0; def && k < 0x558; k += 4) q += snprintf(b + q, sizeof b - q, "%x:%g ", k, at<float>(def + k));
+      logf("gun %d %s: %s", pl + 1, w ? at<const char*>(at<uintptr_t>(0x1404e86e0 + uintptr_t(w) * 8)) : "-", b);
+    }
+  } else if (!strcmp(line, "!aimlog")) {  // "!aimlog MS": what the aim assist of both players does
+    g_aimLogTo = GetTickCount() + (arg ? atoi(arg) : 1000);
+  } else if (!strcmp(line, "!face") && arg) {  // "!face PLAYER DEG": look at the nearest enemy in sight, DEG beside it
+    int pl = 0;
+    float beside = 0;
+    sscanf(arg, "%d %f", &pl, &beside);
+    pl = pl == 2;
+    static AimTarget list[64];
+    AimView v{pl ? g_ear2.pos : reinterpret_cast<const float*>(va(0x140534e60)), {}, {}, 1e6f, 1e6f, 1};
+    const float yaw = pl ? g_rawAng[1] : at<float>(0x1406e273c) + at<float>(0x1406e4768 + 0x64), pitch = pl ? g_rawAng[0] : at<float>(0x1406e2738) + at<float>(0x1406e4768 + 0x60);
+    const AimTarget* best = nullptr;
+    int n = 0;
+    for (int turn = 0; turn < 2 && !best; turn++) {
+      aim_axis(0, yaw + float(turn) * 180, v.axis);
+      n = aim_targets(pl, v, list);
+      for (int i = 0; i < n; i++)
+        if (aim_soldier(list[i].ent) && (!best || list[i].distSq < best->distSq)) best = &list[i];
+    }
+    float to[2] = {};
+    if (best) {
+      aim_angles(v.eye, best->at, to);
+      (pl ? g_p2.pitch : at<float>(0x1406e2738)) += norm180(to[0] - pitch), (pl ? g_p2.yaw : at<float>(0x1406e273c)) += norm180(to[1] + beside - yaw);
+    }
+    logf("face %d: listed %d, in sight %d, ent %d at %.0f", pl + 1, at<int>(0x1404db890 + uintptr_t(pl) * 0x210c), n, best ? best->ent : -1, best ? sqrtf(best->distSq) : 0.f);
   } else if (!strcmp(line, "!walklog")) {
     g_walkLog = 80;
   } else if (!strcmp(line, "!walk") && arg) {

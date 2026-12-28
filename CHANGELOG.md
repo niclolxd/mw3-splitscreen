@@ -2,6 +2,12 @@
 
 ## Not released yet
 
+- **Turning with the stick and the aim assist follow the rules and numbers of the console game**, for both players (`src/aim.h`): the stick's curve, slower turning while an enemy is near the crosshair and in the gun's range,
+  the view following an enemy who moves past, swinging onto the nearest one when starting to aim, and the turn and the step of the knife (player 2 had neither; player 1's is the game's own).
+  Measured in Survival with simulated controllers. AIM ASSIST in either pause menu still switches it off (tried for player 2). Not tried: with a real controller, behind a mounted gun, with a riot shield, two guns at once
+- **SPLIT-SCREEN in player 1's pause menu**: classic, left and right or top and bottom, who has which side, and the size of the HUD, seen at once. It stands where LOWER DIFFICULTY is, which cannot be used in a match for two; playing alone the menu is unchanged
+- Classic view: the ammo of the lower half stood far from its corner, near the middle of the picture. It is in the corner now, as in the other layouts
+- The picture of the Predator missile at the D-pad was a sheet with all its frames at once; it is the turning missile now
 - Shortcuts of the menus that only had a key have buttons now, and the hints show them: Friends (Y), Filter (X), pages (LB, RB), top and bottom of the leaderboards (LT, RT). Seen with a simulated controller; every menu that could be opened was walked through with it, and each row was reached
 - **Player 1's controller is the mod's own code now; IW-Pad is no longer needed or included.** The setup removes the copy it once installed (one you installed yourself stays, but is not loaded any more).
   Turning and walking were measured before and after and are the same; the look settings are taken over from the game's config. PlayStation controllers work for player 1 as well.
@@ -13,7 +19,7 @@
   Put right for player 2, for player 1 in the right or lower half, and for the wiping before each picture. Tried on Windows at 1152 x 648 shown at 1280 x 720, in the AC-130 and the security camera mission, with either player at the camera; in 388 pictures no black strip, before 2 in 144
 - Player 1's prompts showed codes such as "iwpad09" where a button belongs (dog attack, armories). The buttons are there now (seen in the AC-130 mission with the settings IW-Pad had left behind; the dog attack and the armories themselves not yet).
   Crouch, prone, previous weapon, scores and pause have their buttons too
-- Player 1's half (top, bottom, left, right, classic) can be changed during a match: in player 1's pause menu with the D-pad left and right, in player 2's in the row PLAYER 1'S HALF. Changing it with a controller has not been tried
+- Player 1's half can be changed in player 2's pause menu as well (rows SCREEN LAYOUT and PLAYER 1 POSITION)
 - The setup asks how the game shall start with the mod: with Play in Steam (it sets the launch option itself, launch options of your own stay), with an icon of its own, or both; run again it changes that, and uninstalling takes it back.
   On Linux everything is inside the installer now, nothing is downloaded. Not tried: closing Steam from the setup on Windows, and starting the game from the new icon on Linux
 - Enemies beside player 2 alone were silent: the game lets soldiers shout only near player 1. Now it is the nearer of the two players that counts (tried in Survival: before, none of 26 shouts came from
