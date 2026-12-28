@@ -1,6 +1,6 @@
 # Changes
 
-## Not released yet
+## v0.6.0 (2026-12-28)
 
 - **All Special Ops missions and Survival maps can be chosen from the start.** Their groups opened with the rank (up to 24); now none needs one. Rank, stars and best times stay as they are
 - **Turning with the stick and the aim assist follow the rules and numbers of the console game**, for both players (`src/aim.h`): the stick's curve, slower turning while an enemy is near the crosshair and in the gun's range,
