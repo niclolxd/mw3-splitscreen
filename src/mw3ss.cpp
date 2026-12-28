@@ -1153,9 +1153,11 @@ void p1_turn_test() {
   logf("p1 turn: %.1f %.1f degrees a second, walked %.0f a second, ads %.2f zoom %.2f, stance %d, weapon %x, hold %d, clip %d", turned[0] / s, turned[1] / s, sqrtf(dx * dx + dy * dy) / s,
        at<float>(0x14052a084 + 0x338), at<float>(0x1406e2728), at<int>(0x1406e26fc), at<int>(0x14052a084 + 0x330), hold ? *reinterpret_cast<int*>(hold + 0x10) : -1, at<int>(0x14052a084 + 0x3cc + 4));
 }
+void bot_frame();
 #endif
 void pad_poll() {
 #ifdef MW3SS_TEST
+  bot_frame();
   gone_test();
 #endif
 #ifdef MW3SS_TEST
@@ -1711,6 +1713,7 @@ void local_stop() {
 #ifdef MW3SS_TEST
 // Test builds only (sh build.sh test): "!rushwave N" defeats all enemies until Survival wave N, for both players in turn.
 int g_rushWave = 0;
+extern bool g_bot;
 bool g_testGod = false;  // "!god 0|1": nobody takes damage
 int g_hurt = 0;  // "!hurt PLAYER": goes down
 void rush_waves() {  // from the server frame
@@ -1723,6 +1726,7 @@ void rush_waves() {  // from the server frame
   }
   if (g_testGod)
     for (int i = 0; i < 2; i++) at<uint8_t>(0x140f57cf0 + uintptr_t(i) * 0x2a0 + 0x141) = 0;
+  if (g_bot) at<uint8_t>(0x140f57cf0 + 0x141) = 0;  // player 1 only
   static int turn = 0, tick = 0;
   if (!g_rushWave || ++tick % 10) return;
   if (at<int>(0x14252d06c + 2721) >= g_rushWave) {
@@ -4497,6 +4501,50 @@ bool p2_prompt(uintptr_t ps, char* out, size_t n) {
   return k > 0;
 }
 
+// The crosshair turns green over a friend, but the game marks only its own soldiers as friends (0x140176530 asks for a flag players
+// do not have), never the other player. The mark itself also forbids shooting close to a friend, so it stays as it is: only the
+// colour changes. What each crosshair is on comes from the game's own look, on every server frame.
+bool g_onPartner[2] = {};
+void hook_look_trace(float* trace, const float* from, const float* to, uint32_t self, uint32_t mask, void* parts) {  // 0x1401766a4
+  using Trace_t = void(__fastcall*)(float*, const float*, const float*, uint32_t, uint32_t, void*);
+  reinterpret_cast<Trace_t>(va(0x1401359f0))(trace, from, to, self, mask, parts);
+  const uint32_t me = self & 0xffff;
+  if (me > 1) return;
+  g_onPartner[me] = false;
+  const uintptr_t both = at<uintptr_t>(0x141140c30);
+  if (!g_local || !both || reinterpret_cast<uint16_t(__fastcall*)(float*)>(va(0x1402392c0))(trace) != 1 - me) return;
+  const uintptr_t ps = both + me * 0xb0d8;
+  const uint32_t w = at<uint32_t>(ps + 0x330);
+  if (!(w & 0xff)) return;
+  const float dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+  // as far as the gun reaches: the rule for red over an enemy
+  g_onPartner[me] = trace[0] * sqrtf(dx * dx + dy * dy + dz * dz) < reinterpret_cast<float(__fastcall*)(uint32_t, uint8_t)>(va(0x140025110))(w, at<uint32_t>(ps + 0x334) >> 15 & 1);
+}
+void hook_crosshair_colour(int lc, float alpha, float* rgba) {  // player 1's, three places in 0x14003dc80
+  reinterpret_cast<void(__fastcall*)(int, float, float*)>(va(0x14003d5f0))(lc, alpha, rgba);
+  if (g_local && g_onPartner[0]) rgba[0] = 0.25f, rgba[1] = 1.f, rgba[2] = 0.25f;
+}
+// Its gap shows where the bullets go, so it belongs to the picture and not to the HUD, whose size can be set and is smaller side by side.
+void crosshair_area(uint8_t* out, const Half& r) {
+  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(out, float(r.x), float(r.y), float(r.w), float(r.h), vid_w(), vid_h(), 0);
+  float* p = reinterpret_cast<float*>(out);
+  // centred items sit at height field (+0x24) / 2 and ignore the area's own top: make that the middle of the half; the width likewise
+  p[8] = float(2 * r.x + r.w), p[9] = float(2 * r.y + r.h);
+  if (side_by_side()) even_units(p), p[0x1a] = float(r.x) + (float(r.w) - 640.f * p[0]) / 2;
+}
+void hook_p1_crosshair(int lc) {
+  auto orig = reinterpret_cast<void(__fastcall*)(int)>(va(0x14003dc80));
+  if (!g_split) return orig(lc);
+  static uint8_t saved[3][0x70], area[0x70];
+  const uintptr_t places[3] = {0x140717330, 0x1407173a0, 0x1407172c0};
+  Half r = half_of(1);
+  r.x = r.y = 0;  // drawn inside the view of the half, which starts at its corner
+  crosshair_area(area, r);
+  for (int i = 0; i < 3; i++) memcpy(saved[i], reinterpret_cast<void*>(va(places[i])), 0x70), memcpy(reinterpret_cast<void*>(va(places[i])), area, 0x70);
+  orig(lc);
+  for (int i = 0; i < 3; i++) memcpy(reinterpret_cast<void*>(va(places[i])), saved[i], 0x70);
+}
+
 // Player 2's crosshair, by the game's own code (CG_DrawCrosshair 0x14003dc80): four thin arms whose gap follows the
 // weapon's current spread, plus the scope picture of scoped weapons. The functions read player 1's state, so player
 // 2's is put in its place for the call, with a 2D area covering the bottom half.
@@ -4525,14 +4573,7 @@ void draw_p2_crosshair(uintptr_t ps) {
   const float savedTan = at<float>(0x140534e5c);
   at<float>(0x140534e5c) = g_p2TanY;
   const Half r = half_of(2);
-  reinterpret_cast<SetupFloatViewport_t>(va(0x14008da80))(half, float(r.x), float(r.y), float(r.w), float(r.h), vid_w(), vid_h(), 0);
-  // centred items sit at height field (+0x24) / 2 and ignore the area's own top: make that the middle of the half; the width likewise
-  reinterpret_cast<float*>(half)[8] = float(2 * r.x + r.w);
-  reinterpret_cast<float*>(half)[9] = float(2 * r.y + r.h);
-  if (side_by_side()) {
-    even_units(reinterpret_cast<float*>(half));
-    reinterpret_cast<float*>(half)[0x1a] = float(r.x) + (float(r.w) - 640.f * reinterpret_cast<float*>(half)[0]) / 2;
-  }
+  crosshair_area(half, r);
   for (int i = 0; i < 3; i++) {
     memcpy(savedPlace[i], reinterpret_cast<void*>(va(places[i])), 0x70);
     memcpy(reinterpret_cast<void*>(va(places[i])), half, 0x70);
@@ -4553,7 +4594,7 @@ void draw_p2_crosshair(uintptr_t ps) {
     }
     // over an enemy red, over a friend green, as the game marks it (0x14003d5f0)
     const uint32_t aim = at<uint32_t>(ps + 0x334);
-    const bool friendly = aim & 8, enemy = !friendly && (aim & 0x10) && at<uint8_t>(at<uintptr_t>(0x14062cd60) + 0x10);
+    const bool friendly = (aim & 8) || g_onPartner[1], enemy = !friendly && (aim & 0x10) && at<uint8_t>(at<uintptr_t>(0x14062cd60) + 0x10);
     const float white[4] = {friendly ? 0.25f : 1.f, enemy ? 0.25f : 1.f, friendly || enemy ? 0.25f : 1.f, 1};
     using Arms_t = void(__fastcall*)(int lc, uint32_t w, uint8_t alt, const float* rgba, float x, float y, float spread, float size);
     reinterpret_cast<Arms_t>(va(0x14003e760))(0, w, alt, white, 0.f, 0.f, scale, scale);
@@ -8094,6 +8135,60 @@ void walk_frame() {
   }
   w.step = 0, w.at = t + 200;
 }
+#ifdef MW3SS_TEST
+// "!bot 1": the test program plays player 1: stays near player 2, shoots at enemies in sight, revives player 2, cannot be hurt.
+bool g_bot = false;
+void bot_frame() {
+  const uintptr_t both = at<uintptr_t>(0x141140c30);
+  if (!g_bot || !g_local || !both || at<int>(0x1406e2558) != 6 || game_menu_up() || g_pauseOurs || g_menu.open) return;
+  const uintptr_t two = both + 0xb0d8;
+  const DWORD now = GetTickCount();
+  static DWORD fought = 0, reload = 0, stuckAt = 0, lost = 0;
+  static float was[2] = {};
+  const float dx = at<float>(two + 0x1c) - at<float>(both + 0x1c), dy = at<float>(two + 0x20) - at<float>(both + 0x20), gap = sqrtf(dx * dx + dy * dy);
+  const bool down = at<int>(two + 4) == 5;
+  float &pitch = at<float>(0x1406e2738), &yaw = at<float>(0x1406e273c);
+  const float yawNow = yaw + at<float>(0x1406e4768 + 0x64), pitchNow = pitch + at<float>(0x1406e4768 + 0x60);
+  g_p1Fake = XPad{};
+  g_p1FakeUntil = now + 200;
+  auto turn = [&](float toPitch, float toYaw, float part) { pitch += norm180(toPitch - pitchNow) * part, yaw += norm180(toYaw - yawNow) * part; };
+  if (!down || gap > 400) {
+    static AimTarget list[64];
+    AimView v{reinterpret_cast<const float*>(va(0x140534e60)), {}, {}, 1e6f, 1e6f, 1};
+    const AimTarget* best = nullptr;
+    for (int t = 0; t < 2 && !best; t++) {
+      aim_axis(0, yawNow + float(t) * 180, v.axis);
+      const int n = aim_targets(0, v, list);
+      for (int i = 0; i < n; i++)
+        if (aim_soldier(list[i].ent) && list[i].distSq < 1500.f * 1500 && (!best || list[i].distSq < best->distSq)) best = &list[i];
+    }
+    if (best && !(down && gap > 90)) {
+      float to[2] = {};
+      aim_angles(v.eye, best->at, to);
+      turn(to[0], to[1], .2f);
+      if (fabsf(norm180(to[1] - yawNow)) < 4) g_p1Fake.rt = now / 120 & 1 && now % 1600 < 900 ? 255 : 0, fought = now;  // short bursts: player 2 should have some left
+      reload = 0;
+      return;
+    }
+  }
+  if (fought && now - fought > 1500 && !reload && !down) reload = now;
+  if (reload && now - reload < 100) g_p1Fake.buttons |= X_X;  // tap: reload
+  const float want = atan2f(dy, dx) * 57.29578f;
+  if (gap > (down ? 45.f : 220.f)) {
+    turn(0, want, .15f);
+    if (fabsf(norm180(want - yawNow)) < 40) g_p1Fake.ly = 32767;
+    if (now - stuckAt > 700) {  // held up by something: jump and go round it
+      const float mx = at<float>(both + 0x1c) - was[0], my = at<float>(both + 0x20) - was[1];
+      lost = mx * mx + my * my < 30.f * 30 ? now : 0;
+      was[0] = at<float>(both + 0x1c), was[1] = at<float>(both + 0x20), stuckAt = now;
+    }
+    if (lost) g_p1Fake.lx = now / 2100 & 1 ? 32767 : -32767, g_p1Fake.buttons |= now - lost < 100 ? X_A : 0;
+  } else if (down) {
+    turn(50, want, .2f);
+    g_p1Fake.buttons |= X_X;  // hold: revive
+  }
+}
+#endif
 void mod_command(char* line) {
   char* arg = strchr(line, ' ');
   if (arg) *arg++ = 0;
@@ -8345,6 +8440,9 @@ void mod_command(char* line) {
       int& flags = at<int>(at<uintptr_t>(0x141140c30) + uintptr_t(p) * 0xb0d8 + 0x334);
       flags = *arg == '1' ? flags | 0x40 : flags & ~0x40;
     }
+  } else if (!strcmp(line, "!bot") && arg) {  // the only controller is player 2's then
+    g_bot = g_p1Keyboard = *arg == '1';
+    g_p1Slot = -1, g_p2.index = -1, g_p2.lastScan = 0;
   } else if (!strcmp(line, "!p1hid") && arg) {
     g_p1Hid = *arg == '1';
   } else if (!strcmp(line, "!grain") && arg) {
@@ -8646,6 +8744,10 @@ DWORD WINAPI init(void*) {
   logf("shop prompt: %s", patch_call(0x14004fcbc, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x14004fe17, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) &&
                                    patch_call(0x140050359, 0x140052030, reinterpret_cast<void*>(hook_hint_text)) ? "ok" : "FAILED");
+  bool green = patch_call(0x1401766a4, 0x1401359f0, reinterpret_cast<void*>(hook_look_trace));
+  for (const uintptr_t site : {0x14003ddf8ull, 0x14003df17ull, 0x14003dfe9ull}) green = patch_call(site, 0x14003d5f0, reinterpret_cast<void*>(hook_crosshair_colour)) && green;
+  logf("green crosshair over the other player: %s", green ? "ok" : "FAILED");
+  logf("size of player 1's crosshair: %s", patch_call(0x14003a26f, 0x14003dc80, reinterpret_cast<void*>(hook_p1_crosshair)) ? "ok" : "FAILED");
   logf("shouts near player 2: %s", patch_call(0x14014f906, 0x14025c0a0, reinterpret_cast<void*>(hook_script_distance)) ? "ok" : "FAILED");
   logf("player 1's controller: %s", patch_call(0x14007e3c3, 0x14007d9f0, reinterpret_cast<void*>(hook_p1_mouse)) && patch_call(0x14007e37c, 0x14007de20, reinterpret_cast<void*>(hook_p1_remote)) ? "ok" : "FAILED");
   logf("picture of player 2 at a lower render size: %s", patch_call(0x14018e7b6, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) && patch_call(0x14018e8b5, 0x1401939f0, reinterpret_cast<void*>(hook_view_out)) &&
