@@ -12,7 +12,7 @@ via Proton).
 - player 2 plays with a controller (move, look, fire, aim, stance, weapons, grenades, sprint, melee, use/revive)
 - player 2 HUD: the game's own minimap, crosshair and script messages; both players: weapon and ammo, grenades, equipment
 - button pictures as on the consoles (inside the mod; pictures of your own in `<game>\glyphs\xbox` or `<game>\glyphs\ps3` are used instead when they are there)
-- aim assist for controllers with the rules and numbers of the console version, for both players; it can be switched off
+- aim assist for controllers with the rules and numbers of the console version, for both players, without its swing onto an enemy when taking aim; it can be switched off
 - all Special Ops missions and Survival maps can be chosen from the start
 - both players count as level 50 in split screen, without changing the saved rank
 - Survival: player 2 has their own cash, wave, challenges and wave summary, can ready up (B / Circle) and use the

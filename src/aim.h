@@ -3,8 +3,9 @@
 //  - turning: the stick's curve, 260 x 90 degrees a second from the hip and 90 x 55 aiming, reached at 1200 degrees a second squared
 //  - slower turning while an enemy is close to the crosshair and in the gun's range
 //  - lock-on: while a stick is used, the view follows the enemy by six tenths of how fast it moves past the player
-//  - auto aim: starting to aim swings the view onto the enemy nearest to the crosshair
+//  - auto aim: starting to aim swings the view onto the enemy nearest to the crosshair. Off (kAutoAim): it felt like a jerk in play
 //  - knife: the view turns to the enemy it is going for
+constexpr bool kAutoAim = false;
 struct AimTarget {
   int ent;
   float mins[2], maxs[2];  // as seen: -1..1 across the player's picture
@@ -163,7 +164,7 @@ void aim_frame(int player, uintptr_t ps, const AimView& v, bool assist, float x,
 
   // auto aim
   if (!aiming) s.adsHeld = false;
-  if (!assist || !def || mounted || driven || !aiming || at<int>(ps + 0x350) == 1 || at<int>(def + 0x54) == 4) {
+  if (!kAutoAim || !assist || !def || mounted || driven || !aiming || at<int>(ps + 0x350) == 1 || at<int>(def + 0x54) == 4) {
     s.autoOn = false;
   } else {
     if (!s.adsHeld) {

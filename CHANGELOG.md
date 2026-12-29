@@ -1,5 +1,9 @@
 # Changes
 
+## v0.6.2 (2026-12-28)
+
+- Starting to aim no longer swings the view onto an enemy, with any gun, for both players: it felt like a jerk. Turning slower near an enemy, following one who moves past and the turn of the knife stay. Not tried in the game yet
+
 ## v0.6.1 (2026-12-28)
 
 - Side by side, player 1's crosshair was only half as large as player 2's, and its gap did not show where the bullets go. It also changed with HUD SIZE, in every layout. Same gun, same crosshair now (seen in pictures, side by side)
